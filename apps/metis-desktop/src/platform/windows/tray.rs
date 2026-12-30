@@ -22,47 +22,16 @@ pub fn action_for_menu_id(id: &str) -> Option<TrayAction> {
     }
 }
 
-/// Programmatic 32x32 RGBA tray icon: rounded dark-blue tile with a white
-/// ring mark. Pure so it can be asserted in unit tests.
-pub fn tray_icon_rgba() -> Vec<u8> {
-    const SIZE: i32 = 32;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let radius = 7.0f32;
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = ((y * SIZE + x) * 4) as usize;
-            // Rounded rectangle signed distance.
-            let cx = (x as f32 + 0.5) - SIZE as f32 / 2.0;
-            let cy = (y as f32 + 0.5) - SIZE as f32 / 2.0;
-            let qx = cx.abs() - (SIZE as f32 / 2.0 - radius);
-            let qy = cy.abs() - (SIZE as f32 / 2.0 - radius);
-            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-            let inside_rect = outside + qx.max(qy).min(0.0) - radius <= 0.0;
-            if !inside_rect {
-                continue;
-            }
-            // Diagonal gradient from deep blue to periwinkle.
-            let t = ((x + y) as f32 / (2.0 * SIZE as f32)).clamp(0.0, 1.0);
-            let mut r = 47.0 + (110.0 - 47.0) * t;
-            let mut g = 75.0 + (139.0 - 75.0) * t;
-            let mut b = 216.0 + (255.0 - 216.0) * t;
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../../../assets/branding/metis-tray-32.png");
 
-            // White ring + center dot.
-            let dist = (cx * cx + cy * cy).sqrt();
-            let ring = (dist - 8.0).abs() <= 1.6;
-            let dot = dist <= 2.2;
-            if ring || dot {
-                r = 245.0;
-                g = 247.0;
-                b = 255.0;
-            }
-            rgba[idx] = r as u8;
-            rgba[idx + 1] = g as u8;
-            rgba[idx + 2] = b as u8;
-            rgba[idx + 3] = 255;
-        }
-    }
-    rgba
+/// Decode the embedded 32x32 Metis branding PNG into raw RGBA pixels.
+/// Pure so it can be asserted in unit tests.
+pub fn tray_icon_rgba() -> Vec<u8> {
+    let decoded = image::load_from_memory_with_format(TRAY_ICON_PNG, image::ImageFormat::Png)
+        .expect("embedded metis-tray-32.png must be valid PNG")
+        .into_rgba8();
+    debug_assert_eq!(decoded.dimensions(), (32, 32));
+    decoded.into_raw()
 }
 
 #[cfg(target_os = "windows")]

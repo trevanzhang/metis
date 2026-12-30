@@ -3785,8 +3785,10 @@ name = "metis-desktop"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "embed-resource",
  "global-hotkey",
  "gpui",
+ "image",
  "metis-agent",
  "metis-core",
  "raw-window-handle",

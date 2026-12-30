@@ -15,16 +15,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, EntityInputHandler, FocusHandle,
-    Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString, Subscription, Task,
-    UTF16Selection, Window, WindowControlArea, div, linear_color_stop, linear_gradient, point,
-    prelude::*, px, rgba,
+    Focusable, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString,
+    Subscription, Task, UTF16Selection, Window, WindowControlArea, div, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px, rgba,
 };
 use metis_agent::ConnectionErrorKind;
 use metis_agent::connection::ConnectionTestResult;
@@ -2596,20 +2596,21 @@ impl MetisView {
             .into_any_element()
     }
 
+    fn welcome_brand_image() -> Arc<Image> {
+        static BRAND_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+        BRAND_IMAGE
+            .get_or_init(|| {
+                const ICON_PNG: &[u8] =
+                    include_bytes!("../../../../assets/branding/metis-icon-512.png");
+                Arc::new(Image::from_bytes(ImageFormat::Png, ICON_PNG.to_vec()))
+            })
+            .clone()
+    }
+
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mark = div()
-            .size(px(46.0))
-            .rounded(px(14.0))
-            .bg(accent_soft())
-            .border_1()
-            .border_color(accent_border())
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(24.0))
-            .font_family(UI_FONT)
-            .text_color(accent())
-            .child("M");
+        let mark = img(Self::welcome_brand_image())
+            .size(px(56.0))
+            .rounded(px(14.0));
         let title = div()
             .mt(px(16.0))
             .text_size(px(28.0))

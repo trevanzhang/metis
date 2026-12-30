@@ -101,7 +101,8 @@ pub fn is_external_url_allowed(url: &str) -> bool {
 #[cfg(target_os = "windows")]
 mod win32 {
     use super::*;
-    use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, RECT};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_NAME_FORMAT,
@@ -113,12 +114,13 @@ mod win32 {
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, SW_HIDE,
-        SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-        WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
+        GetWindowRect, GetWindowThreadProcessId, HWND_TOP, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+        IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SM_CXSMICON,
+        SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETICON,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
     };
     use windows::core::{HSTRING, PCWSTR};
 
@@ -333,11 +335,59 @@ mod win32 {
         }
     }
 
+    /// Bind the embedded multi-size `metis.ico` (Win32 resource ID 1) to both
+    /// small and large window icons.
+    pub fn apply_window_icon(hwnd: HWND) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let Ok(module) = GetModuleHandleW(None) else {
+                return;
+            };
+            let icon_res = windows::core::PCWSTR(std::ptr::without_provenance::<u16>(1));
+            let small_w = GetSystemMetrics(SM_CXSMICON).max(16);
+            let small_h = GetSystemMetrics(SM_CYSMICON).max(16);
+            if let Ok(small) = LoadImageW(
+                Some(module.into()),
+                icon_res,
+                IMAGE_ICON,
+                small_w,
+                small_h,
+                LR_SHARED,
+            ) {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(small.0 as isize)),
+                );
+            }
+            if let Ok(big) = LoadImageW(
+                Some(module.into()),
+                icon_res,
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            ) {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(big.0 as isize)),
+                );
+            }
+        }
+    }
+
     /// One-shot setup for a freshly created hidden GPUI window given its raw
     /// HWND address.
     pub fn prepare_hidden_window(raw_hwnd: isize) {
         if raw_hwnd != 0 {
-            configure_floating_window(hwnd_from_raw(raw_hwnd));
+            let hwnd = hwnd_from_raw(raw_hwnd);
+            configure_floating_window(hwnd);
+            apply_window_icon(hwnd);
         }
     }
 

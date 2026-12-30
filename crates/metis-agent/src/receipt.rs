@@ -139,6 +139,47 @@ impl ReceiptTracker {
         receipt
     }
 
+    /// Atomically move `NotDispatched -> WaitingApproval` before emitting an
+    /// approval request.
+    pub fn mark_waiting_approval(&self, id: &str) -> Result<ToolReceipt, ReceiptError> {
+        let mut guard = self.lock();
+        let Some(receipt) = guard.receipts.get_mut(id) else {
+            return Err(ReceiptError::NotFound(id.to_string()));
+        };
+        match receipt.phase {
+            ToolPhase::NotDispatched | ToolPhase::WaitingApproval => {
+                receipt.phase = ToolPhase::WaitingApproval;
+                Ok(receipt.clone())
+            }
+            from => Err(ReceiptError::InvalidTransition {
+                id: id.to_string(),
+                from,
+                to: ToolPhase::WaitingApproval,
+            }),
+        }
+    }
+
+    /// After the user approved, move `WaitingApproval -> NotDispatched` so the
+    /// normal dispatch path (`claim_dispatch`) still applies exactly once.
+    pub fn approve_waiting(&self, id: &str) -> Result<ToolReceipt, ReceiptError> {
+        let mut guard = self.lock();
+        let Some(receipt) = guard.receipts.get_mut(id) else {
+            return Err(ReceiptError::NotFound(id.to_string()));
+        };
+        match receipt.phase {
+            ToolPhase::WaitingApproval => {
+                receipt.phase = ToolPhase::NotDispatched;
+                Ok(receipt.clone())
+            }
+            ToolPhase::NotDispatched => Ok(receipt.clone()),
+            from => Err(ReceiptError::InvalidTransition {
+                id: id.to_string(),
+                from,
+                to: ToolPhase::NotDispatched,
+            }),
+        }
+    }
+
     /// Atomically move `NotDispatched -> Dispatched` right before the side
     /// effect is started. Refuses any other state, which is what prevents a
     /// cancelled/unknown call from being silently replayed.

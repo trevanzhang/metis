@@ -70,7 +70,7 @@ const SENSITIVE_ENV_PARTS: &[&str] = &[
     "PRIVATE_KEY",
 ];
 
-fn is_sensitive_env_name(name: &str) -> bool {
+pub(crate) fn is_sensitive_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     SENSITIVE_ENV_PARTS.iter().any(|part| upper.contains(part))
 }
@@ -1011,7 +1011,7 @@ impl Drop for JobStdioTransport {
 }
 
 #[cfg(windows)]
-mod win_job {
+pub(crate) mod win_job {
     use std::ffi::c_void;
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};

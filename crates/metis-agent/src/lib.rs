@@ -2,6 +2,7 @@
 //! transport/whitelist layer, search adapter and event translation.
 
 pub mod adapter;
+pub mod connection;
 pub mod mcp;
 pub mod policy;
 pub mod provider;
@@ -14,6 +15,11 @@ pub use metis_core::contracts;
 
 pub use adapter::{
     AdapterConfig, AdapterError, AgentAdapter, RunOutcome, RunRequest, ToolRegistration,
+    history_to_agent_messages,
+};
+pub use connection::{
+    ConnectionErrorKind, ConnectionTestResult, DEFAULT_CONNECTION_TIMEOUT, test_model_connection,
+    test_model_connection_cancellable,
 };
 pub use mcp::{
     ConnectionReport, McpServerConfig, McpService, McpServiceError, McpSnapshot, McpStatus,

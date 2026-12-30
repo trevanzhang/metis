@@ -5,6 +5,8 @@
 //! priority, command filtering) so they can be unit tested without opening a
 //! window.
 
+pub mod backend;
+pub mod credentials;
 pub mod markdown;
 pub mod metrics;
 pub mod settings;

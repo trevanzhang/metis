@@ -1,0 +1,2658 @@
+//! Persistent desktop backend runtime.
+//!
+//! Owns the SQLite store, `config.toml`, the Windows credential store, the
+//! core `SessionCoordinator`, on-demand `AgentAdapter`s, the background MCP
+//! service and standalone translation tasks. Everything here is independent of
+//! GPUI so the full Phase 2 flow can be exercised end-to-end in tests with
+//! loopback mock servers.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use metis_agent::adapter::{AdapterConfig, AdapterError, AgentAdapter, RunOutcome, RunRequest};
+use metis_agent::connection::{ConnectionTestResult, test_model_connection};
+use metis_agent::mcp::{McpServerConfig as AgentMcpServerConfig, McpService, McpStatus};
+use metis_agent::policy::{ReadOnlyToolPolicy, ToolPolicy};
+use metis_agent::provider::ProviderConfig;
+use metis_core::{
+    AppConfig, AppEvent, AppEventKind, AppPaths, CURRENT_MESSAGE_FORMAT_VERSION, ChatMessage,
+    ClearSummary, ConfigStore, MessageRole, QueueState, QueuedMessage, RecoveryReport, RunState,
+    RunStatus, SessionCoordinator, SessionInfo, SessionSearchHit, SourceLink, Store,
+    ToolCallRecord, ToolPhase, TranslationContext,
+};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use uuid::Uuid;
+
+use crate::credentials::{CredentialStore, MODEL_CREDENTIAL_REF, mcp_credential_ref};
+
+pub const DEFAULT_MCP_SERVER_NAME: &str = "magpie";
+pub const DEFAULT_MCP_ALLOWED_TOOLS: [&str; 2] = ["web_search", "web_fetch"];
+pub const DEFAULT_SESSION_TITLE: &str = "新会话";
+
+const SYSTEM_PROMPT: &str = "你是 Metis，一个简洁、可靠的桌面 AI 助手。默认使用用户的语言回答。\n\
+当问题需要最新信息或明确要求联网搜索时，优先调用已授权的 web_search / web_fetch 工具；没有可用搜索工具时如实说明无法联网搜索，不要编造来源。\n\
+只使用提供的工具；不要声称执行了未执行的工具或未产生的来源。";
+
+const TRANSLATION_SYSTEM_PROMPT: &str = "你是一个独立的翻译引擎。将用户消息翻译为中文；如果原文主要是中文，则翻译为英文。\n\
+只输出译文本身，不要解释、不要加引号、不要输出原文。保持原文的语气、格式、数字和专有名词。";
+
+const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+const MODEL_PROVIDER_TIMEOUT: Duration = Duration::from_secs(90);
+const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// Public views and events
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpStateView {
+    NotConfigured,
+    Disconnected,
+    Connecting,
+    Connected {
+        tool_count: usize,
+        allowed_tools: Vec<String>,
+        advertised_count: usize,
+        missing_whitelist: Vec<String>,
+    },
+    Degraded {
+        reason: String,
+        allowed_tools: Vec<String>,
+        missing_whitelist: Vec<String>,
+    },
+}
+
+impl McpStateView {
+    pub fn is_connected(&self) -> bool {
+        matches!(self, McpStateView::Connected { .. })
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            McpStateView::NotConfigured => "未配置".to_string(),
+            McpStateView::Disconnected => "未连接".to_string(),
+            McpStateView::Connecting => "连接中…".to_string(),
+            McpStateView::Connected { tool_count, .. } => format!("已连接 · {tool_count} 个工具"),
+            McpStateView::Degraded { reason, .. } => format!("降级：{reason}"),
+        }
+    }
+
+    pub fn available_tools(&self) -> Vec<String> {
+        match self {
+            McpStateView::Connected { allowed_tools, .. }
+            | McpStateView::Degraded { allowed_tools, .. } => allowed_tools.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelView {
+    pub configured: bool,
+    pub base_url: String,
+    pub model_name: String,
+    pub credential_ref: Option<String>,
+    pub has_api_key: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpView {
+    pub configured: bool,
+    pub enabled: bool,
+    pub server_name: String,
+    pub endpoint: String,
+    pub has_token: bool,
+    pub allowed_tools: Vec<String>,
+    pub status: McpStateView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyView {
+    pub primary: String,
+    pub alternatives: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub status: Option<RunStatus>,
+    pub queue_len: usize,
+    pub has_draft: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionView {
+    pub id: String,
+    pub title: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub scroll_anchor: Option<String>,
+    pub draft: String,
+    pub messages: Vec<ChatMessage>,
+    pub queue: Vec<QueuedMessage>,
+    pub queue_paused: bool,
+    pub active_run: Option<RunState>,
+    pub latest_run: Option<RunState>,
+    pub runs: Vec<RunState>,
+    pub tool_calls: Vec<ToolCallRecord>,
+    pub failure_step: Option<String>,
+    pub failure_reason: Option<String>,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateSnapshot {
+    pub active_session_id: Option<String>,
+    pub sessions: Vec<SessionSummary>,
+    pub current: Option<SessionView>,
+    pub model: ModelView,
+    pub mcp: McpView,
+    pub hotkey: HotkeyView,
+    pub recovery: RecoveryReport,
+}
+
+impl StateSnapshot {
+    /// Blank snapshot used when the backend failed to start or before the
+    /// first real snapshot arrives.
+    pub fn empty() -> Self {
+        Self {
+            active_session_id: None,
+            sessions: Vec::new(),
+            current: None,
+            model: ModelView {
+                configured: false,
+                base_url: String::new(),
+                model_name: String::new(),
+                credential_ref: None,
+                has_api_key: false,
+            },
+            mcp: McpView {
+                configured: false,
+                enabled: true,
+                server_name: DEFAULT_MCP_SERVER_NAME.to_string(),
+                endpoint: String::new(),
+                has_token: false,
+                allowed_tools: DEFAULT_MCP_ALLOWED_TOOLS
+                    .iter()
+                    .map(|tool| (*tool).to_string())
+                    .collect(),
+                status: McpStateView::NotConfigured,
+            },
+            hotkey: HotkeyView {
+                primary: crate::platform::windows::hotkey::DEFAULT_HOTKEY.to_string(),
+                alternatives: Vec::new(),
+            },
+            recovery: RecoveryReport::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoticeAction {
+    OpenModelSettings,
+    OpenMcpSettings,
+    RetryLast,
+    ContinueQueue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub level: NoticeLevel,
+    pub message: String,
+    pub action: Option<NoticeAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranslationEvent {
+    Started {
+        id: u64,
+    },
+    Delta {
+        id: u64,
+        delta: String,
+    },
+    Finished {
+        id: u64,
+        ok: bool,
+        cancelled: bool,
+        message: Option<String>,
+        translated: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpTestReport {
+    pub ok: bool,
+    pub server_name: String,
+    pub elapsed_ms: u64,
+    pub state: McpStateView,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum BackendEvent {
+    Snapshot(Box<StateSnapshot>),
+    App(AppEvent),
+    Translation(TranslationEvent),
+    ModelTest(ConnectionTestResult),
+    McpTest(McpTestReport),
+    Notice(Notice),
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelSettingsInput {
+    pub endpoint: String,
+    pub model_name: String,
+    /// Empty keeps the currently stored key.
+    pub api_key: String,
+    pub clear_api_key: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpSettingsInput {
+    pub enabled: bool,
+    pub server_name: String,
+    pub endpoint: String,
+    /// Empty keeps the currently stored token.
+    pub bearer_token: String,
+    pub clear_token: bool,
+    /// Comma/whitespace separated tool whitelist.
+    pub allowed_tools: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitOutcomeView {
+    Started { session_id: String, run_id: String },
+    Queued { session_id: String, item_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitError {
+    Empty,
+    ModelNotConfigured(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SubmitError::Empty => write!(f, "消息内容不能为空"),
+            SubmitError::ModelNotConfigured(message) | SubmitError::Internal(message) => {
+                write!(f, "{message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SubmitError {}
+
+// ---------------------------------------------------------------------------
+// Internal runtime state
+// ---------------------------------------------------------------------------
+
+struct McpRuntime {
+    service: Arc<McpService>,
+    policy: Arc<dyn ToolPolicy>,
+    view: McpStateView,
+    server_name: Option<String>,
+}
+
+struct ActiveRun {
+    run_id: String,
+    adapter: Arc<AgentAdapter>,
+    buffer: Arc<Mutex<RunBuffer>>,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+}
+
+#[derive(Debug, Default)]
+struct RunBuffer {
+    assistant_message_id: String,
+    text: String,
+    sources: Vec<SourceLink>,
+    last_seq: u64,
+    persisted_len: usize,
+    persisted_sources: usize,
+}
+
+struct ActiveTranslation {
+    id: u64,
+    adapter: Arc<AgentAdapter>,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+}
+
+struct RunExecution {
+    session_id: String,
+    run_id: String,
+    prompt: String,
+    history: Vec<ChatMessage>,
+    adapter: Arc<AgentAdapter>,
+    buffer: Arc<Mutex<RunBuffer>>,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+}
+
+struct RuntimeState {
+    mcp: McpRuntime,
+    active_runs: HashMap<String, Arc<ActiveRun>>,
+    translation: Option<ActiveTranslation>,
+    mcp_generation: u64,
+}
+
+struct BackendInner {
+    paths: AppPaths,
+    store: Store,
+    config_store: ConfigStore,
+    credentials: Arc<dyn CredentialStore>,
+    coordinator: SessionCoordinator,
+    handle: tokio::runtime::Handle,
+    event_tx: UnboundedSender<BackendEvent>,
+    config: Mutex<AppConfig>,
+    runtime: Mutex<RuntimeState>,
+    recovery: Mutex<RecoveryReport>,
+    translation_id: AtomicU64,
+    startup_notice: Mutex<Option<Notice>>,
+}
+
+/// Cheap cloneable handle to the backend runtime.
+#[derive(Clone)]
+pub struct Backend {
+    inner: Arc<BackendInner>,
+}
+
+impl Backend {
+    /// Open the persistent store, load config, run crash recovery, register
+    /// sessions/queues, and start background MCP connection if configured.
+    ///
+    /// Must be called from within a Tokio runtime context.
+    pub fn open(
+        paths: AppPaths,
+        credentials: Arc<dyn CredentialStore>,
+        event_tx: UnboundedSender<BackendEvent>,
+    ) -> Result<Self, String> {
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|error| format!("需要 Tokio runtime 才能启动后端：{error}"))?;
+        paths
+            .ensure_directories()
+            .map_err(|error| format!("创建 Metis 目录失败：{error}"))?;
+        let store = Store::open(paths.database_path())
+            .map_err(|error| format!("打开 SQLite 数据库失败：{error}"))?;
+        let config_store = ConfigStore::from_paths(&paths);
+
+        let mut startup_notice = None;
+        let config = match config_store.load() {
+            Ok(config) => config,
+            Err(metis_core::ConfigError::NotFound(_)) => config_store
+                .load_or_init()
+                .map_err(|error| format!("初始化 config.toml 失败：{error}"))?,
+            Err(error) => {
+                // Never overwrite a corrupt config automatically; run with
+                // defaults in memory and tell the user.
+                startup_notice = Some(Notice {
+                    level: NoticeLevel::Error,
+                    message: format!(
+                        "配置文件 ~/.metis/config.toml 无法加载：{error}。当前使用默认配置，修复后保存会覆盖它。"
+                    ),
+                    action: Some(NoticeAction::OpenModelSettings),
+                });
+                AppConfig::default()
+            }
+        };
+        config
+            .validate()
+            .map_err(|error| format!("config.toml 校验失败：{error}"))?;
+
+        let recovery = store
+            .recover_after_crash()
+            .map_err(|error| format!("启动崩溃恢复失败：{error}"))?;
+
+        let coordinator = SessionCoordinator::new();
+        let sessions = store
+            .list_sessions()
+            .map_err(|error| format!("加载会话列表失败：{error}"))?;
+        for session in &sessions {
+            coordinator.register_session(session.clone());
+            let queue_items = store
+                .list_queued_messages(&session.id)
+                .map_err(|error| format!("加载队列失败：{error}"))?;
+            let paused = store.queue_is_paused(&session.id).unwrap_or(false)
+                || !queue_items.is_empty() && recovery.paused_sessions.contains(&session.id);
+            coordinator
+                .restore_queue(
+                    &session.id,
+                    if paused {
+                        QueueState::Paused
+                    } else {
+                        QueueState::Active
+                    },
+                    queue_items,
+                )
+                .map_err(|error| format!("恢复队列失败：{error}"))?;
+        }
+        match store
+            .get_active_session_id()
+            .map_err(|error| format!("读取活跃会话失败：{error}"))?
+        {
+            Some(id) if coordinator.session(&id).is_some() => {
+                coordinator
+                    .set_active_session(Some(&id))
+                    .map_err(|error| format!("恢复活跃会话失败：{error}"))?;
+            }
+            _ => {
+                coordinator.set_active_session(None).ok();
+            }
+        }
+
+        let empty_policy: Arc<dyn ToolPolicy> = Arc::new(ReadOnlyToolPolicy::empty());
+        let initial_service = Arc::new(McpService::new(empty_policy.clone()));
+        let inner = Arc::new(BackendInner {
+            paths,
+            store,
+            config_store,
+            credentials,
+            coordinator,
+            handle,
+            event_tx,
+            config: Mutex::new(config.clone()),
+            runtime: Mutex::new(RuntimeState {
+                mcp: McpRuntime {
+                    service: initial_service,
+                    policy: empty_policy,
+                    view: McpStateView::NotConfigured,
+                    server_name: None,
+                },
+                active_runs: HashMap::new(),
+                translation: None,
+                mcp_generation: 0,
+            }),
+            recovery: Mutex::new(recovery),
+            translation_id: AtomicU64::new(0),
+            startup_notice: Mutex::new(startup_notice),
+        });
+        let backend = Self { inner };
+        backend.inner.apply_mcp_runtime(&config);
+        Ok(backend)
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.inner.paths
+    }
+
+    pub fn config(&self) -> AppConfig {
+        lock(&self.inner.config).clone()
+    }
+
+    /// Snapshot used by UI startup / restart tests.
+    pub fn snapshot(&self) -> StateSnapshot {
+        self.inner.snapshot()
+    }
+
+    pub fn take_startup_notice(&self) -> Option<Notice> {
+        lock(&self.inner.startup_notice).take()
+    }
+
+    // ---- drafts, scroll, session commands --------------------------------
+
+    pub fn save_draft(&self, session_id: &str, content: &str) -> Result<(), String> {
+        if content.is_empty() {
+            self.inner
+                .store
+                .delete_draft(session_id)
+                .map_err(|error| error.to_string())?;
+        } else {
+            self.inner
+                .store
+                .save_draft(session_id, content)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn save_scroll_anchor(
+        &self,
+        session_id: &str,
+        anchor: Option<String>,
+    ) -> Result<(), String> {
+        self.inner
+            .store
+            .set_scroll_anchor(session_id, anchor.as_deref())
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn new_session(&self) -> Result<SessionInfo, String> {
+        let session = self
+            .inner
+            .store
+            .create_session(DEFAULT_SESSION_TITLE)
+            .map_err(|error| format!("创建会话失败：{error}"))?;
+        self.inner.coordinator.register_session(session.clone());
+        self.inner
+            .store
+            .switch_active_session(&session.id, None)
+            .map_err(|error| format!("切换活跃会话失败：{error}"))?;
+        self.inner
+            .coordinator
+            .switch_session(&session.id)
+            .map_err(|error| format!("切换活跃会话失败：{error}"))?;
+        self.inner.emit_snapshot();
+        Ok(session)
+    }
+
+    pub fn switch_session(&self, session_id: &str) -> Result<(), String> {
+        if self.inner.coordinator.session(session_id).is_none() {
+            return Err(format!("会话不存在：{session_id}"));
+        }
+        self.inner
+            .store
+            .switch_active_session(session_id, None)
+            .map_err(|error| format!("切换活跃会话失败：{error}"))?;
+        self.inner
+            .coordinator
+            .switch_session(session_id)
+            .map_err(|error| format!("切换活跃会话失败：{error}"))?;
+        self.inner.emit_snapshot();
+        Ok(())
+    }
+
+    /// Search real SQLite history. Empty query lists all sessions.
+    pub fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>, String> {
+        let hits = self
+            .inner
+            .store
+            .search_sessions(query)
+            .map_err(|error| format!("搜索会话失败：{error}"))?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| self.inner.summary_from_hit(hit))
+            .collect())
+    }
+
+    // ---- model settings ---------------------------------------------------
+
+    pub fn save_model_settings(&self, input: ModelSettingsInput) -> Result<(), String> {
+        let endpoint = validate_endpoint(&input.endpoint, "Base URL")?;
+        let model_name = input.model_name.trim();
+        if model_name.is_empty() {
+            return Err("请填写模型名称".to_string());
+        }
+        let mut config = self.config();
+        if input.clear_api_key {
+            let _ = self.inner.credentials.delete(MODEL_CREDENTIAL_REF);
+            config.model.credential_ref = None;
+        } else if !input.api_key.trim().is_empty() {
+            self.inner
+                .credentials
+                .set(MODEL_CREDENTIAL_REF, input.api_key.trim())
+                .map_err(|error| format!("保存 API Key 到凭据管理器失败：{error}"))?;
+            config.model.credential_ref = Some(MODEL_CREDENTIAL_REF.to_string());
+        }
+        config.model.endpoint = endpoint;
+        config.model.model_name = model_name.to_string();
+        config
+            .validate()
+            .map_err(|error| format!("配置校验失败：{error}"))?;
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config;
+        self.inner.emit_snapshot();
+        self.inner.emit(BackendEvent::Notice(Notice {
+            level: NoticeLevel::Info,
+            message: "模型配置已保存".to_string(),
+            action: None,
+        }));
+        Ok(())
+    }
+
+    pub fn clear_model_key(&self) -> Result<(), String> {
+        let mut config = self.config();
+        let _ = self.inner.credentials.delete(MODEL_CREDENTIAL_REF);
+        if let Some(reference) = config.model.credential_ref.take() {
+            let _ = self.inner.credentials.delete(&reference);
+        }
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config;
+        self.inner.emit_snapshot();
+        Ok(())
+    }
+
+    pub fn test_model_settings(&self, input: ModelSettingsInput) {
+        let endpoint = input.endpoint.trim().to_string();
+        let model_name = input.model_name.trim().to_string();
+        let key = if !input.api_key.trim().is_empty() {
+            Some(input.api_key.trim().to_string())
+        } else if input.clear_api_key {
+            None
+        } else {
+            self.inner.stored_model_key()
+        };
+        let inner = self.inner.clone();
+        self.inner.handle.spawn(async move {
+            let result = match key {
+                Some(key) => test_model_connection(&endpoint, &model_name, &key).await,
+                None => ConnectionTestResult {
+                    ok: false,
+                    kind: Some(metis_agent::ConnectionErrorKind::InvalidConfig),
+                    http_status: None,
+                    elapsed_ms: 0,
+                    message: "请先填写 API Key（留空时使用已保存的密钥）。".to_string(),
+                },
+            };
+            let _ = inner.event_tx.send(BackendEvent::ModelTest(result));
+        });
+    }
+
+    // ---- MCP settings -----------------------------------------------------
+
+    pub fn save_mcp_settings(&self, input: McpSettingsInput) -> Result<(), String> {
+        let name = if input.server_name.trim().is_empty() {
+            DEFAULT_MCP_SERVER_NAME.to_string()
+        } else {
+            input.server_name.trim().to_string()
+        };
+        let endpoint_raw = input.endpoint.trim();
+        let endpoint = if endpoint_raw.is_empty() {
+            if input.enabled {
+                return Err("请填写 MCP Endpoint URL（例如 http://127.0.0.1:8787/mcp）".to_string());
+            }
+            None
+        } else {
+            Some(validate_endpoint(endpoint_raw, "MCP Endpoint URL")?)
+        };
+        let tools = parse_tool_list(&input.allowed_tools);
+
+        let mut config = self.config();
+        let old = config.mcp_servers.first().cloned();
+        let old_ref = old
+            .as_ref()
+            .and_then(|server| server.credential_ref.clone());
+        let new_ref = mcp_credential_ref(&name);
+        let mut credential_ref = None;
+        if input.clear_token {
+            if let Some(reference) = &old_ref {
+                let _ = self.inner.credentials.delete(reference);
+            }
+            let _ = self.inner.credentials.delete(&new_ref);
+        } else if !input.bearer_token.trim().is_empty() {
+            self.inner
+                .credentials
+                .set(&new_ref, input.bearer_token.trim())
+                .map_err(|error| format!("保存 MCP Token 到凭据管理器失败：{error}"))?;
+            credential_ref = Some(new_ref.clone());
+        } else if let Some(reference) = &old_ref {
+            if reference == &new_ref {
+                credential_ref = Some(new_ref.clone());
+            } else if let Ok(Some(secret)) = self.inner.credentials.get(reference) {
+                if self.inner.credentials.set(&new_ref, &secret).is_ok() {
+                    credential_ref = Some(new_ref.clone());
+                } else {
+                    credential_ref = Some(reference.clone());
+                }
+            } else {
+                credential_ref = Some(reference.clone());
+            }
+        }
+
+        let server = metis_core::McpServerConfig {
+            name,
+            endpoint,
+            command: old.and_then(|server| server.command),
+            credential_ref,
+            allowed_tools: tools,
+            enabled: input.enabled,
+        };
+        if config.mcp_servers.is_empty() {
+            config.mcp_servers.push(server);
+        } else {
+            config.mcp_servers[0] = server;
+        }
+        config
+            .validate()
+            .map_err(|error| format!("配置校验失败：{error}"))?;
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config.clone();
+        self.inner.apply_mcp_runtime(&config);
+        self.inner.emit_snapshot();
+        self.inner.emit(BackendEvent::Notice(Notice {
+            level: NoticeLevel::Info,
+            message: "MCP 配置已保存".to_string(),
+            action: None,
+        }));
+        Ok(())
+    }
+
+    pub fn clear_mcp_token(&self) -> Result<(), String> {
+        let mut config = self.config();
+        let name = config
+            .mcp_servers
+            .first()
+            .map(|server| server.name.clone())
+            .unwrap_or_else(|| DEFAULT_MCP_SERVER_NAME.to_string());
+        let old_ref = config
+            .mcp_servers
+            .first_mut()
+            .and_then(|server| server.credential_ref.take());
+        if let Some(reference) = old_ref {
+            let _ = self.inner.credentials.delete(&reference);
+        }
+        let _ = self.inner.credentials.delete(&mcp_credential_ref(&name));
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config;
+        self.inner.emit_snapshot();
+        Ok(())
+    }
+
+    /// Test the typed MCP settings (or refresh the live service when the
+    /// typed values match the saved configuration).
+    pub fn test_mcp_settings(&self, input: McpSettingsInput) {
+        let inner = self.inner.clone();
+        let prepared = self.inner.prepare_mcp_test(&input);
+        match prepared {
+            Err(report) => {
+                let _ = self.inner.event_tx.send(BackendEvent::McpTest(*report));
+            }
+            Ok(plan) => {
+                self.inner.handle.spawn(async move {
+                    let started = Instant::now();
+                    let report = match plan {
+                        McpTestPlan::Refresh { service } => match service.refresh().await {
+                            Ok(report) => report_to_mcp_test(&report, started.elapsed()),
+                            Err(error) => McpTestReport {
+                                ok: false,
+                                server_name: "refresh".to_string(),
+                                elapsed_ms: elapsed_ms(started),
+                                state: inner
+                                    .runtime
+                                    .lock()
+                                    .map(|runtime| runtime.mcp.view.clone())
+                                    .unwrap_or(McpStateView::Disconnected),
+                                message: format!("刷新工具目录失败：{error}"),
+                            },
+                        },
+                        McpTestPlan::Connect {
+                            config,
+                            service,
+                            server_name,
+                        } => {
+                            let result = service.connect(config).await;
+                            let report = match result {
+                                Ok(report) => report_to_mcp_test(&report, started.elapsed()),
+                                Err(error) => McpTestReport {
+                                    ok: false,
+                                    server_name: server_name.clone(),
+                                    elapsed_ms: elapsed_ms(started),
+                                    state: McpStateView::Degraded {
+                                        reason: format!(
+                                            "连接 MCP 服务 '{server_name}' 失败：{error}"
+                                        ),
+                                        allowed_tools: Vec::new(),
+                                        missing_whitelist: Vec::new(),
+                                    },
+                                    message: format!("连接 MCP 服务 '{server_name}' 失败：{error}"),
+                                },
+                            };
+                            service.disconnect().await;
+                            report
+                        }
+                    };
+                    let _ = inner.event_tx.send(BackendEvent::McpTest(report));
+                });
+            }
+        }
+    }
+
+    // ---- hotkey -----------------------------------------------------------
+
+    pub fn save_hotkey_config(
+        &self,
+        primary: &str,
+        alternatives: Vec<String>,
+    ) -> Result<(), String> {
+        let primary = primary.trim();
+        if primary.is_empty() {
+            return Err("快捷键不能为空".to_string());
+        }
+        let mut config = self.config();
+        config.hotkey.primary = primary.to_string();
+        config.hotkey.alternatives = alternatives
+            .into_iter()
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+        config
+            .validate()
+            .map_err(|error| format!("快捷键配置校验失败：{error}"))?;
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config;
+        self.inner.emit_snapshot();
+        Ok(())
+    }
+
+    // ---- chat submission / runs ------------------------------------------
+
+    pub fn submit_message(&self, content: String) -> Result<SubmitOutcomeView, SubmitError> {
+        let trimmed = content.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(SubmitError::Empty);
+        }
+        let config = self.config();
+        if !config.is_model_configured() {
+            return Err(SubmitError::ModelNotConfigured(
+                "模型尚未配置：请点击“配置模型”填写 Base URL、模型名称并保存 API Key。".to_string(),
+            ));
+        }
+        let api_key = self.inner.model_api_key(&config).ok_or_else(|| {
+            SubmitError::ModelNotConfigured(
+                "尚未保存 API Key：请在模型设置中填写 API Key 并保存。".to_string(),
+            )
+        })?;
+
+        let session = self
+            .inner
+            .ensure_active_session(&trimmed)
+            .map_err(SubmitError::Internal)?;
+        let session_id = session.id.clone();
+        let history = self
+            .inner
+            .store
+            .list_messages(&session_id)
+            .map_err(|error| SubmitError::Internal(format!("读取历史失败：{error}")))?;
+
+        match self
+            .inner
+            .coordinator
+            .submit_message(&session_id, content.clone())
+            .map_err(|error| SubmitError::Internal(format!("提交消息失败：{error}")))?
+        {
+            metis_core::SubmitOutcome::Queued(item) => {
+                let paused = self
+                    .inner
+                    .coordinator
+                    .queue_state(&session_id)
+                    .map(|state| state == QueueState::Paused)
+                    .unwrap_or(true);
+                self.inner
+                    .store
+                    .insert_queued_message(&item, paused)
+                    .map_err(|error| SubmitError::Internal(format!("保存队列失败：{error}")))?;
+                let _ = self.inner.store.delete_draft(&session_id);
+                let _ = self.inner.rename_if_default(&session_id, &trimmed);
+                self.inner.emit_snapshot();
+                Ok(SubmitOutcomeView::Queued {
+                    session_id,
+                    item_id: item.id,
+                })
+            }
+            metis_core::SubmitOutcome::RunStarted(run) => {
+                self.inner
+                    .persist_user_message(&session_id, &content, run.created_at);
+                let _ = self.inner.rename_if_default(&session_id, &trimmed);
+                match self.inner.start_agent_run(
+                    &config,
+                    &api_key,
+                    &session_id,
+                    run,
+                    content,
+                    history,
+                ) {
+                    Ok(()) => {
+                        let run_id = self
+                            .inner
+                            .coordinator
+                            .active_run(&session_id)
+                            .ok()
+                            .flatten()
+                            .map(|run| run.id)
+                            .unwrap_or_default();
+                        self.inner.emit_snapshot();
+                        Ok(SubmitOutcomeView::Started { session_id, run_id })
+                    }
+                    Err(error) => {
+                        // start_agent_run already finalized the failed run.
+                        self.inner.emit_snapshot();
+                        Err(SubmitError::Internal(error))
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn steer(&self, session_id: &str, content: String) -> Result<(), String> {
+        let content = content.trim().to_string();
+        if content.is_empty() {
+            return Err("调整内容不能为空".to_string());
+        }
+        let active = {
+            let runtime = lock(&self.inner.runtime);
+            runtime.active_runs.get(session_id).cloned()
+        };
+        let Some(active) = active else {
+            return Err("当前没有运行中的任务可以调整".to_string());
+        };
+        let inner = self.inner.clone();
+        let session_id = session_id.to_string();
+        self.inner.handle.spawn(async move {
+            match active.adapter.steer(content.clone()).await {
+                Ok(()) => {
+                    let now = Utc::now();
+                    let message = ChatMessage {
+                        id: format!("notice-{}", Uuid::new_v4()),
+                        session_id: session_id.clone(),
+                        role: MessageRole::System,
+                        content: format!("已调整当前任务：{content}"),
+                        sources: Vec::new(),
+                        format_version: CURRENT_MESSAGE_FORMAT_VERSION,
+                        provider_metadata: None,
+                        created_at: now,
+                    };
+                    let _ = inner.store.append_message(&message);
+                    inner.emit_snapshot();
+                    inner.emit(BackendEvent::Notice(Notice {
+                        level: NoticeLevel::Info,
+                        message: "已向当前任务发送调整指令".to_string(),
+                        action: None,
+                    }));
+                }
+                Err(error) => {
+                    inner.emit(BackendEvent::Notice(Notice {
+                        level: NoticeLevel::Warning,
+                        message: format!("调整当前任务失败：{error}"),
+                        action: None,
+                    }));
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub fn cancel_active(&self, session_id: &str) -> Result<(), String> {
+        self.inner.cancel_session_run(session_id)
+    }
+
+    // ---- queue management -------------------------------------------------
+
+    pub fn edit_queued(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        content: String,
+    ) -> Result<(), String> {
+        let text = content.trim();
+        if text.is_empty() {
+            return Err("排队消息内容不能为空".to_string());
+        }
+        self.inner
+            .coordinator
+            .edit_queued_message(session_id, item_id, text)
+            .map_err(|error| format!("编辑排队消息失败：{error}"))?;
+        self.inner
+            .store
+            .update_queued_message_content(item_id, text)
+            .map_err(|error| format!("保存排队消息失败：{error}"))?;
+        self.inner.emit_snapshot();
+        Ok(())
+    }
+
+    pub fn delete_queued(&self, session_id: &str, item_id: &str) -> Result<(), String> {
+        self.inner
+            .coordinator
+            .delete_queued_message(session_id, item_id)
+            .map_err(|error| format!("删除排队消息失败：{error}"))?;
+        self.inner
+            .store
+            .delete_queued_message(item_id)
+            .map_err(|error| format!("删除排队消息失败：{error}"))?;
+        self.inner.emit_snapshot();
+        Ok(())
+    }
+
+    pub fn pause_queue(&self, session_id: &str) -> Result<(), String> {
+        self.inner
+            .coordinator
+            .pause_queue(session_id)
+            .map_err(|error| format!("暂停队列失败：{error}"))?;
+        self.inner
+            .store
+            .set_queue_paused(session_id, true)
+            .map_err(|error| format!("保存队列状态失败：{error}"))?;
+        self.inner.emit_snapshot();
+        Ok(())
+    }
+
+    /// Resume the session queue and automatically dispatch the head item.
+    pub fn resume_queue(&self, session_id: &str) -> Result<(), String> {
+        self.inner
+            .coordinator
+            .resume_queue(session_id)
+            .map_err(|error| format!("恢复队列失败：{error}"))?;
+        self.inner
+            .store
+            .set_queue_paused(session_id, false)
+            .map_err(|error| format!("保存队列状态失败：{error}"))?;
+        let dispatched = self.inner.dispatch_next(session_id)?;
+        if !dispatched {
+            self.inner.emit_snapshot();
+        }
+        Ok(())
+    }
+
+    /// Retry the most recent user message in this session without duplicating
+    /// it in the transcript.
+    pub fn retry_last(&self, session_id: &str) -> Result<(), String> {
+        if self.inner.coordinator.session(session_id).is_none() {
+            return Err(format!("会话不存在：{session_id}"));
+        }
+        if self
+            .inner
+            .coordinator
+            .active_run(session_id)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("当前会话仍在运行，请先停止或等待完成".to_string());
+        }
+        let config = self.config();
+        if !config.is_model_configured() {
+            return Err("模型尚未配置，请先在设置中完成配置".to_string());
+        }
+        let api_key = self
+            .inner
+            .model_api_key(&config)
+            .ok_or_else(|| "尚未保存 API Key，请先在模型设置中填写".to_string())?;
+        let messages = self
+            .inner
+            .store
+            .list_messages(session_id)
+            .map_err(|error| format!("读取历史失败：{error}"))?;
+        let Some(index) = messages.iter().rposition(|message| {
+            message.role == MessageRole::User && !message.content.trim().is_empty()
+        }) else {
+            return Err("当前会话没有可重试的用户消息".to_string());
+        };
+        let prompt = messages[index].content.clone();
+        let history = messages[..index].to_vec();
+        let run = self
+            .inner
+            .coordinator
+            .start_run(session_id)
+            .map_err(|error| format!("启动重试失败：{error}"))?;
+        self.inner
+            .start_agent_run(&config, &api_key, session_id, run, prompt, history)?;
+        self.inner.emit_snapshot();
+        Ok(())
+    }
+
+    // ---- translation ------------------------------------------------------
+
+    pub fn start_translation(&self, text: String) -> Result<(), String> {
+        let source = text.trim().to_string();
+        if source.is_empty() {
+            return Err("请输入要翻译的文本".to_string());
+        }
+        let config = self.config();
+        if !config.is_model_configured() {
+            return Err("模型尚未配置：请先完成模型设置后再翻译".to_string());
+        }
+        let api_key = self
+            .inner
+            .model_api_key(&config)
+            .ok_or_else(|| "尚未保存 API Key：请先在模型设置中填写".to_string())?;
+
+        // Cancel any previous translation before starting a new one.
+        self.inner.cancel_translation();
+        let id = self.inner.translation_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let adapter = self.inner.build_translation_adapter(&config, &api_key)?;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        {
+            let mut runtime = lock(&self.inner.runtime);
+            runtime.translation = Some(ActiveTranslation {
+                id,
+                adapter: adapter.clone(),
+                cancel_flag: cancel_flag.clone(),
+                cancel_notify: cancel_notify.clone(),
+            });
+        }
+        self.inner
+            .emit(BackendEvent::Translation(TranslationEvent::Started { id }));
+        let inner = self.inner.clone();
+        self.inner.handle.spawn(async move {
+            let (tx, mut rx) = unbounded_channel::<AppEvent>();
+            let request =
+                RunRequest::new("translation-ephemeral", format!("translate-{id}"), source);
+            let adapter_for_run = adapter.clone();
+            let run_fut = async move { adapter_for_run.run_turn(request, tx).await };
+            tokio::pin!(run_fut);
+            let mut outcome: Option<Result<RunOutcome, AdapterError>> = None;
+            let mut translated = String::new();
+            let mut cancelled = false;
+            loop {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel_notify.notified() => {
+                        cancelled = true;
+                        break;
+                    }
+                    result = &mut run_fut, if outcome.is_none() => {
+                        outcome = Some(result);
+                        while let Ok(event) = rx.try_recv() {
+                            if let AppEventKind::TextDelta { delta } = event.kind {
+                                translated.push_str(&delta);
+                                inner.emit(BackendEvent::Translation(TranslationEvent::Delta {
+                                    id,
+                                    delta,
+                                }));
+                            }
+                        }
+                        break;
+                    }
+                    event = rx.recv() => {
+                        if let Some(event) = event
+                            && let AppEventKind::TextDelta { delta } = event.kind
+                        {
+                            translated.push_str(&delta);
+                            inner.emit(BackendEvent::Translation(TranslationEvent::Delta {
+                                id,
+                                delta,
+                            }));
+                        }
+                    }
+                }
+            }
+            // Clear the active translation slot if it is still us.
+            {
+                let mut runtime = lock(&inner.runtime);
+                if runtime
+                    .translation
+                    .as_ref()
+                    .is_some_and(|active| active.id == id)
+                {
+                    runtime.translation = None;
+                }
+            }
+            if cancelled || cancel_flag.load(Ordering::SeqCst) {
+                inner.emit(BackendEvent::Translation(TranslationEvent::Finished {
+                    id,
+                    ok: false,
+                    cancelled: true,
+                    message: Some("翻译已取消".to_string()),
+                    translated,
+                }));
+                return;
+            }
+            match outcome {
+                Some(Ok(result)) => {
+                    if result.status == RunStatus::Succeeded
+                        && result
+                            .message
+                            .as_deref()
+                            .is_some_and(|text| !text.trim().is_empty())
+                    {
+                        let final_text = result.message.unwrap_or(translated);
+                        inner.emit(BackendEvent::Translation(TranslationEvent::Finished {
+                            id,
+                            ok: true,
+                            cancelled: false,
+                            message: None,
+                            translated: final_text,
+                        }));
+                    } else {
+                        inner.emit(BackendEvent::Translation(TranslationEvent::Finished {
+                            id,
+                            ok: false,
+                            cancelled: result.status == RunStatus::Cancelled,
+                            message: result.message.or_else(|| Some("翻译失败".to_string())),
+                            translated,
+                        }));
+                    }
+                }
+                Some(Err(error)) => {
+                    inner.emit(BackendEvent::Translation(TranslationEvent::Finished {
+                        id,
+                        ok: false,
+                        cancelled: false,
+                        message: Some(format!("翻译失败：{error}")),
+                        translated,
+                    }));
+                }
+                None => {
+                    inner.emit(BackendEvent::Translation(TranslationEvent::Finished {
+                        id,
+                        ok: false,
+                        cancelled: true,
+                        message: Some("翻译已取消".to_string()),
+                        translated,
+                    }));
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub fn cancel_translation(&self) {
+        self.inner.cancel_translation();
+    }
+
+    /// Explicit "加入当前对话": write the translation into the active main
+    /// session's SQLite history. Nothing is written before this call.
+    pub fn commit_translation(&self, source: String, translated: String) -> Result<String, String> {
+        if translated.trim().is_empty() {
+            return Err("没有可加入对话的译文".to_string());
+        }
+        let session = self
+            .inner
+            .ensure_active_session(&source)
+            .map_err(|error| format!("准备当前会话失败：{error}"))?;
+        let mut context = TranslationContext::new(source.trim());
+        context.set_translated_text(translated.trim());
+        let message = context
+            .to_main_session_message(&session.id)
+            .ok_or_else(|| "没有可加入对话的译文".to_string())?;
+        self.inner
+            .store
+            .append_message(&message)
+            .map_err(|error| format!("写入当前会话失败：{error}"))?;
+        self.inner.emit_snapshot();
+        Ok(session.id)
+    }
+
+    // ---- history clearing -------------------------------------------------
+
+    pub fn clear_history(&self) -> Result<ClearSummary, String> {
+        self.inner.cancel_all_runs();
+        let summary = self
+            .inner
+            .store
+            .clear_history()
+            .map_err(|error| format!("清除本地历史失败：{error}"))?;
+        self.inner.coordinator.reset();
+        {
+            let mut runtime = lock(&self.inner.runtime);
+            runtime.active_runs.clear();
+        }
+        *lock(&self.inner.recovery) = RecoveryReport::default();
+        self.inner.emit_snapshot();
+        Ok(summary)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP test planning
+// ---------------------------------------------------------------------------
+
+enum McpTestPlan {
+    Refresh {
+        service: Arc<McpService>,
+    },
+    Connect {
+        config: AgentMcpServerConfig,
+        service: Arc<McpService>,
+        server_name: String,
+    },
+}
+
+fn report_to_mcp_test(report: &metis_agent::ConnectionReport, elapsed: Duration) -> McpTestReport {
+    let state = match &report.status {
+        McpStatus::Connected => McpStateView::Connected {
+            tool_count: report.allowed_tools.len(),
+            allowed_tools: report.allowed_tools.clone(),
+            advertised_count: report.advertised_count,
+            missing_whitelist: report.missing_whitelist.clone(),
+        },
+        McpStatus::Degraded { reason } => McpStateView::Degraded {
+            reason: reason.clone(),
+            allowed_tools: report.allowed_tools.clone(),
+            missing_whitelist: report.missing_whitelist.clone(),
+        },
+        McpStatus::Disconnected => McpStateView::Disconnected,
+    };
+    let ok = report.status.is_connected();
+    let message = if ok {
+        format!(
+            "已连接 {}，可用工具：{}",
+            report.server_name,
+            if report.allowed_tools.is_empty() {
+                "无".to_string()
+            } else {
+                report.allowed_tools.join(", ")
+            }
+        )
+    } else if let McpStatus::Degraded { reason } = &report.status {
+        format!("已连接但处于降级状态：{reason}")
+    } else {
+        format!("连接 {} 失败", report.server_name)
+    };
+    McpTestReport {
+        ok,
+        server_name: report.server_name.clone(),
+        elapsed_ms: duration_ms(elapsed),
+        state,
+        message,
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    duration_ms(started.elapsed())
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+// ---------------------------------------------------------------------------
+// BackendInner implementation
+// ---------------------------------------------------------------------------
+
+impl BackendInner {
+    fn emit(&self, event: BackendEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
+    fn emit_snapshot(&self) {
+        let snapshot = self.snapshot();
+        self.emit(BackendEvent::Snapshot(Box::new(snapshot)));
+    }
+
+    fn snapshot(&self) -> StateSnapshot {
+        let config = lock(&self.config).clone();
+        let recovery = lock(&self.recovery).clone();
+        let model = self.model_view(&config);
+        let mcp = self.mcp_view(&config);
+        let sessions = self
+            .store
+            .search_sessions("")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|hit| self.summary_from_hit(hit))
+            .collect();
+        let active_session_id = self.coordinator.active_session_id();
+        let current = active_session_id
+            .as_deref()
+            .and_then(|session_id| self.build_session_view(session_id));
+        StateSnapshot {
+            active_session_id,
+            sessions,
+            current,
+            model,
+            mcp,
+            hotkey: HotkeyView {
+                primary: config.hotkey.primary,
+                alternatives: config.hotkey.alternatives,
+            },
+            recovery,
+        }
+    }
+
+    fn summary_from_hit(&self, hit: SessionSearchHit) -> SessionSummary {
+        let queue_len = self
+            .coordinator
+            .queued_messages(&hit.session.id)
+            .map(|items| items.len())
+            .unwrap_or(0);
+        let has_draft = self
+            .store
+            .get_draft(&hit.session.id)
+            .ok()
+            .flatten()
+            .is_some_and(|draft| !draft.content.trim().is_empty());
+        let latest_status = self
+            .store
+            .list_runs(&hit.session.id)
+            .ok()
+            .and_then(|runs| runs.last().map(|run| run.status))
+            .or(hit.latest_run_status);
+        let summary = hit
+            .snippet
+            .unwrap_or_default()
+            .replace('\n', " ")
+            .trim()
+            .chars()
+            .take(80)
+            .collect::<String>();
+        SessionSummary {
+            id: hit.session.id,
+            title: hit.session.title,
+            summary,
+            created_at: hit.session.created_at,
+            updated_at: hit.session.updated_at,
+            status: latest_status,
+            queue_len,
+            has_draft,
+        }
+    }
+
+    fn build_session_view(&self, session_id: &str) -> Option<SessionView> {
+        let session = self
+            .store
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .or_else(|| self.coordinator.session(session_id))?;
+        let mut messages = self.store.list_messages(session_id).unwrap_or_default();
+        let draft = self
+            .store
+            .get_draft(session_id)
+            .ok()
+            .flatten()
+            .map(|draft| draft.content)
+            .unwrap_or_default();
+        let queue = self
+            .coordinator
+            .queued_messages(session_id)
+            .unwrap_or_default();
+        let queue_paused = self
+            .coordinator
+            .queue_state(session_id)
+            .map(|state| state == QueueState::Paused)
+            .unwrap_or(false);
+        let active_run = self.coordinator.active_run(session_id).ok().flatten();
+        // Overlay live streaming buffer so snapshots stay authoritative.
+        {
+            let runtime = lock(&self.runtime);
+            if let Some(active) = runtime.active_runs.get(session_id) {
+                let buffer = lock(&active.buffer);
+                if let Some(message) = messages
+                    .iter_mut()
+                    .find(|message| message.id == buffer.assistant_message_id)
+                {
+                    message.content = buffer.text.clone();
+                    message.sources = buffer.sources.clone();
+                }
+            }
+        }
+        let runs = self.store.list_runs(session_id).unwrap_or_default();
+        let latest_run = runs.last().cloned();
+        let tool_calls = latest_run
+            .as_ref()
+            .map(|run| {
+                self.store
+                    .list_tool_calls_for_run(&run.id)
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let failure_step = latest_run.as_ref().and_then(|run| {
+            if matches!(
+                run.status,
+                RunStatus::Failed | RunStatus::Cancelled | RunStatus::Unverified
+            ) {
+                Some(classify_failure(run, &tool_calls))
+            } else {
+                None
+            }
+        });
+        let failure_reason = latest_run.as_ref().and_then(|run| {
+            if matches!(
+                run.status,
+                RunStatus::Failed | RunStatus::Cancelled | RunStatus::Unverified
+            ) {
+                Some(
+                    run.error_message
+                        .clone()
+                        .unwrap_or_else(|| match run.status {
+                            RunStatus::Cancelled => "本轮已取消".to_string(),
+                            RunStatus::Unverified => "本轮结果未验证".to_string(),
+                            _ => "模型返回错误".to_string(),
+                        }),
+                )
+            } else {
+                None
+            }
+        });
+        // Truncation is persisted as a trailing system notice while the run
+        // itself succeeded; surface it as a failure banner too.
+        let truncated_notice = messages.last().and_then(|message| {
+            if message.role == MessageRole::System
+                && (message.content.starts_with("本轮输出被截断")
+                    || message.content.starts_with("本轮失败")
+                    || message.content.starts_with("已取消本轮"))
+            {
+                Some(message.content.clone())
+            } else {
+                None
+            }
+        });
+        let (failure_step, failure_reason) = if active_run.is_none() {
+            match (failure_step, failure_reason) {
+                (Some(step), Some(reason)) => (Some(step), Some(reason)),
+                _ => match truncated_notice {
+                    Some(notice) => {
+                        let step = if notice.contains("（连接）") {
+                            "连接".to_string()
+                        } else if notice.contains("（工具）") {
+                            "工具".to_string()
+                        } else {
+                            "模型".to_string()
+                        };
+                        (Some(step), Some(notice))
+                    }
+                    None => (None, None),
+                },
+            }
+        } else {
+            (None, None)
+        };
+        let has_user_message = messages
+            .iter()
+            .any(|message| message.role == MessageRole::User && !message.content.trim().is_empty());
+        let retryable = failure_step.is_some() && has_user_message && active_run.is_none();
+        Some(SessionView {
+            id: session.id,
+            title: session.title,
+            created_at: session.created_at,
+            updated_at: session.updated_at,
+            scroll_anchor: session.scroll_anchor,
+            draft,
+            messages,
+            queue,
+            queue_paused,
+            active_run,
+            latest_run,
+            runs,
+            tool_calls,
+            failure_step,
+            failure_reason,
+            retryable,
+        })
+    }
+
+    fn model_view(&self, config: &AppConfig) -> ModelView {
+        ModelView {
+            configured: config.is_model_configured(),
+            base_url: config.model.endpoint.clone(),
+            model_name: config.model.model_name.clone(),
+            credential_ref: config.model.credential_ref.clone(),
+            has_api_key: self.model_api_key(config).is_some(),
+        }
+    }
+
+    fn mcp_view(&self, config: &AppConfig) -> McpView {
+        let server = config.mcp_servers.first();
+        let server_name = server
+            .map(|server| server.name.clone())
+            .unwrap_or_else(|| DEFAULT_MCP_SERVER_NAME.to_string());
+        let enabled = server.map(|server| server.enabled).unwrap_or(true);
+        let endpoint = server
+            .and_then(|server| server.endpoint.clone())
+            .unwrap_or_default();
+        let has_token = server
+            .and_then(|server| server.credential_ref.as_deref())
+            .and_then(|reference| self.credentials.get(reference).ok().flatten())
+            .is_some_and(|secret| !secret.trim().is_empty());
+        let allowed_tools = server
+            .map(|server| server.allowed_tools.clone())
+            .unwrap_or_else(|| {
+                DEFAULT_MCP_ALLOWED_TOOLS
+                    .iter()
+                    .map(|tool| (*tool).to_string())
+                    .collect()
+            });
+        let status = lock(&self.runtime).mcp.view.clone();
+        McpView {
+            configured: server.is_some(),
+            enabled,
+            server_name,
+            endpoint,
+            has_token,
+            allowed_tools,
+            status,
+        }
+    }
+
+    fn model_credential_ref(config: &AppConfig) -> String {
+        config
+            .model
+            .credential_ref
+            .clone()
+            .filter(|reference| !reference.trim().is_empty())
+            .unwrap_or_else(|| MODEL_CREDENTIAL_REF.to_string())
+    }
+
+    fn model_api_key(&self, config: &AppConfig) -> Option<String> {
+        let reference = Self::model_credential_ref(config);
+        self.credentials
+            .get(&reference)
+            .ok()
+            .flatten()
+            .filter(|secret| !secret.trim().is_empty())
+            .or_else(|| {
+                if reference != MODEL_CREDENTIAL_REF {
+                    self.credentials
+                        .get(MODEL_CREDENTIAL_REF)
+                        .ok()
+                        .flatten()
+                        .filter(|secret| !secret.trim().is_empty())
+                } else {
+                    None
+                }
+            })
+    }
+
+    fn stored_model_key(&self) -> Option<String> {
+        self.model_api_key(&lock(&self.config).clone())
+    }
+
+    // ---- MCP runtime ------------------------------------------------------
+
+    fn apply_mcp_runtime(self: &Arc<Self>, config: &AppConfig) {
+        let policy = build_policy(config);
+        let service =
+            Arc::new(McpService::new(policy.clone()).with_call_timeout(MCP_CONNECT_TIMEOUT));
+        let enabled_server = config.mcp_servers.iter().find(|server| {
+            server.enabled
+                && server
+                    .endpoint
+                    .as_deref()
+                    .is_some_and(|endpoint| !endpoint.trim().is_empty())
+        });
+        if let Some(server) = enabled_server {
+            let server_name = server.name.trim().to_string();
+            let endpoint = server.endpoint.clone().unwrap_or_default();
+            let token = server
+                .credential_ref
+                .as_deref()
+                .and_then(|reference| self.credentials.get(reference).ok().flatten())
+                .filter(|secret| !secret.trim().is_empty());
+            let mut agent_config = AgentMcpServerConfig::http(server_name.clone(), endpoint.trim())
+                .with_call_timeout(MCP_CONNECT_TIMEOUT);
+            if let Some(token) = token {
+                agent_config = agent_config.with_bearer_token(token);
+            }
+            let generation = {
+                let mut runtime = lock(&self.runtime);
+                runtime.mcp = McpRuntime {
+                    service: service.clone(),
+                    policy,
+                    view: McpStateView::Connecting,
+                    server_name: Some(server_name.clone()),
+                };
+                runtime.mcp_generation = runtime.mcp_generation.saturating_add(1);
+                runtime.mcp_generation
+            };
+            let inner = self.clone();
+            self.handle.spawn(async move {
+                let result = service.connect(agent_config).await;
+                let view = match result {
+                    Ok(report) => view_from_report(&report),
+                    Err(error) => McpStateView::Degraded {
+                        reason: format!("连接 MCP 服务 '{server_name}' 失败：{error}"),
+                        allowed_tools: Vec::new(),
+                        missing_whitelist: Vec::new(),
+                    },
+                };
+                let mut runtime = lock(&inner.runtime);
+                if runtime.mcp_generation != generation
+                    || !Arc::ptr_eq(&runtime.mcp.service, &service)
+                {
+                    return;
+                }
+                runtime.mcp.view = view;
+                drop(runtime);
+                inner.emit_snapshot();
+            });
+        } else {
+            let view = if config.mcp_servers.is_empty() {
+                McpStateView::NotConfigured
+            } else {
+                McpStateView::Disconnected
+            };
+            let mut runtime = lock(&self.runtime);
+            runtime.mcp = McpRuntime {
+                service,
+                policy,
+                view,
+                server_name: None,
+            };
+            runtime.mcp_generation = runtime.mcp_generation.saturating_add(1);
+        }
+    }
+
+    fn prepare_mcp_test(
+        &self,
+        input: &McpSettingsInput,
+    ) -> Result<McpTestPlan, Box<McpTestReport>> {
+        let name = if input.server_name.trim().is_empty() {
+            DEFAULT_MCP_SERVER_NAME.to_string()
+        } else {
+            input.server_name.trim().to_string()
+        };
+        let endpoint = match validate_endpoint(&input.endpoint, "MCP Endpoint URL") {
+            Ok(endpoint) => endpoint,
+            Err(message) => {
+                return Err(Box::new(McpTestReport {
+                    ok: false,
+                    server_name: name,
+                    elapsed_ms: 0,
+                    state: McpStateView::NotConfigured,
+                    message,
+                }));
+            }
+        };
+        let tools = parse_tool_list(&input.allowed_tools);
+        let token = if input.clear_token {
+            None
+        } else if !input.bearer_token.trim().is_empty() {
+            Some(input.bearer_token.trim().to_string())
+        } else {
+            let config = lock(&self.config);
+            config
+                .mcp_servers
+                .first()
+                .and_then(|server| server.credential_ref.as_deref())
+                .and_then(|reference| self.credentials.get(reference).ok().flatten())
+                .filter(|secret| !secret.trim().is_empty())
+        };
+
+        // Refresh the live service when the typed values match the saved
+        // configuration and it is already connected.
+        {
+            let config = lock(&self.config).clone();
+            let saved = config.mcp_servers.first();
+            let matches = saved.is_some_and(|server| {
+                server.name.trim() == name
+                    && server.endpoint.as_deref().map(str::trim) == Some(endpoint.as_str())
+                    && server.allowed_tools == tools
+                    && server.enabled == input.enabled
+                    && input.bearer_token.trim().is_empty()
+                    && !input.clear_token
+            });
+            if matches {
+                let runtime = lock(&self.runtime);
+                let connected = matches!(
+                    runtime.mcp.view,
+                    McpStateView::Connected { .. } | McpStateView::Degraded { .. }
+                );
+                if connected && runtime.mcp.server_name.as_deref() == Some(name.as_str()) {
+                    let service = runtime.mcp.service.clone();
+                    return Ok(McpTestPlan::Refresh { service });
+                }
+            }
+        }
+
+        let mut test_config = metis_core::AppConfig::default();
+        test_config.mcp_servers.push(metis_core::McpServerConfig {
+            name: name.clone(),
+            endpoint: Some(endpoint.clone()),
+            command: None,
+            credential_ref: None,
+            allowed_tools: tools,
+            enabled: true,
+        });
+        let policy = build_policy(&test_config);
+        let service = Arc::new(McpService::new(policy).with_call_timeout(MCP_CONNECT_TIMEOUT));
+        let mut agent_config = AgentMcpServerConfig::http(name.clone(), endpoint)
+            .with_call_timeout(MCP_CONNECT_TIMEOUT);
+        if let Some(token) = token {
+            agent_config = agent_config.with_bearer_token(token);
+        }
+        Ok(McpTestPlan::Connect {
+            config: agent_config,
+            service,
+            server_name: name,
+        })
+    }
+
+    // ---- sessions and runs ------------------------------------------------
+
+    fn ensure_active_session(&self, seed: &str) -> Result<SessionInfo, String> {
+        if let Some(active) = self.coordinator.active_session_id()
+            && let Some(session) = self.coordinator.session(&active)
+        {
+            return Ok(session);
+        }
+        let title = derive_title(seed);
+        let session = self
+            .store
+            .create_session(&title)
+            .map_err(|error| format!("创建会话失败：{error}"))?;
+        self.coordinator.register_session(session.clone());
+        self.store
+            .switch_active_session(&session.id, None)
+            .map_err(|error| format!("切换活跃会话失败：{error}"))?;
+        self.coordinator
+            .switch_session(&session.id)
+            .map_err(|error| format!("切换活跃会话失败：{error}"))?;
+        Ok(session)
+    }
+
+    fn rename_if_default(&self, session_id: &str, content: &str) -> Result<(), String> {
+        let Some(session) = self
+            .store
+            .get_session(session_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(());
+        };
+        let title = session.title.trim();
+        if title == DEFAULT_SESSION_TITLE || title.is_empty() {
+            let derived = derive_title(content);
+            self.store
+                .update_session_title(session_id, &derived)
+                .map_err(|error| error.to_string())?;
+            self.coordinator.set_session_title(session_id, derived);
+        }
+        Ok(())
+    }
+
+    fn persist_user_message(&self, session_id: &str, content: &str, created_at: DateTime<Utc>) {
+        let message = ChatMessage {
+            id: format!("user-{}", Uuid::new_v4()),
+            session_id: session_id.to_string(),
+            role: MessageRole::User,
+            content: content.to_string(),
+            sources: Vec::new(),
+            format_version: CURRENT_MESSAGE_FORMAT_VERSION,
+            provider_metadata: None,
+            created_at,
+        };
+        if let Err(error) = self.store.commit_message(&message) {
+            tracing::warn!(%error, "failed to persist user message");
+        }
+    }
+
+    fn start_agent_run(
+        self: &Arc<Self>,
+        config: &AppConfig,
+        api_key: &str,
+        session_id: &str,
+        run: RunState,
+        prompt: String,
+        history: Vec<ChatMessage>,
+    ) -> Result<(), String> {
+        let now = run.created_at;
+        let assistant = ChatMessage {
+            id: format!("assistant-{}", run.id),
+            session_id: session_id.to_string(),
+            role: MessageRole::Assistant,
+            content: String::new(),
+            sources: Vec::new(),
+            format_version: CURRENT_MESSAGE_FORMAT_VERSION,
+            provider_metadata: Some(serde_json::json!({ "run_id": run.id })),
+            created_at: now,
+        };
+        self.store
+            .append_message(&assistant)
+            .map_err(|error| format!("保存助手占位消息失败：{error}"))?;
+        self.store
+            .upsert_run(&run)
+            .map_err(|error| format!("保存运行状态失败：{error}"))?;
+
+        let adapter = match self.build_chat_adapter(config, api_key) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                let message = format!("无法启动模型请求：{error}");
+                self.finalize_failed_start(session_id, &run, &assistant.id, &message);
+                return Err(message);
+            }
+        };
+        let buffer = Arc::new(Mutex::new(RunBuffer {
+            assistant_message_id: assistant.id.clone(),
+            ..RunBuffer::default()
+        }));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        let active = Arc::new(ActiveRun {
+            run_id: run.id.clone(),
+            adapter: adapter.clone(),
+            buffer: buffer.clone(),
+            cancel_flag: cancel_flag.clone(),
+            cancel_notify: cancel_notify.clone(),
+        });
+        {
+            let mut runtime = lock(&self.runtime);
+            runtime.active_runs.insert(session_id.to_string(), active);
+        }
+        let inner = self.clone();
+        let session_id_owned = session_id.to_string();
+        let run_id = run.id.clone();
+        let prompt_for_task = prompt;
+        let inner_for_task = inner.clone();
+        self.handle.spawn(async move {
+            inner_for_task
+                .execute_run(RunExecution {
+                    session_id: session_id_owned,
+                    run_id,
+                    prompt: prompt_for_task,
+                    history,
+                    adapter,
+                    buffer,
+                    cancel_flag,
+                    cancel_notify,
+                })
+                .await;
+            drop(inner);
+        });
+        Ok(())
+    }
+
+    fn finalize_failed_start(
+        &self,
+        session_id: &str,
+        run: &RunState,
+        assistant_id: &str,
+        message: &str,
+    ) {
+        let _ = self.store.update_message(assistant_id, "", &[]);
+        // Synthesize a terminal event through the coordinator so the queue is
+        // paused and the run marked failed.
+        let event = AppEvent {
+            session_id: session_id.to_string(),
+            run_id: run.id.clone(),
+            seq: 1,
+            timestamp: Utc::now(),
+            kind: AppEventKind::RunFinished {
+                status: RunStatus::Failed,
+                message: Some(message.to_string()),
+            },
+        };
+        let _ = self.coordinator.handle_event(event.clone());
+        if let Some(updated) = self.coordinator.run(&run.id) {
+            let _ = self.store.upsert_run(&updated);
+        }
+        let _ = self.store.append_message(&ChatMessage {
+            id: format!("notice-{}", Uuid::new_v4()),
+            session_id: session_id.to_string(),
+            role: MessageRole::System,
+            content: format!("本轮失败（模型）：{message}"),
+            sources: Vec::new(),
+            format_version: CURRENT_MESSAGE_FORMAT_VERSION,
+            provider_metadata: None,
+            created_at: Utc::now(),
+        });
+        let _ = self.store.set_queue_paused(session_id, true);
+        self.emit(BackendEvent::App(event));
+    }
+
+    fn dispatch_next(self: &Arc<Self>, session_id: &str) -> Result<bool, String> {
+        let config = lock(&self.config).clone();
+        let api_key = if config.is_model_configured() {
+            self.model_api_key(&config)
+        } else {
+            None
+        };
+        let Some(api_key) = api_key else {
+            // Keep the queue paused until the model is configured again.
+            let _ = self.coordinator.pause_queue(session_id);
+            let _ = self.store.set_queue_paused(session_id, true);
+            self.emit(BackendEvent::Notice(Notice {
+                level: NoticeLevel::Warning,
+                message: "队列已暂停：请先完成模型与 API Key 配置后继续队列。".to_string(),
+                action: Some(NoticeAction::OpenModelSettings),
+            }));
+            self.emit_snapshot();
+            return Ok(false);
+        };
+        let Some(dispatch) = self
+            .coordinator
+            .dispatch_next(session_id)
+            .map_err(|error| format!("派发队列失败：{error}"))?
+        else {
+            return Ok(false);
+        };
+        let queued = dispatch.queued_message;
+        let run = dispatch.run;
+        let history = self
+            .store
+            .list_messages(session_id)
+            .map_err(|error| format!("读取历史失败：{error}"))?;
+        // Persist as a user message without touching the current draft.
+        let user_message = ChatMessage {
+            id: format!("user-{}", Uuid::new_v4()),
+            session_id: session_id.to_string(),
+            role: MessageRole::User,
+            content: queued.content.clone(),
+            sources: Vec::new(),
+            format_version: CURRENT_MESSAGE_FORMAT_VERSION,
+            provider_metadata: None,
+            created_at: run.created_at,
+        };
+        if let Err(error) = self.store.append_message(&user_message) {
+            tracing::warn!(%error, "failed to persist queued user message");
+        }
+        let _ = self.store.delete_queued_message(&queued.id);
+        let _ = self.rename_if_default(session_id, &queued.content);
+        if let Err(error) =
+            self.start_agent_run(&config, &api_key, session_id, run, queued.content, history)
+        {
+            self.emit(BackendEvent::Notice(Notice {
+                level: NoticeLevel::Error,
+                message: error,
+                action: Some(NoticeAction::RetryLast),
+            }));
+        }
+        self.emit_snapshot();
+        Ok(true)
+    }
+
+    fn build_chat_adapter(
+        &self,
+        config: &AppConfig,
+        api_key: &str,
+    ) -> Result<Arc<AgentAdapter>, String> {
+        let provider = ProviderConfig::new(
+            config.model.endpoint.trim(),
+            config.model.model_name.trim(),
+            api_key,
+        )
+        .map_err(|error| error.to_string())?
+        .with_timeout(MODEL_PROVIDER_TIMEOUT)
+        .with_system_prompt(SYSTEM_PROMPT);
+        let (policy, service) = {
+            let runtime = lock(&self.runtime);
+            (runtime.mcp.policy.clone(), runtime.mcp.service.clone())
+        };
+        let adapter_config = AdapterConfig::new(provider, policy)
+            .with_run_timeout(RUN_TIMEOUT)
+            .with_mcp_service(service);
+        Ok(Arc::new(AgentAdapter::new(adapter_config)))
+    }
+
+    fn build_translation_adapter(
+        &self,
+        config: &AppConfig,
+        api_key: &str,
+    ) -> Result<Arc<AgentAdapter>, String> {
+        let provider = ProviderConfig::new(
+            config.model.endpoint.trim(),
+            config.model.model_name.trim(),
+            api_key,
+        )
+        .map_err(|error| error.to_string())?
+        .with_timeout(MODEL_PROVIDER_TIMEOUT)
+        .with_system_prompt(TRANSLATION_SYSTEM_PROMPT);
+        let policy: Arc<dyn ToolPolicy> = Arc::new(ReadOnlyToolPolicy::empty());
+        let adapter_config = AdapterConfig::new(provider, policy).with_run_timeout(RUN_TIMEOUT);
+        Ok(Arc::new(AgentAdapter::new(adapter_config)))
+    }
+
+    async fn execute_run(self: Arc<Self>, execution: RunExecution) {
+        let RunExecution {
+            session_id,
+            run_id,
+            prompt,
+            history,
+            adapter,
+            buffer,
+            cancel_flag,
+            cancel_notify,
+        } = execution;
+        let (tx, mut rx) = unbounded_channel::<AppEvent>();
+        let request =
+            RunRequest::new(session_id.clone(), run_id.clone(), prompt).with_history(history);
+        let adapter_for_run = adapter.clone();
+        let run_fut = async move { adapter_for_run.run_turn(request, tx).await };
+        tokio::pin!(run_fut);
+        let mut outcome: Option<Result<RunOutcome, AdapterError>> = None;
+        let mut flush_interval = tokio::time::interval(Duration::from_millis(90));
+        flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cancelled = false;
+
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel_notify.notified() => {
+                    cancelled = true;
+                    break;
+                }
+                result = &mut run_fut, if outcome.is_none() => {
+                    outcome = Some(result);
+                    while let Ok(event) = rx.try_recv() {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            cancelled = true;
+                            break;
+                        }
+                        self.process_agent_event(&session_id, &run_id, &buffer, event);
+                    }
+                    break;
+                }
+                event = rx.recv() => {
+                    if let Some(event) = event {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            cancelled = true;
+                            break;
+                        }
+                        self.process_agent_event(&session_id, &run_id, &buffer, event);
+                    }
+                }
+                _ = flush_interval.tick() => {
+                    if !cancel_flag.load(Ordering::SeqCst) {
+                        self.flush_run_buffer(&buffer);
+                    }
+                }
+            }
+        }
+
+        if cancelled || cancel_flag.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let outcome = match outcome {
+            Some(result) => result,
+            None => return,
+        };
+        self.finalize_run(&session_id, &run_id, &buffer, outcome);
+    }
+
+    fn process_agent_event(
+        self: &Arc<Self>,
+        session_id: &str,
+        run_id: &str,
+        buffer: &Arc<Mutex<RunBuffer>>,
+        event: AppEvent,
+    ) {
+        if event.run_id != run_id || event.session_id != session_id {
+            return;
+        }
+        let applied = match self.coordinator.handle_event(event.clone()) {
+            Ok(applied) => applied,
+            Err(error) => {
+                tracing::warn!(%error, run_id, "coordinator rejected agent event");
+                return;
+            }
+        };
+        {
+            let mut guard = lock(buffer);
+            guard.last_seq = event.seq.max(guard.last_seq);
+        }
+        let mut snapshot_needed = false;
+        match &event.kind {
+            AppEventKind::RunStarted => {
+                snapshot_needed = true;
+            }
+            AppEventKind::TextDelta { delta } => {
+                lock(buffer).text.push_str(delta);
+            }
+            AppEventKind::ToolRequested { tool_call_id, .. } => {
+                if let Some(record) = self.coordinator.tool_call(tool_call_id) {
+                    let _ = self.store.upsert_tool_call(&record);
+                }
+                snapshot_needed = true;
+            }
+            AppEventKind::ToolFinished { receipt } => {
+                if let Some(record) = self.coordinator.tool_call(&receipt.tool_call_id) {
+                    let _ = self.store.upsert_tool_call(&record);
+                }
+                snapshot_needed = true;
+            }
+            AppEventKind::SourcesAttached { sources } => {
+                lock(buffer).sources = sources.clone();
+                snapshot_needed = true;
+            }
+            AppEventKind::RunTruncated { .. } => {
+                snapshot_needed = true;
+            }
+            AppEventKind::RunFinished { .. } => {
+                // Finalization emits an authoritative snapshot.
+            }
+        }
+        if let Some(run) = self.coordinator.run(run_id) {
+            let _ = self.store.upsert_run(&run);
+        }
+        self.emit(BackendEvent::App(event));
+        if snapshot_needed {
+            self.flush_run_buffer(buffer);
+            self.emit_snapshot();
+        }
+        let _ = applied;
+    }
+
+    fn flush_run_buffer(&self, buffer: &Arc<Mutex<RunBuffer>>) {
+        let (assistant_id, text, sources) = {
+            let guard = lock(buffer);
+            let changed = guard.text.len() != guard.persisted_len
+                || guard.sources.len() != guard.persisted_sources;
+            if !changed {
+                return;
+            }
+            (
+                guard.assistant_message_id.clone(),
+                guard.text.clone(),
+                guard.sources.clone(),
+            )
+        };
+        if self
+            .store
+            .update_message(&assistant_id, &text, &sources)
+            .is_ok()
+        {
+            let mut guard = lock(buffer);
+            guard.persisted_len = text.len();
+            guard.persisted_sources = sources.len();
+        }
+    }
+
+    fn finalize_run(
+        self: &Arc<Self>,
+        session_id: &str,
+        run_id: &str,
+        buffer: &Arc<Mutex<RunBuffer>>,
+        outcome: Result<RunOutcome, AdapterError>,
+    ) {
+        // Make sure every event emitted before the run returned reached the
+        // coordinator (the execute loop drains, but be defensive).
+        let (status, message, truncated, truncation_reason) = match outcome {
+            Ok(outcome) => (
+                outcome.status,
+                outcome.message,
+                outcome.truncated,
+                outcome.truncation_reason,
+            ),
+            Err(error) => {
+                let message = format!("模型请求失败：{error}");
+                let next_seq = {
+                    let guard = lock(buffer);
+                    guard.last_seq.saturating_add(1)
+                };
+                let event = AppEvent {
+                    session_id: session_id.to_string(),
+                    run_id: run_id.to_string(),
+                    seq: next_seq,
+                    timestamp: Utc::now(),
+                    kind: AppEventKind::RunFinished {
+                        status: RunStatus::Failed,
+                        message: Some(message.clone()),
+                    },
+                };
+                if self.coordinator.handle_event(event.clone()).is_ok() {
+                    lock(buffer).last_seq = next_seq;
+                    self.emit(BackendEvent::App(event));
+                }
+                (RunStatus::Failed, Some(message), false, None)
+            }
+        };
+
+        self.flush_run_buffer(buffer);
+        let (assistant_id, text, sources) = {
+            let guard = lock(buffer);
+            (
+                guard.assistant_message_id.clone(),
+                guard.text.clone(),
+                guard.sources.clone(),
+            )
+        };
+        let _ = self.store.update_message(&assistant_id, &text, &sources);
+
+        let tool_calls = self.coordinator.tool_calls_for_run(run_id);
+        for record in &tool_calls {
+            let _ = self.store.upsert_tool_call(record);
+        }
+        let updated_run = self
+            .coordinator
+            .run(run_id)
+            .or_else(|| self.store.get_run(run_id).ok().flatten());
+        if let Some(run) = &updated_run {
+            let _ = self.store.upsert_run(run);
+        }
+
+        let failed = status != RunStatus::Succeeded || truncated;
+        if failed {
+            let reason = truncation_reason
+                .clone()
+                .or_else(|| message.clone())
+                .unwrap_or_else(|| match status {
+                    RunStatus::Cancelled => "本轮已取消".to_string(),
+                    RunStatus::Unverified => "本轮结果未验证".to_string(),
+                    _ => "模型返回错误".to_string(),
+                });
+            let step = updated_run
+                .as_ref()
+                .map(|run| classify_failure(run, &tool_calls))
+                .unwrap_or_else(|| "模型".to_string());
+            let notice_text = if status == RunStatus::Cancelled {
+                format!("已取消本轮：{reason}")
+            } else if truncated {
+                format!("本轮输出被截断（{step}）：{reason}")
+            } else {
+                format!("本轮失败（{step}）：{reason}")
+            };
+            let _ = self.store.append_message(&ChatMessage {
+                id: format!("notice-{}", Uuid::new_v4()),
+                session_id: session_id.to_string(),
+                role: MessageRole::System,
+                content: notice_text,
+                sources: Vec::new(),
+                format_version: CURRENT_MESSAGE_FORMAT_VERSION,
+                provider_metadata: None,
+                created_at: Utc::now(),
+            });
+            let _ = self.store.set_queue_paused(session_id, true);
+        }
+
+        {
+            let mut runtime = lock(&self.runtime);
+            if runtime
+                .active_runs
+                .get(session_id)
+                .is_some_and(|active| active.run_id == run_id)
+            {
+                runtime.active_runs.remove(session_id);
+            }
+        }
+        self.emit_snapshot();
+        let _ = self.dispatch_next(session_id);
+    }
+
+    fn cancel_session_run(&self, session_id: &str) -> Result<(), String> {
+        let active = {
+            let mut runtime = lock(&self.runtime);
+            runtime.active_runs.remove(session_id)
+        };
+        let Some(active) = active else {
+            return Err("当前会话没有运行中的任务".to_string());
+        };
+        active.cancel_flag.store(true, Ordering::SeqCst);
+        active.cancel_notify.notify_waiters();
+        active.adapter.cancel();
+
+        let updated = match self.coordinator.cancel_run(session_id) {
+            Ok(run) => run,
+            Err(error) => {
+                tracing::warn!(%error, "coordinator cancel_run failed");
+                self.emit_snapshot();
+                return Err(format!("取消运行失败：{error}"));
+            }
+        };
+        self.flush_run_buffer(&active.buffer);
+        let (assistant_id, text, sources) = {
+            let guard = lock(&active.buffer);
+            (
+                guard.assistant_message_id.clone(),
+                guard.text.clone(),
+                guard.sources.clone(),
+            )
+        };
+        let _ = self.store.update_message(&assistant_id, &text, &sources);
+        for record in self.coordinator.tool_calls_for_run(&active.run_id) {
+            let _ = self.store.upsert_tool_call(&record);
+        }
+        let _ = self.store.upsert_run(&updated);
+        let _ = self.store.set_queue_paused(session_id, true);
+        let _ = self.store.append_message(&ChatMessage {
+            id: format!("notice-{}", Uuid::new_v4()),
+            session_id: session_id.to_string(),
+            role: MessageRole::System,
+            content: format!("已取消本轮（已保留已生成内容）：{}", text.chars().count()),
+            sources: Vec::new(),
+            format_version: CURRENT_MESSAGE_FORMAT_VERSION,
+            provider_metadata: None,
+            created_at: Utc::now(),
+        });
+        self.emit_snapshot();
+        Ok(())
+    }
+
+    fn cancel_translation(&self) {
+        let active = {
+            let mut runtime = lock(&self.runtime);
+            runtime.translation.take()
+        };
+        if let Some(active) = active {
+            active.cancel_flag.store(true, Ordering::SeqCst);
+            active.cancel_notify.notify_waiters();
+            active.adapter.cancel();
+        }
+    }
+
+    fn cancel_all_runs(&self) {
+        let runs: Vec<Arc<ActiveRun>> = {
+            let mut runtime = lock(&self.runtime);
+            runtime
+                .active_runs
+                .drain()
+                .map(|(_, active)| active)
+                .collect()
+        };
+        for active in runs {
+            active.cancel_flag.store(true, Ordering::SeqCst);
+            active.cancel_notify.notify_waiters();
+            active.adapter.cancel();
+        }
+        self.cancel_translation();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn validate_endpoint(value: &str, label: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("请填写 {label}"));
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(format!("{label} 必须以 http:// 或 https:// 开头"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parse a comma / newline / whitespace separated tool whitelist.
+pub fn parse_tool_list(input: &str) -> Vec<String> {
+    let mut tools = Vec::new();
+    for part in input.split([',', '，', ';', '；', '\n', '\r']) {
+        for token in part.split_whitespace() {
+            let token = token.trim();
+            if !token.is_empty() && !tools.iter().any(|existing| existing == token) {
+                tools.push(token.to_string());
+            }
+        }
+    }
+    tools
+}
+
+fn derive_title(seed: &str) -> String {
+    let trimmed = seed.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_SESSION_TITLE.to_string();
+    }
+    let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+    let mut title: String = first_line.chars().take(24).collect();
+    if first_line.chars().count() > 24 {
+        title.push('…');
+    }
+    if title.is_empty() {
+        DEFAULT_SESSION_TITLE.to_string()
+    } else {
+        title
+    }
+}
+
+fn build_policy(config: &AppConfig) -> Arc<dyn ToolPolicy> {
+    let mut policy = ReadOnlyToolPolicy::empty();
+    for server in config.mcp_servers.iter().filter(|server| server.enabled) {
+        let server_name = server.name.trim();
+        if server_name.is_empty() {
+            continue;
+        }
+        for tool in &server.allowed_tools {
+            let tool_name = tool.trim();
+            if tool_name.is_empty() {
+                continue;
+            }
+            let lower_server = server_name.to_ascii_lowercase();
+            let lower_tool = tool_name.to_ascii_lowercase();
+            policy = match (lower_server.as_str(), lower_tool.as_str()) {
+                ("magpie", "web_search") => policy.with_tool_schema(
+                    server_name,
+                    tool_name,
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "minLength": 1},
+                            "max_results": {"type": "integer", "minimum": 1, "maximum": 50}
+                        },
+                        "required": ["query"],
+                        "additionalProperties": true
+                    }),
+                ),
+                ("magpie", "web_fetch") => policy.with_tool_schema(
+                    server_name,
+                    tool_name,
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string", "minLength": 1}
+                        },
+                        "required": ["url"],
+                        "additionalProperties": true
+                    }),
+                ),
+                _ => policy.with_tool(server_name, tool_name),
+            };
+        }
+    }
+    Arc::new(policy)
+}
+
+fn view_from_report(report: &metis_agent::ConnectionReport) -> McpStateView {
+    match &report.status {
+        McpStatus::Connected => McpStateView::Connected {
+            tool_count: report.allowed_tools.len(),
+            allowed_tools: report.allowed_tools.clone(),
+            advertised_count: report.advertised_count,
+            missing_whitelist: report.missing_whitelist.clone(),
+        },
+        McpStatus::Degraded { reason } => McpStateView::Degraded {
+            reason: reason.clone(),
+            allowed_tools: report.allowed_tools.clone(),
+            missing_whitelist: report.missing_whitelist.clone(),
+        },
+        McpStatus::Disconnected => McpStateView::Disconnected,
+    }
+}
+
+fn classify_failure(run: &RunState, tool_calls: &[ToolCallRecord]) -> String {
+    if tool_calls.iter().any(|call| {
+        call.run_id == run.id && matches!(call.phase, ToolPhase::Failed | ToolPhase::Unknown)
+    }) {
+        return "工具".to_string();
+    }
+    let message = run
+        .error_message
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    let connection_hints = [
+        "connect",
+        "connection",
+        "dns",
+        "timeout",
+        "timed out",
+        "超时",
+        "网络",
+        "连接",
+        "401",
+        "403",
+        "404",
+        "429",
+        "500",
+        "502",
+        "503",
+        "unauthorized",
+        "api key",
+        "invalid api",
+    ];
+    if connection_hints.iter().any(|hint| message.contains(hint)) {
+        "连接".to_string()
+    } else {
+        "模型".to_string()
+    }
+}
+
+/// Heuristic used by the UI to detect a search request so it can explain how
+/// to configure MCP instead of silently sending a prompt with no search tool.
+pub fn looks_like_search_request(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    let hints = [
+        "联网搜索",
+        "联网查",
+        "帮我搜",
+        "搜索一下",
+        "搜一下",
+        "查一下最新",
+        "查询最新",
+        "web search",
+        "search the web",
+        "search online",
+        "look up online",
+        "google",
+    ];
+    hints.iter().any(|hint| lowered.contains(hint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_list_parser_handles_commas_and_whitespace() {
+        assert_eq!(
+            parse_tool_list("web_search, web_fetch"),
+            vec!["web_search", "web_fetch"]
+        );
+        assert_eq!(
+            parse_tool_list("web_search，web_fetch；web_search\nfoo"),
+            vec!["web_search", "web_fetch", "foo"]
+        );
+        assert!(parse_tool_list("  , ").is_empty());
+    }
+
+    #[test]
+    fn titles_are_derived_from_first_line() {
+        assert_eq!(derive_title("你好\n第二行"), "你好");
+        assert_eq!(derive_title("   "), DEFAULT_SESSION_TITLE);
+        let long = "字".repeat(30);
+        let title = derive_title(&long);
+        assert_eq!(title.chars().count(), 25);
+        assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn search_intent_detection_matches_common_phrases() {
+        assert!(looks_like_search_request("帮我联网搜索一下 Rust 2024"));
+        assert!(looks_like_search_request("search the web for gpui"));
+        assert!(!looks_like_search_request("帮我解释一下 Rust 的所有权"));
+    }
+}

@@ -15,6 +15,7 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::MetisView;
+use super::fields::{FieldId, display_byte_for_content, display_text};
 use super::text_layout::{MultiLineLayout, clamp_to_char_boundary, layout_text};
 use super::theme::{
     INPUT_MAX_LINES, accent, selection_bg, text_placeholder, text_primary, ui_font,
@@ -234,6 +235,7 @@ pub struct InputLayout {
     pub is_placeholder: bool,
     pub visible_height: Pixels,
     pub text_width: Pixels,
+    pub masked: bool,
 }
 
 pub fn input_text_width(window_width: Pixels) -> Pixels {
@@ -249,18 +251,42 @@ pub fn build_input_layout(
     placeholder: &str,
     text_width: Pixels,
 ) -> InputLayout {
+    build_field_layout(
+        window,
+        input,
+        placeholder,
+        false,
+        INPUT_MAX_LINES,
+        text_width,
+    )
+}
+
+/// Shape a form/composer field, optionally masking the displayed text.
+pub fn build_field_layout(
+    window: &Window,
+    input: &InputState,
+    placeholder: &str,
+    masked: bool,
+    max_lines: usize,
+    text_width: Pixels,
+) -> InputLayout {
     let font_size = px(INPUT_FONT_SIZE);
     let line_height = px(INPUT_LINE_HEIGHT);
     let is_placeholder = input.content.is_empty();
     let (display, color) = if is_placeholder {
         (placeholder.to_string(), text_placeholder())
     } else {
-        (input.content.clone(), text_primary())
+        (display_text(&input.content, masked), text_primary())
+    };
+    let marked_range = if is_placeholder || masked {
+        None
+    } else {
+        input.marked_range.clone()
     };
     let mut runs: Vec<TextRun> = Vec::new();
     if !is_placeholder {
         let font = ui_font();
-        match input.marked_range.clone() {
+        match marked_range {
             Some(marked) if marked.start < marked.end && marked.end <= display.len() => {
                 let underline = UnderlineStyle {
                     color: Some(accent()),
@@ -327,25 +353,31 @@ pub fn build_input_layout(
         text_width,
         line_height,
     );
-    let visible_height = layout.visible_height(INPUT_MAX_LINES);
+    let visible_height = layout.visible_height(max_lines.max(1));
     InputLayout {
         layout,
         is_placeholder,
         visible_height,
         text_width,
+        masked,
     }
 }
 
 impl InputState {
-    /// Keep the caret inside the six-line viewport by adjusting internal scroll.
+    /// Keep the caret inside the visible viewport while adjusting internal scroll.
     pub fn ensure_cursor_visible(&mut self, layout: &InputLayout) {
+        let cursor = display_byte_for_content(&self.content, self.cursor_offset(), layout.masked);
+        self.ensure_cursor_visible_at(layout, cursor);
+    }
+
+    pub fn ensure_cursor_visible_at(&mut self, layout: &InputLayout, cursor: usize) {
         let visible = layout.visible_height;
         let max_scroll = (layout.layout.height - visible).max(px(0.0));
         if f32::from(max_scroll) <= 0.0 {
             self.scroll_offset = px(0.0);
             return;
         }
-        let Some(caret) = layout.layout.point_for_byte(self.cursor_offset()) else {
+        let Some(caret) = layout.layout.point_for_byte(cursor) else {
             return;
         };
         let top = caret.y;
@@ -373,6 +405,8 @@ impl InputState {
 pub struct InputElement {
     pub view: Entity<MetisView>,
     pub focus_handle: FocusHandle,
+    pub field: FieldId,
+    pub active: bool,
     pub layout: InputLayout,
     pub content: SharedString,
     pub selected_range: Range<usize>,
@@ -436,11 +470,13 @@ impl Element for InputElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.handle_input(
-            &self.focus_handle,
-            ElementInputHandler::new(bounds, self.view.clone()),
-            cx,
-        );
+        if self.active {
+            window.handle_input(
+                &self.focus_handle,
+                ElementInputHandler::new(bounds, self.view.clone()),
+                cx,
+            );
+        }
         let origin = point(bounds.left(), bounds.top() - self.scroll_offset);
         let mask = Bounds::new(
             bounds.origin,
@@ -481,8 +517,9 @@ impl Element for InputElement {
                 }
             }
         });
+        let field = self.field;
         self.view.update(cx, |view, _cx| {
-            view.record_input_bounds(bounds);
+            view.record_field_bounds(field, bounds);
         });
     }
 }
@@ -566,6 +603,7 @@ mod tests {
             is_placeholder: false,
             visible_height: px(22.0),
             text_width: px(200.0),
+            masked: false,
         };
         assert_eq!(
             byte_offset_for_mouse("abc", &layout, None, px(0.0), point(px(10.0), px(10.0))),

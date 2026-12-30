@@ -20,6 +20,7 @@ tracing = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 metis-core = { path = "crates/metis-core" }
+metis-agent = { path = "crates/metis-agent" }
 
 [profile.release]
 strip = true

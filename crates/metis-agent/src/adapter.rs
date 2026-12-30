@@ -27,7 +27,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use metis_core::contracts::{
-    AppEvent, AppEventKind, RunStatus, SourceLink, ToolPhase, ToolPolicyDecision, ToolReceipt,
+    AppEvent, AppEventKind, ChatMessage, MessageRole, RunStatus, SourceLink, ToolPhase,
+    ToolPolicyDecision, ToolReceipt,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -36,6 +37,7 @@ use yoagent::extension::{Extension, ExtensionError, ExtensionMode, RunContext, R
 use yoagent::{
     Agent, AgentEvent, AgentMessage, AgentTool, Content, Message, RetryConfig, StopReason,
     StreamDelta, ToolCallRequest, ToolContext, ToolDecision, ToolError, ToolResult, ToolSource,
+    Usage,
 };
 
 use crate::mcp::{McpService, McpServiceError, mcp_content_to_text};
@@ -145,6 +147,10 @@ pub struct RunRequest {
     pub session_id: String,
     pub run_id: String,
     pub prompt: String,
+    /// Optional prior conversation messages restored into the underlying
+    /// `yoagent::Agent` context before this turn. Empty clears previous
+    /// in-memory context (so a reused adapter never leaks another session).
+    pub history: Vec<ChatMessage>,
     pub timeout: Option<Duration>,
 }
 
@@ -158,6 +164,7 @@ impl RunRequest {
             session_id: session_id.into(),
             run_id: run_id.into(),
             prompt: prompt.into(),
+            history: Vec::new(),
             timeout: None,
         }
     }
@@ -166,6 +173,38 @@ impl RunRequest {
         self.timeout = Some(timeout);
         self
     }
+
+    /// Restore durable session history into the agent before running `prompt`.
+    pub fn with_history(mut self, history: Vec<ChatMessage>) -> Self {
+        self.history = history;
+        self
+    }
+}
+
+/// Convert persisted conversation messages into yoagent history. System
+/// notices and tool-only rows are skipped; empty assistant partials are
+/// ignored so failed turns do not pollute later requests.
+pub fn history_to_agent_messages(history: &[ChatMessage]) -> Vec<AgentMessage> {
+    history
+        .iter()
+        .filter_map(|message| match message.role {
+            MessageRole::User if !message.content.trim().is_empty() => {
+                Some(AgentMessage::Llm(Message::user(message.content.clone())))
+            }
+            MessageRole::Assistant if !message.content.trim().is_empty() => {
+                Some(AgentMessage::Llm(Message::assistant(
+                    vec![Content::Text {
+                        text: message.content.clone(),
+                    }],
+                    StopReason::Stop,
+                    "history",
+                    "openai-compatible",
+                    Usage::default(),
+                )))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1399,8 +1438,12 @@ impl AgentAdapter {
             "agent run started"
         );
 
+        let restored_history = history_to_agent_messages(&request.history);
         let mut rx = {
             let mut agent = self.agent.lock().await;
+            // Replace (never append) so follow-ups see exactly the durable
+            // session history and stale turns from previous runs never leak.
+            agent.replace_messages(restored_history);
             agent.prompt(request.prompt.clone()).await
         };
 

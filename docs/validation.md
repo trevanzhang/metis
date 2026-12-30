@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | Phase 1A | Windows + GPUI 热键、输入与基础渲染 | 多缩放与常用应用下唤起立即可输入；中文候选零误发、零误隐藏；核查 `Alt + Shift + X` 与系统切语言冲突；基础 Markdown 与流式选区稳定；隐藏回到原应用且草稿不丢 | `docs/validation/1a-windows.md` |
 | Phase 1B | 真实模型、Magpie 与执行权限 | OpenAI Compatible 流式多轮、分片参数、搜索来源、只读 MCP、取消与断线；拒绝、无效参数和 `length` 截断均为零调用且截断后不续发模型请求；拆分冷启动与首次延迟；明确内置客户端与 rmcp 选型依据 | `docs/validation/1b-agent.md` |
-| Phase 2 | 本地连续性、并发隔离与便携测试包 | 隐藏/跨天/重启恢复活跃会话、草稿与阅读位置；断网本地执行 `/new` 与 `/resume` 零模型请求；独立翻译内存隔离、跨会话并发不抢焦点；用 `NEOGENT_HOME` 隔离干净环境走通完整流程，退出无残留子进程 | `docs/validation/2-desktop.md` |
+| Phase 2 | 本地连续性、并发隔离与便携测试包 | 隐藏/跨天/重启恢复活跃会话、草稿与阅读位置；断网本地执行 `/new` 与 `/resume` 零模型请求；独立翻译内存隔离、跨会话并发不抢焦点；用 `METIS_HOME` 隔离干净环境走通完整流程，退出无残留子进程 | `docs/validation/2-desktop.md` |
 | Phase 3 | 有副作用任务、中断恢复与长时资源 | 审批绑定最终参数与有效期；断线/强杀后不重复执行写操作，未知结果先核实；长对话原文/摘要分离与中文检索对比；测量长时内存与包体积 | `docs/validation/3-stability.md` |
 
 ## 取证口径

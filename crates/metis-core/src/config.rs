@@ -1,0 +1,510 @@
+//! User-facing `config.toml` model.
+//!
+//! The configuration stores only non-sensitive model settings, hotkey
+//! choices, MCP server endpoints/commands, allowed tool names, and credential
+//! *references*. Plaintext API keys and MCP tokens never belong in this file:
+//! they live in the Windows Credential Manager and are referenced by name.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::contracts::AppPaths;
+
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_HOTKEY: &str = "Alt+Shift+X";
+pub const ALTERNATE_HOTKEYS: &[&str] = &["Ctrl+Alt+Space", "Win+Shift+X"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelConfig {
+    /// OpenAI-compatible endpoint or provider base URL (non-secret).
+    pub endpoint: String,
+    /// Model identifier, for example `qwen-plus` or `gpt-4.1`.
+    pub model_name: String,
+    /// Name of the credential entry holding the API key. Never the key itself.
+    pub credential_ref: Option<String>,
+}
+
+impl ModelConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.endpoint.trim().is_empty() && !self.model_name.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HotkeyConfig {
+    /// Primary activation shortcut. Defaults to `Alt+Shift+X`.
+    pub primary: String,
+    /// Fallback shortcuts, for example when `Alt+Shift` switches the Windows
+    /// input language.
+    pub alternatives: Vec<String>,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            primary: DEFAULT_HOTKEY.to_string(),
+            alternatives: ALTERNATE_HOTKEYS
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpServerConfig {
+    pub name: String,
+    /// Non-secret HTTP endpoint. Secret-bearing URLs should be stored in the
+    /// credential manager and referenced via `credential_ref`.
+    pub endpoint: Option<String>,
+    /// Command used for a local stdio MCP server.
+    pub command: Option<String>,
+    /// Credential manager identifier for this server's token.
+    pub credential_ref: Option<String>,
+    /// Explicit tool allowlist; unlisted tools are never exposed to the model.
+    pub allowed_tools: Vec<String>,
+    pub enabled: bool,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            endpoint: None,
+            command: None,
+            credential_ref: None,
+            allowed_tools: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
+impl McpServerConfig {
+    pub fn allows_tool(&self, tool_name: &str) -> bool {
+        self.enabled && self.allowed_tools.iter().any(|tool| tool == tool_name)
+    }
+}
+
+/// Top-level persisted application configuration (`~/.metis/config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppConfig {
+    pub schema_version: u32,
+    pub model: ModelConfig,
+    pub hotkey: HotkeyConfig,
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
+            model: ModelConfig::default(),
+            hotkey: HotkeyConfig::default(),
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.schema_version != CURRENT_CONFIG_SCHEMA_VERSION {
+            return Err(ConfigError::Validation(format!(
+                "unsupported schema_version {} (expected {})",
+                self.schema_version, CURRENT_CONFIG_SCHEMA_VERSION
+            )));
+        }
+        if self.hotkey.primary.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "hotkey.primary must not be empty".into(),
+            ));
+        }
+        for shortcut in &self.hotkey.alternatives {
+            if shortcut.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "hotkey.alternatives must not contain empty entries".into(),
+                ));
+            }
+        }
+        if let Some(credential_ref) = &self.model.credential_ref
+            && credential_ref.trim().is_empty()
+        {
+            return Err(ConfigError::Validation(
+                "model.credential_ref must not be empty when present".into(),
+            ));
+        }
+
+        let mut seen_names = std::collections::HashSet::new();
+        for server in &self.mcp_servers {
+            let name = server.name.trim();
+            if name.is_empty() {
+                return Err(ConfigError::Validation(
+                    "mcp_servers entries must have a non-empty name".into(),
+                ));
+            }
+            if !seen_names.insert(name.to_string()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate MCP server name: {name}"
+                )));
+            }
+            if let Some(credential_ref) = &server.credential_ref
+                && credential_ref.trim().is_empty()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "MCP server {name} has an empty credential_ref"
+                )));
+            }
+            for tool in &server.allowed_tools {
+                if tool.trim().is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "MCP server {name} has an empty allowed_tools entry"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_model_configured(&self) -> bool {
+        self.model.is_configured()
+    }
+
+    pub fn mcp_server(&self, name: &str) -> Option<&McpServerConfig> {
+        self.mcp_servers.iter().find(|server| server.name == name)
+    }
+
+    /// Returns `true` only when the server is enabled and explicitly allows
+    /// the tool in its whitelist.
+    pub fn is_tool_allowed(&self, server_name: &str, tool_name: &str) -> bool {
+        self.mcp_server(server_name)
+            .is_some_and(|server| server.allows_tool(tool_name))
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("config file not found: {0}")]
+    NotFound(PathBuf),
+    #[error("failed to access config at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse config {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: Box<toml::de::Error>,
+    },
+    #[error("failed to serialize config: {source}")]
+    Serialize {
+        #[source]
+        source: Box<toml::ser::Error>,
+    },
+    #[error("invalid config: {0}")]
+    Validation(String),
+}
+
+/// Reads, validates, and atomically writes `config.toml`.
+#[derive(Debug, Clone)]
+pub struct ConfigStore {
+    path: PathBuf,
+}
+
+impl ConfigStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn from_paths(paths: &AppPaths) -> Self {
+        Self::new(paths.config_path())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Load an existing config. Missing files return [`ConfigError::NotFound`]
+    /// and malformed files return [`ConfigError::Parse`] or
+    /// [`ConfigError::Validation`]; nothing is overwritten.
+    pub fn load(&self) -> Result<AppConfig, ConfigError> {
+        load_config(&self.path)
+    }
+
+    /// Load a config, creating the default file when it does not exist yet.
+    /// A corrupted existing file is reported as an error and left untouched.
+    pub fn load_or_init(&self) -> Result<AppConfig, ConfigError> {
+        load_or_init_config(&self.path)
+    }
+
+    /// Validate and atomically replace the config file.
+    pub fn save(&self, config: &AppConfig) -> Result<(), ConfigError> {
+        save_config_atomic(&self.path, config)
+    }
+}
+
+pub fn load_config(path: &Path) -> Result<AppConfig, ConfigError> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ConfigError::NotFound(path.to_path_buf()));
+        }
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let config: AppConfig = toml::from_str(&contents).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source: Box::new(source),
+    })?;
+    config.validate()?;
+    Ok(config)
+}
+
+pub fn load_or_init_config(path: &Path) -> Result<AppConfig, ConfigError> {
+    match load_config(path) {
+        Ok(config) => Ok(config),
+        Err(ConfigError::NotFound(_)) => {
+            let config = AppConfig::default();
+            save_config_atomic(path, &config)?;
+            Ok(config)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub fn save_config_atomic(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
+    config.validate()?;
+    let contents = toml::to_string_pretty(config).map_err(|source| ConfigError::Serialize {
+        source: Box::new(source),
+    })?;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        ConfigError::Validation(format!("config path has no file name: {}", path.display()))
+    })?;
+
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(file_name);
+    temp_name.push(format!(".tmp-{}", Uuid::new_v4()));
+    let temp_path = match parent {
+        Some(parent) => parent.join(&temp_name),
+        None => PathBuf::from(&temp_name),
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(source) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+
+    if let Err(source) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("metis-config-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn defaults_include_hotkey_alternatives_and_no_secrets() {
+        let config = AppConfig::default();
+        assert_eq!(config.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        assert_eq!(config.hotkey.primary, "Alt+Shift+X");
+        assert_eq!(
+            config.hotkey.alternatives,
+            vec!["Ctrl+Alt+Space".to_string(), "Win+Shift+X".to_string()]
+        );
+        assert!(!config.is_model_configured());
+        assert!(config.mcp_servers.is_empty());
+        config.validate().unwrap();
+
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        assert!(serialized.contains("Alt+Shift+X"));
+        assert!(!serialized.to_lowercase().contains("api_key"));
+        assert!(!serialized.to_lowercase().contains("secret"));
+    }
+
+    #[test]
+    fn round_trips_through_atomic_io_and_overwrites_cleanly() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        let store = ConfigStore::new(&path);
+
+        let default = store.load_or_init().unwrap();
+        assert_eq!(default, AppConfig::default());
+        assert!(path.is_file());
+        assert!(matches!(store.load(), Ok(config) if config == AppConfig::default()));
+
+        let custom = AppConfig {
+            model: ModelConfig {
+                endpoint: "https://example.invalid/v1".into(),
+                model_name: "example-model".into(),
+                credential_ref: Some("metis/model".into()),
+            },
+            hotkey: HotkeyConfig {
+                primary: "Ctrl+Alt+Space".into(),
+                alternatives: vec!["Alt+Shift+X".into()],
+            },
+            mcp_servers: vec![McpServerConfig {
+                name: "magpie".into(),
+                endpoint: Some("http://127.0.0.1:8787/mcp".into()),
+                command: None,
+                credential_ref: Some("metis/mcp/magpie".into()),
+                allowed_tools: vec!["web_search".into(), "web_fetch".into()],
+                enabled: true,
+            }],
+            ..AppConfig::default()
+        };
+        store.save(&custom).unwrap();
+        assert_eq!(store.load().unwrap(), custom);
+        assert!(custom.is_model_configured());
+        assert!(custom.is_tool_allowed("magpie", "web_search"));
+        assert!(!custom.is_tool_allowed("magpie", "write_file"));
+        assert!(!custom.is_tool_allowed("other", "web_search"));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("credential_ref"));
+        assert!(text.contains("allowed_tools"));
+        assert!(!text.contains("api_key"));
+
+        // No temporary files should remain after overwrite.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_config_returns_error_and_is_never_overwritten() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        let corrupt = "this is = not valid [toml";
+        std::fs::write(&path, corrupt).unwrap();
+        let store = ConfigStore::new(&path);
+        assert!(matches!(store.load(), Err(ConfigError::Parse { .. })));
+        assert!(matches!(
+            store.load_or_init(),
+            Err(ConfigError::Parse { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_secret_keys_are_rejected_as_unknown_fields() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        let text = r#"
+schema_version = 1
+
+[model]
+endpoint = "https://example.invalid/v1"
+model_name = "m"
+api_key = "sk-plaintext-should-not-live-here"
+"#;
+        std::fs::write(&path, text).unwrap();
+        let error = load_or_init_config(&path).unwrap_err();
+        assert!(matches!(error, ConfigError::Parse { .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validation_rejects_bad_values() {
+        let mut config = AppConfig::default();
+        config.hotkey.primary = "   ".into();
+        assert!(matches!(config.validate(), Err(ConfigError::Validation(_))));
+
+        let config = AppConfig {
+            schema_version: 999,
+            ..AppConfig::default()
+        };
+        assert!(matches!(config.validate(), Err(ConfigError::Validation(_))));
+
+        let server = McpServerConfig {
+            name: "magpie".into(),
+            endpoint: Some("http://127.0.0.1:8787/mcp".into()),
+            allowed_tools: vec!["web_search".into()],
+            ..McpServerConfig::default()
+        };
+        let config = AppConfig {
+            mcp_servers: vec![server.clone(), server],
+            ..AppConfig::default()
+        };
+        assert!(matches!(config.validate(), Err(ConfigError::Validation(_))));
+
+        let config = AppConfig {
+            mcp_servers: vec![McpServerConfig {
+                name: "magpie".into(),
+                allowed_tools: vec!["  ".into()],
+                ..McpServerConfig::default()
+            }],
+            ..AppConfig::default()
+        };
+        assert!(matches!(config.validate(), Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn disabled_server_does_not_allow_tools() {
+        let config = AppConfig {
+            mcp_servers: vec![McpServerConfig {
+                name: "magpie".into(),
+                allowed_tools: vec!["web_search".into()],
+                enabled: false,
+                ..McpServerConfig::default()
+            }],
+            ..AppConfig::default()
+        };
+        config.validate().unwrap();
+        assert!(!config.is_tool_allowed("magpie", "web_search"));
+    }
+}

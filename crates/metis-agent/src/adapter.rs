@@ -1,0 +1,1683 @@
+//! `yoagent` adapter for one session/run at a time.
+//!
+//! Public surface is intentionally small: [`AgentAdapter::run_turn`],
+//! [`AgentAdapter::steer`] and [`AgentAdapter::cancel`]. Queueing follow-ups
+//! stays in `metis-core`.
+//!
+//! Safety properties implemented here:
+//! - `ExtensionMode::Required` + `RunHooks::before_tool` as the execution gate.
+//! - The stop reason is read from the latest assistant message snapshot in the
+//!   conversation (never by assuming `c.messages.last()` is an assistant), and
+//!   must be `StopReason::ToolUse`.
+//! - `finish_reason=length` (and any non-`ToolUse` stop reason carrying tool
+//!   calls) both denies the call and cancels the run token synchronously from
+//!   `RunHooks::on_event`, before tools run and before another model request
+//!   could be issued.
+//! - Every tool call gets an independent `ToolReceipt`; dispatched calls are
+//!   never silently replayed; lost results stay `Unknown` with the original
+//!   `tool_call_id`.
+//! - yoagent events are translated to [`metis_core::AppEvent`] with
+//!   `session_id`, `run_id` and a monotonic per-run `seq`; tool arguments are
+//!   redacted before they reach events or logs.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use metis_core::contracts::{
+    AppEvent, AppEventKind, RunStatus, SourceLink, ToolPhase, ToolPolicyDecision, ToolReceipt,
+};
+use serde_json::Value;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio_util::sync::CancellationToken;
+use yoagent::extension::{Extension, ExtensionError, ExtensionMode, RunContext, RunHooks};
+use yoagent::{
+    Agent, AgentEvent, AgentMessage, AgentTool, Content, Message, RetryConfig, StopReason,
+    StreamDelta, ToolCallRequest, ToolContext, ToolDecision, ToolError, ToolResult, ToolSource,
+};
+
+use crate::mcp::{McpService, McpServiceError, mcp_content_to_text};
+use crate::policy::{TargetScope, ToolInvocation, ToolPolicy, stop_reason_label};
+use crate::provider::{ProviderConfig, TimeoutProvider};
+use crate::receipt::{ReceiptError, ReceiptTracker};
+use crate::redact::{redact_args, summarize_text};
+use crate::search::parse_search_results;
+
+const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(120);
+const DRAIN_AFTER_ABORT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AdapterError {
+    #[error("no active run")]
+    NoActiveRun,
+    #[error("steering message must not be empty")]
+    EmptySteer,
+    #[error("run prompt must not be empty")]
+    EmptyPrompt,
+}
+
+/// A statically registered tool (a host-provided read-only capability).
+#[derive(Clone)]
+pub struct ToolRegistration {
+    pub server_name: String,
+    pub tool: Arc<dyn AgentTool>,
+    pub target_scope: TargetScope,
+}
+
+impl ToolRegistration {
+    pub fn new(
+        server_name: impl Into<String>,
+        tool: Arc<dyn AgentTool>,
+        target_scope: TargetScope,
+    ) -> Self {
+        Self {
+            server_name: server_name.into(),
+            tool,
+            target_scope,
+        }
+    }
+}
+
+pub struct AdapterConfig {
+    provider: ProviderConfig,
+    policy: Arc<dyn ToolPolicy>,
+    static_tools: Vec<ToolRegistration>,
+    mcp_services: Vec<Arc<McpService>>,
+    run_timeout: Duration,
+    max_stop_continues: usize,
+    retry: RetryConfig,
+}
+
+impl AdapterConfig {
+    pub fn new(provider: ProviderConfig, policy: Arc<dyn ToolPolicy>) -> Self {
+        Self {
+            provider,
+            policy,
+            static_tools: Vec::new(),
+            mcp_services: Vec::new(),
+            run_timeout: DEFAULT_RUN_TIMEOUT,
+            max_stop_continues: 0,
+            retry: RetryConfig::none(),
+        }
+    }
+
+    pub fn with_tool(
+        mut self,
+        server_name: impl Into<String>,
+        tool: Arc<dyn AgentTool>,
+        target_scope: TargetScope,
+    ) -> Self {
+        self.static_tools
+            .push(ToolRegistration::new(server_name, tool, target_scope));
+        self
+    }
+
+    pub fn with_registration(mut self, registration: ToolRegistration) -> Self {
+        self.static_tools.push(registration);
+        self
+    }
+
+    pub fn with_mcp_service(mut self, service: Arc<McpService>) -> Self {
+        self.mcp_services.push(service);
+        self
+    }
+
+    pub fn with_run_timeout(mut self, timeout: Duration) -> Self {
+        self.run_timeout = timeout;
+        self
+    }
+
+    pub fn with_max_stop_continues(mut self, max: usize) -> Self {
+        self.max_stop_continues = max;
+        self
+    }
+
+    pub fn with_retry_config(mut self, retry: RetryConfig) -> Self {
+        self.retry = retry;
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunRequest {
+    pub session_id: String,
+    pub run_id: String,
+    pub prompt: String,
+    pub timeout: Option<Duration>,
+}
+
+impl RunRequest {
+    pub fn new(
+        session_id: impl Into<String>,
+        run_id: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            run_id: run_id.into(),
+            prompt: prompt.into(),
+            timeout: None,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    pub session_id: String,
+    pub run_id: String,
+    pub status: RunStatus,
+    pub message: Option<String>,
+    pub truncated: bool,
+    pub truncation_reason: Option<String>,
+    pub stop_reason: Option<String>,
+    pub receipts: Vec<ToolReceipt>,
+}
+
+// ---------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct ToolIdentity {
+    display_name: String,
+    server_name: String,
+    tool_name: String,
+    target_scope: TargetScope,
+}
+
+fn parse_display_name(display: &str) -> (String, String) {
+    if let Some((server, tool)) = display.split_once("__")
+        && !server.is_empty()
+        && !tool.is_empty()
+    {
+        return (server.to_string(), tool.to_string());
+    }
+    ("unknown".to_string(), display.to_string())
+}
+
+fn fallback_identity(display: &str) -> ToolIdentity {
+    let (server_name, tool_name) = parse_display_name(display);
+    ToolIdentity {
+        display_name: display.to_string(),
+        server_name,
+        tool_name,
+        target_scope: TargetScope::Unknown("tool was not registered".to_string()),
+    }
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    by_display: HashMap<String, ToolIdentity>,
+    owners: HashMap<String, Option<String>>,
+    source_names: HashMap<String, Vec<String>>,
+}
+
+#[derive(Default)]
+struct ToolRegistry {
+    inner: StdMutex<RegistryInner>,
+}
+
+impl ToolRegistry {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn register_static(&self, server_name: &str, tool_name: &str, target_scope: TargetScope) {
+        let mut guard = self.lock();
+        let display_name = tool_name.to_string();
+        let identity = ToolIdentity {
+            display_name: display_name.clone(),
+            server_name: server_name.to_string(),
+            tool_name: tool_name.to_string(),
+            target_scope,
+        };
+        guard.by_display.insert(display_name.clone(), identity);
+        guard.owners.insert(display_name, None);
+    }
+
+    fn replace_source(&self, source_key: &str, identities: Vec<ToolIdentity>) {
+        let mut guard = self.lock();
+        if let Some(previous) = guard.source_names.remove(source_key) {
+            for display_name in previous {
+                let owned_by_source = guard
+                    .owners
+                    .get(&display_name)
+                    .is_some_and(|owner| owner.as_deref() == Some(source_key));
+                if owned_by_source {
+                    guard.by_display.remove(&display_name);
+                    guard.owners.remove(&display_name);
+                }
+            }
+        }
+        let mut registered = Vec::new();
+        for identity in identities {
+            match guard.owners.get(&identity.display_name) {
+                Some(None) => continue, // static tool wins
+                Some(Some(existing)) if existing.as_str() != source_key => continue,
+                _ => {}
+            }
+            guard
+                .by_display
+                .insert(identity.display_name.clone(), identity.clone());
+            guard
+                .owners
+                .insert(identity.display_name.clone(), Some(source_key.to_string()));
+            registered.push(identity.display_name);
+        }
+        guard
+            .source_names
+            .insert(source_key.to_string(), registered);
+    }
+
+    fn lookup(&self, display_name: &str) -> Option<ToolIdentity> {
+        self.lock().by_display.get(display_name).cloned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool wrappers (execution + receipt tracking)
+// ---------------------------------------------------------------------------
+
+fn tool_result_text(result: &ToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            Content::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn successful_result(text: String, details: Value) -> ToolResult {
+    ToolResult {
+        content: vec![Content::Text { text }],
+        details,
+    }
+}
+
+struct TrackedStaticTool {
+    inner: Arc<dyn AgentTool>,
+    model_name: String,
+    label: String,
+    description: String,
+    schema: Value,
+    server_name: String,
+    tool_name: String,
+    receipts: Arc<ReceiptTracker>,
+}
+
+impl TrackedStaticTool {
+    fn new(inner: Arc<dyn AgentTool>, server_name: String, receipts: Arc<ReceiptTracker>) -> Self {
+        let tool_name = inner.name().to_string();
+        Self {
+            model_name: tool_name.clone(),
+            label: inner.label().to_string(),
+            description: inner.description().to_string(),
+            schema: inner.parameters_schema(),
+            server_name,
+            tool_name,
+            inner,
+            receipts,
+        }
+    }
+}
+
+#[async_trait]
+impl AgentTool for TrackedStaticTool {
+    fn name(&self) -> &str {
+        &self.model_name
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn parameters_schema(&self) -> Value {
+        self.schema.clone()
+    }
+
+    async fn execute(&self, params: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        let id = ctx.tool_call_id.clone();
+        if ctx.cancel.is_cancelled() {
+            self.receipts.mark_denied(
+                &id,
+                &self.server_name,
+                &self.tool_name,
+                "cancelled before dispatch",
+            );
+            return Err(ToolError::Cancelled);
+        }
+        if let Err(err) =
+            self.receipts
+                .ensure_not_dispatched(&id, &self.server_name, &self.tool_name)
+        {
+            return Err(ToolError::Failed(format!(
+                "dispatch refused: {}",
+                replay_message(&err)
+            )));
+        }
+        if ctx.cancel.is_cancelled() {
+            self.receipts.mark_denied(
+                &id,
+                &self.server_name,
+                &self.tool_name,
+                "cancelled before dispatch",
+            );
+            return Err(ToolError::Cancelled);
+        }
+        if let Err(err) = self.receipts.claim_dispatch(&id) {
+            return Err(ToolError::Failed(format!(
+                "dispatch refused: {}",
+                replay_message(&err)
+            )));
+        }
+        if ctx.cancel.is_cancelled() {
+            self.receipts.mark_denied(
+                &id,
+                &self.server_name,
+                &self.tool_name,
+                "cancelled before dispatch",
+            );
+            return Err(ToolError::Cancelled);
+        }
+
+        match self.inner.execute(params, ctx).await {
+            Ok(result) => {
+                let summary = summarize_text(&tool_result_text(&result), 160);
+                let _ = self
+                    .receipts
+                    .complete(&id, (!summary.is_empty()).then_some(summary));
+                Ok(result)
+            }
+            Err(ToolError::Cancelled) => {
+                let _ = self.receipts.mark_unknown(
+                    &id,
+                    "tool was cancelled after dispatch; result unknown".to_string(),
+                );
+                Err(ToolError::Cancelled)
+            }
+            Err(ToolError::InvalidArgs(message)) => {
+                let text = summarize_text(&message, 200);
+                let _ = self
+                    .receipts
+                    .mark_failed(&id, format!("invalid arguments: {text}"));
+                Err(ToolError::InvalidArgs(text))
+            }
+            Err(ToolError::NotFound(message)) => {
+                let text = summarize_text(&message, 200);
+                let _ = self.receipts.mark_failed(&id, format!("not found: {text}"));
+                Err(ToolError::NotFound(text))
+            }
+            Err(ToolError::Failed(message)) => {
+                let text = summarize_text(&message, 240);
+                let _ = self.receipts.mark_failed(&id, text.clone());
+                Err(ToolError::Failed(text))
+            }
+        }
+    }
+}
+
+fn replay_message(err: &ReceiptError) -> String {
+    match err {
+        ReceiptError::AlreadyDispatched { id, phase } => {
+            format!(
+                "tool_call_id '{id}' already dispatched (phase {phase:?}); silent replay refused"
+            )
+        }
+        other => other.to_string(),
+    }
+}
+
+struct AuthorizedMcpTool {
+    server_name: String,
+    tool_name: String,
+    display_name: String,
+    label: String,
+    description: String,
+    schema: Value,
+    service: Arc<McpService>,
+    receipts: Arc<ReceiptTracker>,
+}
+
+#[async_trait]
+impl AgentTool for AuthorizedMcpTool {
+    fn name(&self) -> &str {
+        &self.display_name
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn parameters_schema(&self) -> Value {
+        self.schema.clone()
+    }
+
+    async fn execute(&self, params: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+        let id = ctx.tool_call_id.as_str();
+        if ctx.cancel.is_cancelled() {
+            self.receipts.mark_denied(
+                id,
+                &self.server_name,
+                &self.tool_name,
+                "cancelled before dispatch",
+            );
+            return Err(ToolError::Cancelled);
+        }
+        if let Err(err) =
+            self.receipts
+                .ensure_not_dispatched(id, &self.server_name, &self.tool_name)
+        {
+            return Err(ToolError::Failed(format!(
+                "dispatch refused: {}",
+                replay_message(&err)
+            )));
+        }
+        if !self
+            .service
+            .is_tool_authorized(&self.server_name, &self.tool_name)
+            .await
+        {
+            let reason = format!(
+                "tool '{}' is not authorized or no longer in the active catalog for server '{}'",
+                self.tool_name, self.server_name
+            );
+            self.receipts
+                .mark_denied(id, &self.server_name, &self.tool_name, &reason);
+            return Err(ToolError::Failed(reason));
+        }
+        if ctx.cancel.is_cancelled() {
+            self.receipts.mark_denied(
+                id,
+                &self.server_name,
+                &self.tool_name,
+                "cancelled before dispatch",
+            );
+            return Err(ToolError::Cancelled);
+        }
+        if let Err(err) = self.receipts.claim_dispatch(id) {
+            return Err(ToolError::Failed(format!(
+                "dispatch refused: {}",
+                replay_message(&err)
+            )));
+        }
+
+        let call = self.service.call_authorized_tool(
+            Some(&self.server_name),
+            &self.tool_name,
+            params,
+            self.service.call_timeout(),
+            ctx.cancel.clone(),
+        );
+        match call.await {
+            Ok(result) => {
+                let text = mcp_content_to_text(&result.content);
+                if result.is_error {
+                    let message = summarize_text(&text, 240);
+                    let error = if message.is_empty() {
+                        "MCP tool returned an error".to_string()
+                    } else {
+                        format!("MCP tool error: {message}")
+                    };
+                    let _ = self.receipts.mark_failed(id, error.clone());
+                    return Err(ToolError::Failed(error));
+                }
+                let summary = summarize_text(&text, 160);
+                let _ = self
+                    .receipts
+                    .complete(id, (!summary.is_empty()).then_some(summary));
+                Ok(successful_result(
+                    text,
+                    serde_json::json!({
+                        "server_name": self.server_name,
+                        "tool_name": self.tool_name,
+                    }),
+                ))
+            }
+            Err(McpServiceError::CancelledBeforeDispatch) => {
+                self.receipts.mark_denied(
+                    id,
+                    &self.server_name,
+                    &self.tool_name,
+                    "cancelled before dispatch",
+                );
+                Err(ToolError::Cancelled)
+            }
+            Err(McpServiceError::CancelledAfterDispatch) => {
+                let reason = "cancelled after dispatch; result unknown (no replay)".to_string();
+                let _ = self.receipts.mark_unknown(id, reason.clone());
+                Err(ToolError::Cancelled)
+            }
+            Err(McpServiceError::TimeoutAfterDispatch) => {
+                let reason = "MCP call timed out after dispatch; result unknown".to_string();
+                let _ = self.receipts.mark_unknown(id, reason.clone());
+                Err(ToolError::Failed(reason))
+            }
+            Err(McpServiceError::ConnectionLost { message }) => {
+                let reason = format!(
+                    "MCP connection lost after dispatch; result unknown: {}",
+                    summarize_text(&message, 120)
+                );
+                let _ = self.receipts.mark_unknown(id, reason.clone());
+                Err(ToolError::Failed(reason))
+            }
+            Err(McpServiceError::NotConnected) => {
+                let reason = "MCP service is not connected; call not dispatched".to_string();
+                self.receipts
+                    .mark_denied(id, &self.server_name, &self.tool_name, &reason);
+                Err(ToolError::Failed(reason))
+            }
+            Err(McpServiceError::NotAuthorized { tool }) => {
+                let reason = format!("tool '{tool}' is not authorized; call not dispatched");
+                self.receipts
+                    .mark_denied(id, &self.server_name, &self.tool_name, &reason);
+                Err(ToolError::Failed(reason))
+            }
+            Err(McpServiceError::AuthFailed) => {
+                let reason = "MCP authentication failed".to_string();
+                let _ = self.receipts.mark_failed(id, reason.clone());
+                Err(ToolError::Failed(reason))
+            }
+            Err(McpServiceError::Failed { message }) => {
+                let reason = format!("MCP call failed: {}", summarize_text(&message, 180));
+                let _ = self.receipts.mark_failed(id, reason.clone());
+                Err(ToolError::Failed(reason))
+            }
+        }
+    }
+}
+
+struct WhitelistedMcpToolSource {
+    service: Arc<McpService>,
+    policy: Arc<dyn ToolPolicy>,
+    registry: Arc<ToolRegistry>,
+    receipts: Arc<ReceiptTracker>,
+    source_key: String,
+}
+
+#[async_trait]
+impl ToolSource for WhitelistedMcpToolSource {
+    async fn tools(&self) -> Vec<Arc<dyn AgentTool>> {
+        let catalog = self.service.authorized_catalog().await;
+        let mut identities = Vec::new();
+        let mut tools: Vec<Arc<dyn AgentTool>> = Vec::new();
+        for entry in catalog {
+            if !self
+                .policy
+                .is_allowed_for_model(&entry.server_name, &entry.tool.name)
+            {
+                continue;
+            }
+            let display_name = format!("{}__{}", entry.server_name, entry.tool.name);
+            identities.push(ToolIdentity {
+                display_name: display_name.clone(),
+                server_name: entry.server_name.clone(),
+                tool_name: entry.tool.name.clone(),
+                target_scope: TargetScope::ExternalRead,
+            });
+            let description = entry.tool.description.clone().unwrap_or_else(|| {
+                format!("MCP tool {} on {}", entry.tool.name, entry.server_name)
+            });
+            let schema = if entry.tool.input_schema.is_null() {
+                serde_json::json!({"type": "object"})
+            } else {
+                entry.tool.input_schema.clone()
+            };
+            tools.push(Arc::new(AuthorizedMcpTool {
+                server_name: entry.server_name,
+                tool_name: entry.tool.name,
+                display_name: display_name.clone(),
+                label: display_name,
+                description,
+                schema,
+                service: Arc::clone(&self.service),
+                receipts: Arc::clone(&self.receipts),
+            }));
+        }
+        self.registry.replace_source(&self.source_key, identities);
+        tools
+    }
+
+    fn generation(&self) -> u64 {
+        self.service.generation()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Policy gate: Required extension + before_tool + on_event truncation abort
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct GateState {
+    truncations: StdMutex<Vec<String>>,
+}
+
+impl GateState {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.truncations.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn clear(&self) {
+        self.lock().clear();
+    }
+
+    fn record(&self, reason: String) {
+        let mut guard = self.lock();
+        if !guard.iter().any(|existing| existing == &reason) {
+            guard.push(reason);
+        }
+    }
+
+    fn reasons(&self) -> Vec<String> {
+        self.lock().clone()
+    }
+
+    fn first(&self) -> Option<String> {
+        self.lock().first().cloned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapshotCheck {
+    Found(StopReason),
+    NoAssistant,
+    CallNotInLatestAssistant,
+}
+
+/// Locate the latest assistant message snapshot in the conversation and check
+/// that it carries `tool_call_id`; do not assume the last conversation entry is
+/// an assistant message (within one turn, earlier tool results follow it).
+fn inspect_assistant_snapshot(messages: &[AgentMessage], tool_call_id: &str) -> SnapshotCheck {
+    let Some(last_assistant) = messages
+        .iter()
+        .rev()
+        .filter_map(|message| message.as_llm())
+        .find(|message| matches!(message, Message::Assistant { .. }))
+    else {
+        return SnapshotCheck::NoAssistant;
+    };
+    let Message::Assistant {
+        content,
+        stop_reason,
+        ..
+    } = last_assistant
+    else {
+        return SnapshotCheck::NoAssistant;
+    };
+    let contains_call = content
+        .iter()
+        .any(|block| matches!(block, Content::ToolCall { id, .. } if id == tool_call_id));
+    if !contains_call {
+        return SnapshotCheck::CallNotInLatestAssistant;
+    }
+    SnapshotCheck::Found(stop_reason.clone())
+}
+
+struct PolicyExtension {
+    policy: Arc<dyn ToolPolicy>,
+    receipts: Arc<ReceiptTracker>,
+    registry: Arc<ToolRegistry>,
+    gate: Arc<GateState>,
+    active_run: Arc<StdMutex<Option<ActiveRun>>>,
+}
+
+impl PolicyExtension {
+    fn new(
+        policy: Arc<dyn ToolPolicy>,
+        receipts: Arc<ReceiptTracker>,
+        registry: Arc<ToolRegistry>,
+        gate: Arc<GateState>,
+        active_run: Arc<StdMutex<Option<ActiveRun>>>,
+    ) -> Self {
+        Self {
+            policy,
+            receipts,
+            registry,
+            gate,
+            active_run,
+        }
+    }
+}
+
+#[async_trait]
+impl Extension for PolicyExtension {
+    fn name(&self) -> &str {
+        "metis-tool-policy"
+    }
+
+    fn mode(&self) -> ExtensionMode {
+        ExtensionMode::Required
+    }
+
+    async fn start_run(&self, run: &RunContext<'_>) -> Result<Box<dyn RunHooks>, ExtensionError> {
+        let control_cancel = self
+            .active_run
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|active| active.cancel.clone())
+            .unwrap_or_default();
+        Ok(Box::new(PolicyHooks {
+            policy: Arc::clone(&self.policy),
+            receipts: Arc::clone(&self.receipts),
+            registry: Arc::clone(&self.registry),
+            gate: Arc::clone(&self.gate),
+            run_cancel: run.cancel.clone(),
+            control_cancel,
+        }))
+    }
+}
+
+struct PolicyHooks {
+    policy: Arc<dyn ToolPolicy>,
+    receipts: Arc<ReceiptTracker>,
+    registry: Arc<ToolRegistry>,
+    gate: Arc<GateState>,
+    run_cancel: CancellationToken,
+    control_cancel: CancellationToken,
+}
+
+impl PolicyHooks {
+    fn deny(
+        &self,
+        tool_call_id: &str,
+        server_name: &str,
+        tool_name: &str,
+        reason: String,
+    ) -> ToolDecision {
+        self.receipts.mark_denied(
+            tool_call_id,
+            server_name,
+            tool_name,
+            &summarize_text(&reason, 240),
+        );
+        tracing::info!(
+            tool_call_id = %tool_call_id,
+            server = %server_name,
+            tool = %tool_name,
+            reason = %summarize_text(&reason, 160),
+            "tool call denied before dispatch"
+        );
+        ToolDecision::Deny(reason)
+    }
+
+    fn cancelled_reason(&self) -> Option<String> {
+        if let Some(truncation) = self.gate.first() {
+            return Some(format!("未派发：{truncation}"));
+        }
+        if self.control_cancel.is_cancelled() {
+            return Some("取消：派发前收到用户取消".to_string());
+        }
+        if self.run_cancel.is_cancelled() {
+            return Some("取消：本轮已中止，工具未派发".to_string());
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl RunHooks for PolicyHooks {
+    async fn before_tool(&self, call: &ToolCallRequest<'_>) -> ToolDecision {
+        let tool_call_id = call.tool_call_id;
+        let identity = self.registry.lookup(call.tool_name);
+        let (server_name, tool_name) = match identity.as_ref() {
+            Some(identity) => (identity.server_name.clone(), identity.tool_name.clone()),
+            None => parse_display_name(call.tool_name),
+        };
+
+        if let Some(reason) = self.cancelled_reason() {
+            return self.deny(tool_call_id, &server_name, &tool_name, reason);
+        }
+
+        let Some(identity) = identity else {
+            let reason = format!(
+                "工具 '{}' 未注册或不在本次已筛选的工具目录中",
+                summarize_text(call.tool_name, 80)
+            );
+            return self.deny(tool_call_id, &server_name, &tool_name, reason);
+        };
+
+        let stop_reason = match inspect_assistant_snapshot(call.messages, tool_call_id) {
+            SnapshotCheck::Found(reason) => reason,
+            SnapshotCheck::NoAssistant => {
+                let reason = "无法定位本轮助手消息快照，拒绝派发工具调用".to_string();
+                self.gate.record(reason.clone());
+                self.run_cancel.cancel();
+                return self.deny(tool_call_id, &server_name, &tool_name, reason);
+            }
+            SnapshotCheck::CallNotInLatestAssistant => {
+                let reason = "当前工具调用不在最新的助手消息快照中，拒绝派发工具调用".to_string();
+                self.gate.record(reason.clone());
+                self.run_cancel.cancel();
+                return self.deny(tool_call_id, &server_name, &tool_name, reason);
+            }
+        };
+
+        if stop_reason != StopReason::ToolUse {
+            let reason = if stop_reason == StopReason::Length {
+                "模型输出被截断（finish_reason=length），拒绝派发工具调用并中止本轮".to_string()
+            } else {
+                format!(
+                    "assistant stop reason '{}' 不允许工具执行，拒绝派发工具调用并中止本轮",
+                    stop_reason_label(&stop_reason)
+                )
+            };
+            self.gate.record(reason.clone());
+            self.run_cancel.cancel();
+            return self.deny(tool_call_id, &server_name, &tool_name, reason);
+        }
+
+        if !self
+            .policy
+            .is_allowed_for_model(&identity.server_name, &identity.tool_name)
+        {
+            let reason = format!(
+                "工具 '{}'（服务 '{}'）不在只读白名单中",
+                identity.tool_name, identity.server_name
+            );
+            return self.deny(tool_call_id, &server_name, &tool_name, reason);
+        }
+
+        if call.args.as_object().is_none() {
+            let reason = "无效参数：工具参数必须是 JSON 对象".to_string();
+            return self.deny(tool_call_id, &server_name, &tool_name, reason);
+        }
+
+        let invocation = ToolInvocation {
+            server_name: identity.server_name.clone(),
+            tool_name: identity.tool_name.clone(),
+            stop_reason,
+            parsed_args: call.args.clone(),
+            target_scope: identity.target_scope.clone(),
+        };
+        match self.policy.decide(&invocation) {
+            ToolPolicyDecision::Allow => {
+                if let Some(reason) = self.cancelled_reason() {
+                    return self.deny(tool_call_id, &server_name, &tool_name, reason);
+                }
+                match self.receipts.ensure_not_dispatched(
+                    tool_call_id,
+                    &identity.server_name,
+                    &identity.tool_name,
+                ) {
+                    Ok(_) => ToolDecision::Allow,
+                    Err(err) => {
+                        // Never overwrite a terminal/unknown receipt; deny the
+                        // replay instead of dispatching it a second time.
+                        let reason = format!("拒绝重复派发：{}", replay_message(&err));
+                        tracing::warn!(
+                            tool_call_id = %tool_call_id,
+                            server = %identity.server_name,
+                            tool = %identity.tool_name,
+                            "duplicate tool call refused"
+                        );
+                        ToolDecision::Deny(reason)
+                    }
+                }
+            }
+            ToolPolicyDecision::Deny { reason } => {
+                self.deny(tool_call_id, &server_name, &tool_name, reason)
+            }
+            ToolPolicyDecision::RequireApproval { summary } => {
+                let reason = format!("需要用户批准后才能执行：{}", summarize_text(&summary, 160));
+                self.deny(tool_call_id, &server_name, &tool_name, reason)
+            }
+        }
+    }
+
+    fn on_event(&self, event: &AgentEvent) {
+        let AgentEvent::MessageEnd { message } = event else {
+            return;
+        };
+        let AgentMessage::Llm(Message::Assistant {
+            content,
+            stop_reason,
+            ..
+        }) = message
+        else {
+            return;
+        };
+        if *stop_reason == StopReason::ToolUse {
+            return;
+        }
+        if *stop_reason == StopReason::Length {
+            self.gate.record(
+                "模型输出被截断（finish_reason=length），已拒绝工具派发并中止本轮，不再请求模型"
+                    .to_string(),
+            );
+            self.run_cancel.cancel();
+            return;
+        }
+        let has_tool_calls = content
+            .iter()
+            .any(|block| matches!(block, Content::ToolCall { .. }));
+        if has_tool_calls {
+            self.gate.record(format!(
+                "assistant stop reason '{}' 不允许工具执行，已拒绝派发并中止本轮",
+                stop_reason_label(stop_reason)
+            ));
+            self.run_cancel.cancel();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event translation
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct AssistantInfo {
+    stop_reason: StopReason,
+    text: String,
+    error_message: Option<String>,
+}
+
+fn assistant_info_from_message(message: &Message) -> Option<AssistantInfo> {
+    let Message::Assistant {
+        content,
+        stop_reason,
+        error_message,
+        ..
+    } = message
+    else {
+        return None;
+    };
+    let text = content
+        .iter()
+        .filter_map(|block| match block {
+            Content::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    Some(AssistantInfo {
+        stop_reason: stop_reason.clone(),
+        text,
+        error_message: error_message.clone(),
+    })
+}
+
+struct EventTranslator {
+    session_id: String,
+    run_id: String,
+    seq: u64,
+    registry: Arc<ToolRegistry>,
+    receipts: Arc<ReceiptTracker>,
+    gate: Arc<GateState>,
+    touched: HashSet<String>,
+    finished_emitted: HashSet<String>,
+    last_assistant: Option<AssistantInfo>,
+    agent_end_messages: Option<Vec<AgentMessage>>,
+}
+
+impl EventTranslator {
+    fn new(
+        session_id: String,
+        run_id: String,
+        registry: Arc<ToolRegistry>,
+        receipts: Arc<ReceiptTracker>,
+        gate: Arc<GateState>,
+    ) -> Self {
+        Self {
+            session_id,
+            run_id,
+            seq: 0,
+            registry,
+            receipts,
+            gate,
+            touched: HashSet::new(),
+            finished_emitted: HashSet::new(),
+            last_assistant: None,
+            agent_end_messages: None,
+        }
+    }
+
+    fn emit(&mut self, tx: &mpsc::UnboundedSender<AppEvent>, kind: AppEventKind) {
+        self.seq += 1;
+        let event = AppEvent {
+            session_id: self.session_id.clone(),
+            run_id: self.run_id.clone(),
+            seq: self.seq,
+            timestamp: Utc::now(),
+            kind,
+        };
+        let _ = tx.send(event);
+    }
+
+    fn identity_for(&self, display_name: &str) -> ToolIdentity {
+        self.registry
+            .lookup(display_name)
+            .unwrap_or_else(|| fallback_identity(display_name))
+    }
+
+    fn emit_finished_once(&mut self, tx: &mpsc::UnboundedSender<AppEvent>, receipt: ToolReceipt) {
+        if self.finished_emitted.insert(receipt.tool_call_id.clone()) {
+            self.emit(
+                tx,
+                AppEventKind::ToolFinished {
+                    receipt: receipt.clone(),
+                },
+            );
+        }
+    }
+
+    fn handle(&mut self, event: AgentEvent, tx: &mpsc::UnboundedSender<AppEvent>) {
+        match event {
+            AgentEvent::MessageUpdate {
+                delta: StreamDelta::Text { delta },
+                ..
+            } => {
+                self.emit(tx, AppEventKind::TextDelta { delta });
+            }
+            AgentEvent::MessageEnd { message } => {
+                if let AgentMessage::Llm(llm) = &message
+                    && let Some(info) = assistant_info_from_message(llm)
+                {
+                    self.last_assistant = Some(info);
+                }
+            }
+            AgentEvent::ToolExecutionStart {
+                tool_call_id,
+                tool_name,
+                args,
+            } => {
+                let identity = self.identity_for(&tool_name);
+                self.touched.insert(tool_call_id.clone());
+                if !self.receipts.contains(&tool_call_id) {
+                    let _ = self.receipts.ensure_not_dispatched(
+                        &tool_call_id,
+                        &identity.server_name,
+                        &identity.tool_name,
+                    );
+                }
+                let redacted_args = redact_args(&args);
+                tracing::debug!(
+                    tool_call_id = %tool_call_id,
+                    server = %identity.server_name,
+                    tool = %identity.tool_name,
+                    "tool requested by model"
+                );
+                self.emit(
+                    tx,
+                    AppEventKind::ToolRequested {
+                        tool_call_id,
+                        server_name: identity.server_name,
+                        tool_name: identity.tool_name,
+                        redacted_args,
+                    },
+                );
+            }
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                tool_name,
+                result,
+                is_error,
+            } => {
+                let identity = self.identity_for(&tool_name);
+                self.touched.insert(tool_call_id.clone());
+                if !self.receipts.contains(&tool_call_id) {
+                    let _ = self.receipts.ensure_not_dispatched(
+                        &tool_call_id,
+                        &identity.server_name,
+                        &identity.tool_name,
+                    );
+                }
+                let result_text = tool_result_text(&result);
+                if let Some(existing) = self.receipts.get(&tool_call_id) {
+                    match existing.phase {
+                        ToolPhase::NotDispatched | ToolPhase::WaitingApproval => {
+                            let reason = self.gate.first().unwrap_or_else(|| {
+                                let text = summarize_text(&result_text, 240);
+                                if text.is_empty() {
+                                    "not dispatched".to_string()
+                                } else {
+                                    text
+                                }
+                            });
+                            self.receipts.mark_denied(
+                                &tool_call_id,
+                                &identity.server_name,
+                                &identity.tool_name,
+                                &reason,
+                            );
+                        }
+                        ToolPhase::Dispatched => {
+                            if is_error {
+                                let _ = self.receipts.mark_unknown(
+                                    &tool_call_id,
+                                    "tool ended without a confirmed receipt; result unknown"
+                                        .to_string(),
+                                );
+                            } else {
+                                let summary = summarize_text(&result_text, 160);
+                                let _ = self.receipts.complete(
+                                    &tool_call_id,
+                                    (!summary.is_empty()).then_some(summary),
+                                );
+                            }
+                        }
+                        ToolPhase::Completed
+                        | ToolPhase::Denied
+                        | ToolPhase::Failed
+                        | ToolPhase::Unknown => {}
+                    }
+                }
+                let Some(receipt) = self.receipts.get(&tool_call_id) else {
+                    return;
+                };
+                self.emit_finished_once(tx, receipt.clone());
+                if receipt.phase == ToolPhase::Completed && identity.tool_name == "web_search" {
+                    let default_source = if identity.server_name == "unknown" {
+                        "mcp"
+                    } else {
+                        identity.server_name.as_str()
+                    };
+                    if let Ok(items) = parse_search_results(&result_text, 10, default_source)
+                        && !items.is_empty()
+                    {
+                        let sources = items
+                            .into_iter()
+                            .map(|item| SourceLink {
+                                title: item.title,
+                                url: item.url,
+                                snippet: (!item.snippet.is_empty()).then_some(item.snippet),
+                                provider: (!item.source.is_empty()).then_some(item.source),
+                            })
+                            .collect();
+                        self.emit(tx, AppEventKind::SourcesAttached { sources });
+                    }
+                }
+            }
+            AgentEvent::AgentEnd { messages, .. } => {
+                self.agent_end_messages = Some(messages);
+            }
+            _ => {}
+        }
+    }
+
+    fn final_assistant_info(&self) -> Option<AssistantInfo> {
+        if let Some(messages) = &self.agent_end_messages
+            && let Some(info) = messages
+                .iter()
+                .rev()
+                .filter_map(|message| message.as_llm())
+                .find_map(assistant_info_from_message)
+        {
+            return Some(info);
+        }
+        self.last_assistant.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active run + adapter
+// ---------------------------------------------------------------------------
+
+struct ActiveRun {
+    run_id: String,
+    cancel: CancellationToken,
+}
+
+pub struct AgentAdapter {
+    agent: AsyncMutex<Agent>,
+    registry: Arc<ToolRegistry>,
+    receipts: Arc<ReceiptTracker>,
+    gate: Arc<GateState>,
+    active_run: Arc<StdMutex<Option<ActiveRun>>>,
+    run_slot: AsyncMutex<()>,
+    run_timeout: Duration,
+}
+
+impl AgentAdapter {
+    pub fn new(config: AdapterConfig) -> Self {
+        let AdapterConfig {
+            provider,
+            policy,
+            static_tools,
+            mcp_services,
+            run_timeout,
+            max_stop_continues,
+            retry,
+        } = config;
+
+        let registry = Arc::new(ToolRegistry::new());
+        let receipts = Arc::new(ReceiptTracker::new());
+        let gate = Arc::new(GateState::default());
+        let active_run = Arc::new(StdMutex::new(Option::<ActiveRun>::None));
+
+        let mut advertised_static_tools: Vec<Box<dyn AgentTool>> = Vec::new();
+        for registration in static_tools {
+            let tool_name = registration.tool.name().to_string();
+            registry.register_static(
+                &registration.server_name,
+                &tool_name,
+                registration.target_scope.clone(),
+            );
+            if !policy.is_allowed_for_model(&registration.server_name, &tool_name) {
+                continue;
+            }
+            advertised_static_tools.push(Box::new(TrackedStaticTool::new(
+                registration.tool,
+                registration.server_name,
+                Arc::clone(&receipts),
+            )));
+        }
+
+        let extension = PolicyExtension::new(
+            Arc::clone(&policy),
+            Arc::clone(&receipts),
+            Arc::clone(&registry),
+            Arc::clone(&gate),
+            Arc::clone(&active_run),
+        );
+
+        let mut agent =
+            Agent::from_provider(TimeoutProvider::new(&provider), provider.to_model_config())
+                .with_api_key(provider.api_key_value().to_string())
+                .with_retry_config(retry)
+                .with_max_stop_continues(max_stop_continues)
+                .without_context_management()
+                .with_tools(advertised_static_tools)
+                .with_extension(extension);
+
+        if let Some(prompt) = provider.system_prompt() {
+            agent = agent.with_system_prompt(prompt.to_string());
+        }
+
+        for (index, service) in mcp_services.into_iter().enumerate() {
+            agent = agent.with_tool_source(WhitelistedMcpToolSource {
+                service,
+                policy: Arc::clone(&policy),
+                registry: Arc::clone(&registry),
+                receipts: Arc::clone(&receipts),
+                source_key: format!("mcp-{index}"),
+            });
+        }
+
+        Self {
+            agent: AsyncMutex::new(agent),
+            registry,
+            receipts,
+            gate,
+            active_run,
+            run_slot: AsyncMutex::new(()),
+            run_timeout,
+        }
+    }
+
+    pub fn receipts(&self) -> Vec<ToolReceipt> {
+        self.receipts.list()
+    }
+
+    /// Request cancellation of the active run. Returns `true` if a run was
+    /// active.
+    pub fn cancel(&self) -> bool {
+        let guard = self.active_run.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(active) => {
+                tracing::info!(run_id = %active.run_id, "agent run cancellation requested");
+                active.cancel.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Deliver a steering message (e.g. `Ctrl + Enter`) to the active run.
+    pub async fn steer(&self, content: impl Into<String>) -> Result<(), AdapterError> {
+        let text = content.into();
+        if text.trim().is_empty() {
+            return Err(AdapterError::EmptySteer);
+        }
+        {
+            let guard = self.active_run.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                return Err(AdapterError::NoActiveRun);
+            }
+        }
+        let agent = self.agent.lock().await;
+        if !agent.is_streaming() {
+            return Err(AdapterError::NoActiveRun);
+        }
+        agent.steer(AgentMessage::Llm(Message::user(text)));
+        Ok(())
+    }
+
+    pub async fn run_turn(
+        &self,
+        request: RunRequest,
+        events: mpsc::UnboundedSender<AppEvent>,
+    ) -> Result<RunOutcome, AdapterError> {
+        if request.prompt.trim().is_empty() {
+            return Err(AdapterError::EmptyPrompt);
+        }
+        let _run_guard = self.run_slot.lock().await;
+        self.gate.clear();
+        let prior_receipt_ids: HashSet<String> = self.receipts.ids().into_iter().collect();
+
+        let control = CancellationToken::new();
+        {
+            let mut slot = self.active_run.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(ActiveRun {
+                run_id: request.run_id.clone(),
+                cancel: control.clone(),
+            });
+        }
+
+        let mut translator = EventTranslator::new(
+            request.session_id.clone(),
+            request.run_id.clone(),
+            Arc::clone(&self.registry),
+            Arc::clone(&self.receipts),
+            Arc::clone(&self.gate),
+        );
+        translator.emit(&events, AppEventKind::RunStarted);
+        tracing::info!(
+            session_id = %request.session_id,
+            run_id = %request.run_id,
+            "agent run started"
+        );
+
+        let mut rx = {
+            let mut agent = self.agent.lock().await;
+            agent.prompt(request.prompt.clone()).await
+        };
+
+        let timeout = request.timeout.unwrap_or(self.run_timeout);
+        let run_deadline = tokio::time::sleep(timeout);
+        tokio::pin!(run_deadline);
+        let cancel_wait = control.cancelled();
+        tokio::pin!(cancel_wait);
+
+        let mut user_cancelled = false;
+        let mut timed_out = false;
+        let mut agent_aborted = false;
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            let drain_snapshot = drain_deadline;
+            let drain_wait = async move {
+                match drain_snapshot {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(drain_wait);
+            tokio::select! {
+                biased;
+                _ = &mut cancel_wait, if !user_cancelled && !timed_out => {
+                    user_cancelled = true;
+                    drain_deadline = Some(tokio::time::Instant::now() + DRAIN_AFTER_ABORT);
+                    if !agent_aborted {
+                        agent_aborted = true;
+                        self.agent.lock().await.abort();
+                    }
+                }
+                _ = &mut run_deadline, if !timed_out && !user_cancelled => {
+                    timed_out = true;
+                    drain_deadline = Some(tokio::time::Instant::now() + DRAIN_AFTER_ABORT);
+                    if !agent_aborted {
+                        agent_aborted = true;
+                        self.agent.lock().await.abort();
+                    }
+                }
+                _ = &mut drain_wait, if drain_deadline.is_some() => {
+                    tracing::warn!(
+                        run_id = %request.run_id,
+                        "agent run did not finish within drain window after abort"
+                    );
+                    break;
+                }
+                event = rx.recv() => {
+                    match event {
+                        Some(event) => translator.handle(event, &events),
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        {
+            let mut slot = self.active_run.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
+        {
+            let mut agent = self.agent.lock().await;
+            agent.finish().await;
+            agent.clear_all_queues();
+        }
+
+        let assistant_info = translator.final_assistant_info();
+        let mut truncations = self.gate.reasons();
+        if let Some(info) = &assistant_info
+            && info.stop_reason == StopReason::Length
+        {
+            let reason = "模型输出被截断（finish_reason=length），本轮未完成".to_string();
+            if truncations.is_empty() {
+                truncations.push(reason);
+            }
+        }
+        let truncated = !truncations.is_empty()
+            || matches!(
+                assistant_info.as_ref().map(|info| &info.stop_reason),
+                Some(StopReason::Length)
+            );
+        let truncation_reason = truncations.first().cloned();
+
+        let aborted = user_cancelled || timed_out || truncated;
+        for receipt in self.receipts.finalize_pending(aborted) {
+            translator.touched.insert(receipt.tool_call_id.clone());
+            translator.emit_finished_once(&events, receipt);
+        }
+        let all_receipts = self.receipts.list();
+        for receipt in &all_receipts {
+            if !prior_receipt_ids.contains(&receipt.tool_call_id) {
+                translator.touched.insert(receipt.tool_call_id.clone());
+                translator.emit_finished_once(&events, receipt.clone());
+            }
+        }
+
+        for reason in &truncations {
+            translator.emit(
+                &events,
+                AppEventKind::RunTruncated {
+                    reason: reason.clone(),
+                },
+            );
+        }
+
+        let final_stop = assistant_info.as_ref().map(|info| info.stop_reason.clone());
+        let (status, message) = if user_cancelled {
+            (RunStatus::Cancelled, Some("用户已取消本轮".to_string()))
+        } else if timed_out {
+            (
+                RunStatus::Failed,
+                Some(format!(
+                    "本轮运行超时（{} ms），已中止",
+                    timeout.as_millis()
+                )),
+            )
+        } else if truncated {
+            (
+                RunStatus::Failed,
+                truncation_reason
+                    .clone()
+                    .or_else(|| Some("本轮输出被截断".to_string())),
+            )
+        } else {
+            match &final_stop {
+                Some(StopReason::Stop) => (
+                    RunStatus::Succeeded,
+                    assistant_info
+                        .as_ref()
+                        .map(|info| info.text.clone())
+                        .filter(|text| !text.trim().is_empty()),
+                ),
+                Some(StopReason::Error) => (
+                    RunStatus::Failed,
+                    Some(assistant_failure_message(
+                        assistant_info.as_ref(),
+                        "模型返回错误",
+                    )),
+                ),
+                Some(StopReason::Refusal) => (
+                    RunStatus::Failed,
+                    Some(assistant_failure_message(
+                        assistant_info.as_ref(),
+                        "模型拒绝回答（refusal）",
+                    )),
+                ),
+                Some(StopReason::Aborted) => (RunStatus::Cancelled, Some("本轮已中止".to_string())),
+                Some(StopReason::ToolUse) => (
+                    RunStatus::Failed,
+                    Some("模型停在 tool_use 状态，但本轮未继续请求模型".to_string()),
+                ),
+                Some(StopReason::Length) => (
+                    RunStatus::Failed,
+                    truncation_reason
+                        .clone()
+                        .or_else(|| Some("模型输出被截断（finish_reason=length）".to_string())),
+                ),
+                Some(_) => (
+                    RunStatus::Failed,
+                    Some("模型返回了无法识别的停止原因".to_string()),
+                ),
+                None => (RunStatus::Failed, Some("本轮未收到助手回复".to_string())),
+            }
+        };
+
+        let receipts = all_receipts
+            .into_iter()
+            .filter(|receipt| translator.touched.contains(&receipt.tool_call_id))
+            .collect::<Vec<_>>();
+
+        translator.emit(
+            &events,
+            AppEventKind::RunFinished {
+                status,
+                message: message.clone(),
+            },
+        );
+        tracing::info!(
+            session_id = %request.session_id,
+            run_id = %request.run_id,
+            status = ?status,
+            "agent run finished"
+        );
+
+        Ok(RunOutcome {
+            session_id: request.session_id,
+            run_id: request.run_id,
+            status,
+            message,
+            truncated,
+            truncation_reason,
+            stop_reason: final_stop
+                .as_ref()
+                .map(|reason| stop_reason_label(reason).to_string()),
+            receipts,
+        })
+    }
+}
+
+fn assistant_failure_message(info: Option<&AssistantInfo>, fallback: &str) -> String {
+    info.and_then(|info| info.error_message.as_deref())
+        .map(|message| summarize_text(message, 300))
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yoagent::Usage;
+
+    fn assistant_with_tool_call(stop_reason: StopReason, call_id: &str) -> Message {
+        Message::assistant(
+            vec![Content::tool_call(
+                call_id,
+                "magpie__web_search",
+                serde_json::json!({"query": "rust"}),
+            )],
+            stop_reason,
+            "test-model",
+            "test-provider",
+            Usage::default(),
+        )
+    }
+
+    #[test]
+    fn snapshot_uses_latest_assistant_not_last_message() {
+        // Conversation ends with a tool result from an earlier call in the same
+        // turn; the assistant snapshot with the next call is earlier.
+        let assistant = AgentMessage::Llm(assistant_with_tool_call(StopReason::ToolUse, "call-2"));
+        let tool_result = AgentMessage::Llm(Message::ToolResult {
+            tool_call_id: "call-1".to_string(),
+            tool_name: "magpie__web_search".to_string(),
+            content: vec![Content::Text {
+                text: "previous result".to_string(),
+            }],
+            is_error: false,
+            timestamp: 0,
+        });
+        let messages = vec![
+            AgentMessage::Llm(Message::user("question")),
+            assistant,
+            tool_result,
+        ];
+        assert_eq!(
+            inspect_assistant_snapshot(&messages, "call-2"),
+            SnapshotCheck::Found(StopReason::ToolUse)
+        );
+        assert_eq!(
+            inspect_assistant_snapshot(&messages, "call-1"),
+            SnapshotCheck::CallNotInLatestAssistant
+        );
+        assert_eq!(
+            inspect_assistant_snapshot(&messages[..1], "call-2"),
+            SnapshotCheck::NoAssistant
+        );
+    }
+
+    #[test]
+    fn snapshot_reports_length_and_non_tooluse_stop_reasons() {
+        let messages = vec![AgentMessage::Llm(assistant_with_tool_call(
+            StopReason::Length,
+            "call-len",
+        ))];
+        assert_eq!(
+            inspect_assistant_snapshot(&messages, "call-len"),
+            SnapshotCheck::Found(StopReason::Length)
+        );
+
+        let messages = vec![AgentMessage::Llm(assistant_with_tool_call(
+            StopReason::Stop,
+            "call-stop",
+        ))];
+        assert_eq!(
+            inspect_assistant_snapshot(&messages, "call-stop"),
+            SnapshotCheck::Found(StopReason::Stop)
+        );
+    }
+}

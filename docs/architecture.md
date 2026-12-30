@@ -4,7 +4,7 @@
 
 ## 决策及依据
 
-neogent 采用原生 Rust Agent 路线，复用 [yoagent](https://github.com/yologdev/yoagent/tree/v0.28.4)。实测基线为 0.28.4（MIT）。后续升级应对照本地用例复测。版本基线不代表永久锁定某个补丁版本。
+metis 采用原生 Rust Agent 路线，复用 [yoagent](https://github.com/yologdev/yoagent/tree/v0.28.4)。实测基线为 0.28.4（MIT）。后续升级应对照本地用例复测。版本基线不代表永久锁定某个补丁版本。
 
 选型的关键约束来自交互。一个窗口要能延续主会话，在其他任务执行时仍可及时处理独立请求，还要允许用户选择何时排队、何时调整当前任务。yoagent 已提供多轮推理、流式事件、工具钩子、MCP、消息序列化及可并存的 Agent 实例，能在 Windows Rust 程序中直接使用。由宿主管理产品状态，可避免为每个会话启动独立的完整 CLI。
 
@@ -32,7 +32,7 @@ Pi 的执行循环、上下文管理和事件设计仍值得借鉴。早期的 P
 ## 工具执行的三个关键边界
 
 1. **停止原因先于执行（拦截须同步中止循环）**。在 OpenAI Compatible 模拟响应中，完整 `{}` 参数配合 `finish_reason=length` 仍触发了调用。实验使用 `ExtensionMode::Required` 和 `before_tool` 检查 `StopReason::ToolUse`，截断调用降至零（见 [实验 Gate](../research/yoagent/main.rs) 和 [结果](../research/yoagent/checked.ndjson)）。但原始日志 `guardcut` 同时暴露出：仅返回 `ToolDecision::Deny` 仍会触发 `ToolExecutionStart` 并把拒绝文本回传模型发起下一轮请求。因此生产策略必须做到两点：一是按本轮助手消息快照（而非简单假设 `c.messages.last()` 始终是助手消息，避免同轮多工具时被前一个工具结果覆盖）校验所有支持协议的停止原因；二是检测到 `length` 截断或非法结束时，拒绝执行并同步 `abort()` 中止当前循环，防止模型自动重试或编造完成文案。
-2. **授权、副作用与目录沙箱**。来自网页、文件、剪贴板和服务端的内容按外部不可信资料对待。检查工具名称、最终参数、目标路径及权限。本地数据按三层隔离：用户配置与资产放在 `~/.neogent/`（默认禁止 Agent 写入，防止 Prompt Injection 篡改配置或注入 MCP），Agent 默认工作目录（`cwd`）隔离在 `~/.neogent/workspace/`，运行态 SQLite 数据库与日志放在 `%LOCALAPPDATA%\neogent\`（禁止 Agent 直接访问）；密钥与令牌仅存 Windows Credential Manager。对发信、覆盖、删除、执行命令等操作显示实际对象和影响范围。超时后先查询结果，再决定是否重试。工具事件或模型的完成文案无法单独证明外部操作成功。
+2. **授权、副作用与目录沙箱**。来自网页、文件、剪贴板和服务端的内容按外部不可信资料对待。检查工具名称、最终参数、目标路径及权限。本地数据按三层隔离：用户配置与资产放在 `~/.metis/`（默认禁止 Agent 写入，防止 Prompt Injection 篡改配置或注入 MCP），Agent 默认工作目录（`cwd`）隔离在 `~/.metis/workspace/`，运行态 SQLite 数据库与日志放在 `%LOCALAPPDATA%\metis\`（禁止 Agent 直接访问）；密钥与令牌仅存 Windows Credential Manager。对发信、覆盖、删除、执行命令等操作显示实际对象和影响范围。超时后先查询结果，再决定是否重试。工具事件或模型的完成文案无法单独证明外部操作成功。
 3. **Windows 工具链与子进程生命周期**。0.28.4 的 [bash](https://github.com/yologdev/yoagent/blob/v0.28.4/src/tools/bash.rs) 和 [list_files](https://github.com/yologdev/yoagent/blob/v0.28.4/src/tools/list.rs) 使用 `bash` 和 `find`，搜索依赖外部命令。建议先只注册需要的能力，文件操作采用 Rust 原生接口并限定工作区边界，命令执行再按需要接入 PowerShell。运行外部 stdio MCP 时控制传入的环境变量（避免把模型凭据交给无关子进程），并通过 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）绑定子进程生命周期，防止主进程异常退出后遗留孤儿进程。
 
 ## 可借鉴的上游

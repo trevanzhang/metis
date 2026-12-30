@@ -1,6 +1,6 @@
-# Phase 1A Windows 验证记录（apps/neogent-desktop）
+# Phase 1A Windows 验证记录（apps/metis-desktop）
 
-记录日期：2026-12-30。范围仅限 `apps/neogent-desktop`。本文件区分「已自动验证」与「待实机人工复测」；未实际执行的实机交互项一律如实标注，不伪造结果。
+记录日期：2026-12-30。范围仅限 `apps/metis-desktop`。本文件区分「已自动验证」与「待实机人工复测」；未实际执行的实机交互项一律如实标注，不伪造结果。
 
 ## 1. 构建环境与依赖选型
 
@@ -11,7 +11,7 @@
 | GPUI | `gpui = "=0.2.2"`（`gpui-macros =0.2.2`） |
 | 托盘 / 热键 | `tray-icon = "=0.24.1"`，`global-hotkey = "=0.8.0"` |
 | 其他 | `tokio = "=1.55.1"`（rt-multi-thread/sync/time/macros）、`unicode-segmentation = "=1.14.0"`、`raw-window-handle = "=0.6.2"`、`windows = "=0.61.3"` |
-| Release 产物 | `target/release/neogent-desktop.exe` |
+| Release 产物 | `target/release/metis.exe` |
 | Release 大小 | 9,044,480 字节（约 8.63 MiB） |
 
 ### GPUI 版本与 `gpui-component` 取舍
@@ -23,30 +23,30 @@
 ## 2. 实现要点摘要
 
 - **窗口与平台**：`src/platform/windows/`
-  - `single_instance.rs`：`Local\neogent-desktop-single-instance` 命名互斥量判定主/副实例；副实例通过带用户 SID 的命名管道发送 `wake\n` 后直接退出，主实例监听管道并显示窗口。
+  - `single_instance.rs`：`Local\metis-desktop-single-instance` 命名互斥量判定主/副实例；副实例通过带用户 SID 的命名管道发送 `wake\n` 后直接退出，主实例监听管道并显示窗口。
   - `tray.rs`：程序化 32x32 托盘图标；菜单「显示/隐藏」（按可见性切换文案）、「固定/取消固定」（按固定状态切换文案）、「快捷键设置」、「退出」。
   - `hotkey.rs`：默认 `Alt+Shift+X`，预设 `Ctrl+Alt+Space`、`Win+Shift+X`，支持自定义解析（至少一个修饰键）；`global-hotkey 0.8.0` 使用 `MOD_NOREPEAT`，另加 350ms 去抖；新快捷键先注册成功再注销旧绑定的策略，冲突时保留旧绑定并返回 `HotkeyStatus::Conflict`（记录原因），不崩溃；退出时显式注销。
   - `window.rs`：`ToolWindow` 化（移除 `WS_EX_APPWINDOW`、加 `WS_EX_TOOLWINDOW`、去掉最大化/最小化按钮、保留 `WS_THICKFRAME`）；关闭按钮/Alt+F4 经 `on_window_should_close` 仅隐藏；显示使用原始 Win32 `ShowWindow + SetWindowPos(HWND_TOP) + SetForegroundWindow + Alt 轻敲 + SetFocus`，绕开 GPUI 0.2.2 隐藏窗口的延迟 `initial_placement`；焦点恢复前校验目标 HWND 存在、可见且进程一致；失焦自动隐藏前检查前台进程，排除自身进程与输入法/输入宿主进程。
   - `display.rs`：按显示器 DPI 换算 DIP，保存每显示器的相对位置/尺寸，默认 480x720 DIP、最小 360x440 DIP，12 DIP 工作区边距，显示器移除后收回可见区域。
 - **UI / 输入 / 视图**：`src/ui/`
   - `theme.rs`、`text_layout.rs`、`input.rs`、`markdown_view.rs`、`mod.rs`。
-  - `NeogentView` 同时实现 `Render`、`Focusable`、`EntityInputHandler`；`InputElement` 自定义 `Element` 调用 `window.handle_input` + `ElementInputHandler`，原生接入 Windows IME（组合文本以 UTF-16 范围与 UTF-8 状态互转，组合区间带下划线）。
+  - `MetisView` 同时实现 `Render`、`Focusable`、`EntityInputHandler`；`InputElement` 自定义 `Element` 调用 `window.handle_input` + `ElementInputHandler`，原生接入 Windows IME（组合文本以 UTF-16 范围与 UTF-8 状态互转，组合区间带下划线）。
   - 键位优先级：IME 组合或 120ms 提交保护期内 `Enter/Esc` 不发送不隐藏；`Esc` 依次消费：命令菜单 -> 临时卡片/队列编辑 -> 隐藏并恢复前台；空闲 `Enter` 发送/执行命令，`Shift+Enter` 换行；运行中 `Enter` 入队（可编辑/删除），`Ctrl+Enter` 产生「调整当前任务」回显。
   - `SelectableText` 自定义 `Element` 支持跨消息块鼠标选择与复制，流式追加时保留选择；`ReadingState` 判断是否贴底，阅读历史时不强制滚动，仅显示「回到底部」。
   - Markdown 解析器 `src/markdown.rs` 支持段落、标题、有序/无序列表、围栏代码块（带复制按钮）、行内代码、加粗、`[text](url)`/`<url>`/裸链接（经 `ShellExecuteW` 仅打开 http/https 默认浏览器）。
-- **运行时与基准**：`src/runtime.rs` 提供 UI 线程与 Tokio 后台运行时之间的显式命令/事件通道，当前发送本地回显 `AppEvent`（不发起网络请求，不依赖 `neogent-agent`）；`src/metrics.rs` 在 `--bench-startup` 或 `NEOGENT_BENCH=1` 时输出冷启动（main -> 窗口创建 -> 首帧 -> 输入聚焦 -> 首字符）与常驻唤醒（热键 -> 可见 -> 首帧 -> 首字符）分段耗时及 P50/P95 汇总。
+- **运行时与基准**：`src/runtime.rs` 提供 UI 线程与 Tokio 后台运行时之间的显式命令/事件通道，当前发送本地回显 `AppEvent`（不发起网络请求，不依赖 `metis-agent`）；`src/metrics.rs` 在 `--bench-startup` 或 `METIS_BENCH=1` 时输出冷启动（main -> 窗口创建 -> 首帧 -> 输入聚焦 -> 首字符）与常驻唤醒（热键 -> 可见 -> 首帧 -> 首字符）分段耗时及 P50/P95 汇总。
 
 ## 3. 自动验证结果（已执行）
 
-以下命令均在 worktree 根目录 `C:\Users\ferri\orca\workspaces\neogent\impl-desktop` 执行并全部通过：
+以下命令均在 worktree 根目录 `C:\Users\ferri\orca\workspaces\metis\impl-desktop` 执行并全部通过：
 
 | 命令 | 结果 |
 | --- | --- |
 | `cargo fmt --all -- --check` | 通过 |
-| `cargo check -p neogent-desktop --all-targets` | 通过，无警告 |
-| `cargo test -p neogent-desktop` | 通过：68 passed, 0 failed |
-| `cargo clippy -p neogent-desktop --all-targets -- -D warnings` | 通过，无警告 |
-| `cargo build --release -p neogent-desktop` | 通过，产物 9,044,480 字节 |
+| `cargo check -p metis-desktop --all-targets` | 通过，无警告 |
+| `cargo test -p metis-desktop` | 通过：68 passed, 0 failed |
+| `cargo clippy -p metis-desktop --all-targets -- -D warnings` | 通过，无警告 |
+| `cargo build --release -p metis-desktop` | 通过，产物 9,044,480 字节 |
 
 单元测试分布：
 
@@ -69,7 +69,7 @@
 
 ### 已执行的运行时冒烟（非完整人工验证）
 
-- 使用 **debug** 构建（`target/debug/neogent-desktop.exe`）与临时 `NEOGENT_HOME=<worktree>/target/bench-home` 启动：`--bench-startup --demo resume`。进程正常存活（任务管理器可见，内存约 100 MB），stderr 输出冷启动基准行：
+- 使用 **debug** 构建（`target/debug/metis.exe`）与临时 `METIS_HOME=<worktree>/target/bench-home` 启动：`--bench-startup --demo resume`。进程正常存活（任务管理器可见，内存约 100 MB），stderr 输出冷启动基准行：
   - `process_load_ms=581.63`（debug 构建，仅作链路验证，不代表 Release 指标）
   - `main_to_window_ms=362.93`、`main_to_focus_ms=419.32`、`main_to_first_frame_ms=423.23`、`total_process_to_focus_ms=1000.95`
 - 主实例运行期间再次启动同命令：副实例退出码 0，stderr 输出「已有实例在运行，已请求其显示窗口。」，主实例未崩溃（走 SecondInstanceWake 通道）。
@@ -98,10 +98,10 @@
 | 15 | Markdown 渲染与选择 | 续聊/回显中检查标题、列表、加粗、行内代码、代码块复制、链接；鼠标拖选历史文本时等待流式追加 | 样式正确；复制按钮文案变「已复制」；http/https 链接经默认浏览器打开；选择不被流式刷新打断 | 待实机人工复测（解析/区间有单测） |
 | 16 | 多显示器与 DPI | 100% 与 150% 缩放显示器各一；在不同显示器唤出、移动、缩放、改大小；拔掉副屏 | 按前台窗口所在显示器打开并恢复该屏最近尺寸/位置；四周保留 ≥12 DIP；拔屏后自动收回可见区域并夹紧 | 待实机人工复测（几何计算有单测） |
 | 17 | 窗口外观与拖动 | 拖动顶部空白区移动；拖动四边缩放；缩至最小尺寸 | 480x720 默认、最小 360x440 DIP；四边可调；暗色背景、`#383838` 1 DIP 边框、12 DIP 圆角；右上角按钮有悬停/焦点态与 tooltip | 待实机人工复测 |
-| 18 | 冷启动与常驻唤醒延迟 | Release 下 `neogent-desktop.exe --bench-startup`，多次冷启动；热键唤出后立即输入首字符；正常退出查看汇总 | 输出 `[bench] cold_start ...`、`[bench] wake ...` 与 P50/P95 `summary` 汇总行，供后续阶段建基线 | 待实机人工复测（本次只验证 debug 启动链路与日志字段） |
+| 18 | 冷启动与常驻唤醒延迟 | Release 下 `metis.exe --bench-startup`，多次冷启动；热键唤出后立即输入首字符；正常退出查看汇总 | 输出 `[bench] cold_start ...`、`[bench] wake ...` 与 P50/P95 `summary` 汇总行，供后续阶段建基线 | 待实机人工复测（本次只验证 debug 启动链路与日志字段） |
 
 ## 5. 已知边界
 
-- 本阶段不接入真实网络、模型与 `neogent-agent`；回复、来源链接、续聊/运行消息与任务状态均为本地回显或虚构演示数据。
+- 本阶段不接入真实网络、模型与 `metis-agent`；回复、来源链接、续聊/运行消息与任务状态均为本地回显或虚构演示数据。
 - 仅 Windows 目标实现平台层；`gpui-component` 因版本不兼容未引入，后续如升级工具链可再评估。
 - 焦点归还、点击外部隐藏、IME 候选窗不误隐藏、多显示器 DPI 切换与磁盘卸载收回均依赖真实 Windows 桌面与硬件环境，必须按第 4 节人工复测后才能在验收文档中标记通过。

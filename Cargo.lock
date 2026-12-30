@@ -232,9 +232,9 @@ dependencies = [
 
 [[package]]
 name = "async-compression"
-version = "0.4.56"
+version = "0.4.57"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "022ce9f20484ed9d4edb3cbaaac943594d0f7b655399bd3c263e2ee19f8012cf"
+checksum = "58e3bbe438e8211a5e23a8c2b89080a7cd774f0586bfd417683e303d70282afe"
 dependencies = [
  "compression-codecs",
  "compression-core",
@@ -1063,9 +1063,9 @@ dependencies = [
 
 [[package]]
 name = "compression-codecs"
-version = "0.4.51"
+version = "0.4.52"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dde1fa129667fe35041b341a520283f2315fb3022d11fd5b36a38344f0e38d"
+checksum = "6ba363fec45cbd5944413bb1d1db2672c881e72b75a0a05961ed721a855bce97"
 dependencies = [
  "compression-core",
  "deflate64",
@@ -3745,6 +3745,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "metis-agent"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures",
+ "metis-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "windows-sys 0.59.0",
+ "yoagent",
+]
+
+[[package]]
+name = "metis-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "toml 0.8.23",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "metis-desktop"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "global-hotkey",
+ "gpui",
+ "metis-core",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tray-icon",
+ "unicode-segmentation",
+ "uuid",
+ "windows 0.61.3",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3894,60 +3948,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a51313c5820b0b02bd422f4b44776fbf47961755c74ce64afc73bfad10226c3"
 dependencies = [
  "getrandom 0.2.17",
-]
-
-[[package]]
-name = "neogent-agent"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "futures",
- "neogent-core",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.27",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "windows-sys 0.59.0",
- "yoagent",
-]
-
-[[package]]
-name = "neogent-core"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror 2.0.27",
- "toml 0.8.23",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "neogent-desktop"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "global-hotkey",
- "gpui",
- "neogent-core",
- "raw-window-handle",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tray-icon",
- "unicode-segmentation",
- "uuid",
- "windows 0.61.3",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 # Phase 1B 验证记录：Agent 适配层、执行前拦截与 MCP
 
 - 日期：2026-12-30
-- 阶段：Phase 1B（`crates/neogent-agent`，`yoagent = "=0.28.4"` 精确锁定）
+- 阶段：Phase 1B（`crates/metis-agent`，`yoagent = "=0.28.4"` 精确锁定）
 - 环境：Windows 11 Pro 10.0.26300，Rust 1.96.0，Cargo workspace edition 2024
 - 范围：OpenAI Compatible 适配层、执行前安全门禁、MCP HTTP/stdio 传输与白名单、搜索适配器、可计数模拟回归、命令行探针
 - 结论：**本地模拟证据全部通过；真实模型、真实 Magpie/MCP、完整桌面联合尚未实测，不记为通过。**
@@ -11,17 +11,17 @@
 | 证据层 | 状态 | 说明 |
 | --- | --- | --- |
 | 本地模拟（回环模型 + 回环 MCP + stdio 测试替身） | 通过 | 42 个测试：19 单元测试 + 14 安全回归 + 8 MCP 隔离 + 1 日志脱敏；服务端请求/工具调用计数均为精确断言 |
-| 真实模型（OpenAI Compatible） | 未测 | `probe --mode model` 需 `NEOGENT_PROBE_BASE_URL` / `NEOGENT_PROBE_MODEL` / `NEOGENT_PROBE_API_KEY`；缺凭据时明确输出“未测”并以退出码 2 结束 |
-| 真实 Magpie / MCP | 未测 | `probe --mode mcp` 需 `NEOGENT_PROBE_MCP_URL`（可选 token）；仅用本地 HTTP JSON/SSE 与 stdio 替身验证了协议路径，未连接真实 Magpie |
+| 真实模型（OpenAI Compatible） | 未测 | `probe --mode model` 需 `METIS_PROBE_BASE_URL` / `METIS_PROBE_MODEL` / `METIS_PROBE_API_KEY`；缺凭据时明确输出“未测”并以退出码 2 结束 |
+| 真实 Magpie / MCP | 未测 | `probe --mode mcp` 需 `METIS_PROBE_MCP_URL`（可选 token）；仅用本地 HTTP JSON/SSE 与 stdio 替身验证了协议路径，未连接真实 Magpie |
 | 真实模型 + 真实 MCP 联合 | 未测 | `probe --mode full` 同时需要上述两组变量；本地模拟联合链路通过，真实“检索 → 读取 → 带链接回答 → 追问”仍待凭据 |
-| 完整桌面应用 | 未测 | 不属于本 worker 范围（`apps/neogent-desktop` 禁止修改）；本层仅提供 `run_turn` / `steer` / `cancel` 与 `AppEvent` 接口 |
+| 完整桌面应用 | 未测 | 不属于本 worker 范围（`apps/metis-desktop` 禁止修改）；本层仅提供 `run_turn` / `steer` / `cancel` 与 `AppEvent` 接口 |
 
 真实模式缺少凭据时的实际输出（退出码均为 2，不记为通过）：
 
 ```text
-[未测] mode=model 缺少环境变量：NEOGENT_PROBE_BASE_URL, NEOGENT_PROBE_MODEL, NEOGENT_PROBE_API_KEY；未执行真实请求，不记为通过。
-[未测] mode=mcp 缺少环境变量：NEOGENT_PROBE_MCP_URL；未执行真实请求，不记为通过。
-[未测] mode=full 缺少环境变量：NEOGENT_PROBE_BASE_URL, NEOGENT_PROBE_MODEL, NEOGENT_PROBE_API_KEY, NEOGENT_PROBE_MCP_URL；未执行真实请求，不记为通过。
+[未测] mode=model 缺少环境变量：METIS_PROBE_BASE_URL, METIS_PROBE_MODEL, METIS_PROBE_API_KEY；未执行真实请求，不记为通过。
+[未测] mode=mcp 缺少环境变量：METIS_PROBE_MCP_URL；未执行真实请求，不记为通过。
+[未测] mode=full 缺少环境变量：METIS_PROBE_BASE_URL, METIS_PROBE_MODEL, METIS_PROBE_API_KEY, METIS_PROBE_MCP_URL；未执行真实请求，不记为通过。
 ```
 
 ## 2. 必测输入表（§5.3 五类安全拦截）
@@ -62,7 +62,7 @@
 | `cross_origin_redirect_never_forwards_credentials` | A 返回指向 B（不同端口，跨域）的 302；连接失败并降级；B 收到 0 次请求，凭据仅发往配置的 A，未跨域透传 |
 | `http_mcp_supports_sse_responses_and_session_header` | POST 响应为 `text/event-stream` 时完成初始化、目录发现与搜索调用；`Accept` 含 JSON 与 SSE；会话标识头在 SSE 响应中保留；工具调用 1 次并返回文本结果 |
 | `connect_timeout_and_failure_window_layout_are_reported_as_degraded` | 服务端 900 ms 延迟、客户端 120 ms 超时：连接快速失败（< 600 ms），错误含“超时”，状态 `Degraded`、允许工具为空、缺失白名单列出两项、不再可调用；HTTP 503 同样降级 |
-| `stdio_fixture_sanitizes_env_filters_catalog_and_dies_on_disconnect_or_drop` | 启动 `neogent-mcp-stdio-fixture`：目录含 4 个工具但仅 3 个白名单工具进入目录，`hidden_admin` 调用返回 `NotAuthorized`；`env_probe` 结果包含显式配置变量与显式允许继承的变量，**不含**模型 `OPENAI_API_KEY`、敏感 token 变量及未允许变量；子进程 PID 在 `disconnect()` 后退出（Windows Job Object），进程句柄/服务 `Drop` 后同样退出 |
+| `stdio_fixture_sanitizes_env_filters_catalog_and_dies_on_disconnect_or_drop` | 启动 `metis-mcp-stdio-fixture`：目录含 4 个工具但仅 3 个白名单工具进入目录，`hidden_admin` 调用返回 `NotAuthorized`；`env_probe` 结果包含显式配置变量与显式允许继承的变量，**不含**模型 `OPENAI_API_KEY`、敏感 token 变量及未允许变量；子进程 PID 在 `disconnect()` 后退出（Windows Job Object），进程句柄/服务 `Drop` 后同样退出 |
 | 单元测试 `mcp::job_tests::{job_object_kills_child_when_transport_is_dropped, close_kills_child_and_job_release_is_idempotent, env_sanitizer_drops_model_api_keys}` | 使用 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 绑定 `ping.exe -n 30 127.0.0.1`：关闭 Job 句柄 / `close()` 后子进程退出，重复关闭幂等；环境变量清洗丢弃模型 API Key |
 
 搜索适配器实测（`search_provider_reports_disconnected_and_connected_behaviour`）：未连接时返回 `SearchError::Unavailable` 且不泄漏查询；连接后 `McpSearchProvider` 返回 2 条 `SearchResultItem`，URL/摘要/source 正确，服务端 `web_search` 调用 1 次；预取消返回 `Cancelled` 且不派发；不派发前超时映射 `Timeout`（已派发后超时服务端仍只记录 1 次调用且不重放）；会话中途 401 映射 `AuthFailed`；断开后再次搜索恢复明确 `Unavailable`。
@@ -74,7 +74,7 @@
 命令：
 
 ```text
-cargo run -p neogent-agent --example probe -- --mode mock
+cargo run -p metis-agent --example probe -- --mode mock
 ```
 
 实际输出（单次样本，仅作阶段拆解，不据此下尾延迟结论）：
@@ -97,16 +97,16 @@ probe mode: mock (offline loopback mock servers)
 ### 5.2 真实模式入口（待提供凭据后实测）
 
 ```text
-cargo run -p neogent-agent --example probe -- --mode model
-cargo run -p neogent-agent --example probe -- --mode mcp
-cargo run -p neogent-agent --example probe -- --mode full
+cargo run -p metis-agent --example probe -- --mode model
+cargo run -p metis-agent --example probe -- --mode mcp
+cargo run -p metis-agent --example probe -- --mode full
 ```
 
 环境变量：
 
-- 模型：`NEOGENT_PROBE_BASE_URL`、`NEOGENT_PROBE_MODEL`、`NEOGENT_PROBE_API_KEY`
-- MCP：`NEOGENT_PROBE_MCP_URL`，可选 `NEOGENT_PROBE_MCP_TOKEN`、`NEOGENT_PROBE_MCP_SERVER`（默认 `magpie`）、`NEOGENT_PROBE_MCP_TOOL`（默认 `web_search`）
-- 通用可选：`NEOGENT_PROBE_TIMEOUT_MS`、`NEOGENT_PROBE_QUERY`、`NEOGENT_PROBE_PROMPT`
+- 模型：`METIS_PROBE_BASE_URL`、`METIS_PROBE_MODEL`、`METIS_PROBE_API_KEY`
+- MCP：`METIS_PROBE_MCP_URL`，可选 `METIS_PROBE_MCP_TOKEN`、`METIS_PROBE_MCP_SERVER`（默认 `magpie`）、`METIS_PROBE_MCP_TOOL`（默认 `web_search`）
+- 通用可选：`METIS_PROBE_TIMEOUT_MS`、`METIS_PROBE_QUERY`、`METIS_PROBE_PROMPT`
 
 尚未实测项（待提供凭据）：
 
@@ -142,10 +142,10 @@ cargo run -p neogent-agent --example probe -- --mode full
 
 ```text
 cargo fmt --all -- --check
-cargo check -p neogent-agent --all-targets
-cargo test -p neogent-agent
-cargo clippy -p neogent-agent --all-targets -- -D warnings
-cargo run -p neogent-agent --example probe -- --mode mock
+cargo check -p metis-agent --all-targets
+cargo test -p metis-agent
+cargo clippy -p metis-agent --all-targets -- -D warnings
+cargo run -p metis-agent --example probe -- --mode mock
 ```
 
 测试汇总（本地模拟）：

@@ -1,0 +1,161 @@
+//! Stable cross-crate contract types shared by `metis-core`, `metis-agent`,
+//! and `apps/metis-desktop`.
+//!
+//! Workers extending `metis-core` may add modules and extend these types in
+//! backwards-compatible ways, while keeping existing public field/variant names
+//! intact so parallel crates compile cleanly on merge.
+
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+pub type SessionId = String;
+pub type RunId = String;
+pub type ToolCallId = String;
+pub type QueueItemId = String;
+
+/// Resolved three-tier local directory layout for metis.
+///
+/// - `home_dir`: `~/.metis/` (or `$METIS_HOME`) - user-editable config & assets,
+///   read-only to the Agent by default.
+/// - `workspace_dir`: `~/.metis/workspace/` - default Agent `cwd` and write sandbox.
+/// - `data_dir`: `%LOCALAPPDATA%\metis\` - SQLite DB, WAL, logs, caches;
+///   not directly accessible to the Agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppPaths {
+    pub home_dir: PathBuf,
+    pub workspace_dir: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceLink {
+    pub title: String,
+    pub url: String,
+    pub snippet: Option<String>,
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub session_id: SessionId,
+    pub role: MessageRole,
+    pub content: String,
+    pub sources: Vec<SourceLink>,
+    pub format_version: u32,
+    pub provider_metadata: Option<serde_json::Value>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Running,
+    WaitingApproval,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPhase {
+    NotDispatched,
+    WaitingApproval,
+    Dispatched,
+    Completed,
+    Denied,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolPolicyDecision {
+    Allow,
+    Deny { reason: String },
+    RequireApproval { summary: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolReceipt {
+    pub tool_call_id: ToolCallId,
+    pub server_name: String,
+    pub tool_name: String,
+    pub phase: ToolPhase,
+    pub verifiable: bool,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchQuery {
+    pub query: String,
+    pub max_results: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResultItem {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AppEventKind {
+    RunStarted,
+    TextDelta {
+        delta: String,
+    },
+    ToolRequested {
+        tool_call_id: ToolCallId,
+        server_name: String,
+        tool_name: String,
+        redacted_args: String,
+    },
+    ToolFinished {
+        receipt: ToolReceipt,
+    },
+    SourcesAttached {
+        sources: Vec<SourceLink>,
+    },
+    RunTruncated {
+        reason: String,
+    },
+    RunFinished {
+        status: RunStatus,
+        message: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppEvent {
+    pub session_id: SessionId,
+    pub run_id: RunId,
+    pub seq: u64,
+    pub timestamp: DateTime<Utc>,
+    pub kind: AppEventKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LocalCommand {
+    NewSession,
+    ResumeSession { query: Option<String> },
+    SendMessage { content: String },
+    SteerActiveRun { content: String },
+    CancelRun { session_id: SessionId },
+}

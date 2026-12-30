@@ -1,0 +1,10 @@
+# Local development and experiment build outputs
+target/
+node_modules/
+.env
+.env.*
+!.env.example
+*.pdb
+
+# Local research snapshots and experiment artifacts
+/research/

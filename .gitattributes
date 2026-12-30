@@ -1,0 +1,7 @@
+# Preserve the original experiment snapshots, including UTF-16 and CRLF logs.
+research/pi/** -text
+research/yoagent/** -text
+research/archives/*.zip binary
+*.md text eol=lf
+research/pi/*.md -text -eol
+research/yoagent/*.md -text -eol

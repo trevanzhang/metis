@@ -1,5 +1,29 @@
-//! Agent adapter layer for neogent (yoagent integration, tool policy, MCP, search).
-//!
-//! Dependency boundary: depends on `neogent-core`, must NOT depend on GPUI or windowing APIs.
+//! `neogent-agent`: yoagent 0.28.4 adapter, execution-time safety gate, MCP
+//! transport/whitelist layer, search adapter and event translation.
+
+pub mod adapter;
+pub mod mcp;
+pub mod policy;
+pub mod provider;
+pub mod receipt;
+pub mod redact;
+pub mod search;
+pub mod secret;
 
 pub use neogent_core::contracts;
+
+pub use adapter::{
+    AdapterConfig, AdapterError, AgentAdapter, RunOutcome, RunRequest, ToolRegistration,
+};
+pub use mcp::{
+    ConnectionReport, McpServerConfig, McpService, McpServiceError, McpSnapshot, McpStatus,
+    McpTransportConfig,
+};
+pub use policy::{ReadOnlyToolPolicy, TargetScope, ToolInvocation, ToolPolicy};
+pub use provider::{ProviderConfig, ProviderConfigError, TimeoutProvider};
+pub use receipt::{ReceiptError, ReceiptTracker};
+pub use redact::{redact_args, summarize_text};
+pub use search::{
+    DisconnectedSearchProvider, McpSearchProvider, SearchError, SearchOptions, SearchProvider,
+};
+pub use secret::SecretString;

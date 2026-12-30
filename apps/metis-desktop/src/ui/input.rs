@@ -24,10 +24,9 @@ use crate::state::ImeCommitGuard;
 
 pub const INPUT_FONT_SIZE: f32 = 15.0;
 pub const INPUT_LINE_HEIGHT: f32 = 22.0;
-/// Fixed horizontal budget (DIP) outside the text area inside the capsule:
-/// outer margins 2*16 + capsule padding 2*12 + plus 26 + gaps 2*8 + model 128
-/// + send 28.
-pub const INPUT_HORIZONTAL_BUDGET: f32 = 254.0;
+/// Fixed horizontal budget (DIP) outside the full-width input row inside the
+/// two-row capsule: outer margins 2*16 + capsule horizontal padding 2*14.
+pub const INPUT_HORIZONTAL_BUDGET: f32 = 60.0;
 
 #[derive(Clone)]
 pub struct InputState {

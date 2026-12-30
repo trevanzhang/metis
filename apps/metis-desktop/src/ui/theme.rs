@@ -17,40 +17,78 @@ pub const INPUT_MAX_LINES: usize = 6;
 pub const UI_FONT: &str = "Microsoft YaHei UI";
 pub const MONO_FONT: &str = "Consolas";
 
-/// Root background (also the empty top-half colour).
+/// Root background (solid conversation surface and gradient start).
 pub fn bg_top() -> Hsla {
-    rgb(0x0F0F0F).into()
+    rgb(0x0E0F13).into()
 }
-/// Mid-lower gradient start.
-pub fn gradient_start() -> Hsla {
-    rgb(0x141C36).into()
-}
-/// Mid-lower gradient end.
+/// Bottom colour of the empty-session full-height gradient.
 pub fn gradient_end() -> Hsla {
-    rgb(0x172860).into()
+    rgb(0x131E3E).into()
 }
 /// Window border, 1 DIP.
 pub fn border() -> Hsla {
-    rgb(0x383838).into()
+    rgb(0x2A2D36).into()
+}
+/// Composer capsule background.
+pub fn composer_bg() -> Hsla {
+    rgb(0x1B1D23).into()
+}
+/// Composer capsule border.
+pub fn composer_border() -> Hsla {
+    rgb(0x2F323C).into()
+}
+/// Composer capsule focus border.
+pub fn composer_focus_border() -> Hsla {
+    rgb(0x5272BE).into()
+}
+/// Access-mode capsule: Restricted (low-saturation gray-blue).
+pub fn access_restricted_bg() -> Hsla {
+    rgb(0x22252E).into()
+}
+pub fn access_restricted_border() -> Hsla {
+    rgb(0x343948).into()
+}
+pub fn access_restricted_text() -> Hsla {
+    rgb(0xB8C0D0).into()
+}
+/// Access-mode capsule: FullAccess (amber).
+pub fn access_full_bg() -> Hsla {
+    rgb(0x2D2418).into()
+}
+pub fn access_full_border() -> Hsla {
+    rgb(0x8F6B32).into()
+}
+pub fn access_full_text() -> Hsla {
+    rgb(0xF3C37A).into()
+}
+/// Welcome suggestion pill colours.
+pub fn suggestion_bg() -> Hsla {
+    rgb(0x1B1D24).into()
+}
+pub fn suggestion_border() -> Hsla {
+    rgb(0x2C2F3A).into()
+}
+pub fn suggestion_hover() -> Hsla {
+    rgb(0x252834).into()
 }
 /// Capsule input background.
 pub fn surface() -> Hsla {
-    rgb(0x1F1F1F).into()
+    rgb(0x1B1D23).into()
 }
 pub fn surface_hover() -> Hsla {
-    rgb(0x2A2A2A).into()
+    rgb(0x262934).into()
 }
 pub fn surface_raised() -> Hsla {
-    rgb(0x262628).into()
+    rgb(0x242731).into()
 }
 pub fn popup_bg() -> Hsla {
-    rgb(0x1B1B1E).into()
+    rgb(0x1A1C22).into()
 }
 pub fn popup_border() -> Hsla {
-    rgb(0x3A3A40).into()
+    rgb(0x2F323C).into()
 }
 pub fn text_primary() -> Hsla {
-    rgb(0xF2F3F5).into()
+    rgb(0xF3F4F6).into()
 }
 pub fn text_secondary() -> Hsla {
     rgb(0xA7ACB8).into()
@@ -62,16 +100,19 @@ pub fn text_placeholder() -> Hsla {
     rgb(0x8A8F9C).into()
 }
 pub fn accent() -> Hsla {
-    rgb(0x7BA7FF).into()
+    rgb(0x5B8CFF).into()
 }
 pub fn accent_soft() -> Hsla {
-    rgba(0x7BA7FF26).into()
+    rgba(0x5B8CFF26).into()
 }
 pub fn accent_border() -> Hsla {
-    rgba(0x7BA7FF80).into()
+    rgba(0x5B8CFF80).into()
 }
 pub fn user_bubble() -> Hsla {
-    rgba(0xFFFFFF0D).into()
+    rgb(0x1E212B).into()
+}
+pub fn user_bubble_border() -> Hsla {
+    rgb(0x2D3140).into()
 }
 pub fn selection_bg() -> Hsla {
     rgba(0x7BA7FF55).into()
@@ -86,7 +127,10 @@ pub fn danger() -> Hsla {
     rgb(0xF07171).into()
 }
 pub fn code_bg() -> Hsla {
-    rgb(0x16171B).into()
+    rgb(0x15171B).into()
+}
+pub fn code_header_bg() -> Hsla {
+    rgb(0x1E2129).into()
 }
 pub fn code_inline_bg() -> Hsla {
     rgba(0xFFFFFF14).into()
@@ -129,4 +173,12 @@ impl Render for TooltipView {
 /// Build a GPUI tooltip closure for a static label.
 pub fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_window, cx| cx.new(|_| TooltipView { text: text.into() }).into()
+}
+
+/// Build a GPUI tooltip closure for dynamic text.
+pub fn tooltip_string(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = text.into();
+    move |_window, cx| cx.new(|_| TooltipView { text: text.clone() }).into()
 }

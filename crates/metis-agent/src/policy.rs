@@ -8,9 +8,9 @@
 //! helpers) are hard-denied.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-use metis_core::contracts::{AppPaths, ToolPolicyDecision};
+use metis_core::contracts::{AccessMode, AppPaths, ToolPolicyDecision};
 use serde_json::Value;
 use yoagent::StopReason;
 
@@ -341,18 +341,29 @@ impl ToolPolicy for ReadOnlyToolPolicy {
 }
 
 // ---------------------------------------------------------------------------
-// Metis built-in policy + read-only shell classifier
+// Metis built-in policy + Restricted/FullAccess shell classifier
 // ---------------------------------------------------------------------------
 
 const SAFE_PIPE_CMDLETS: &[&str] = &[
     "select-object",
+    "foreach-object",
+    "where-object",
     "format-table",
     "format-list",
+    "format-wide",
+    "format-custom",
+    "format-hex",
     "measure-object",
     "sort-object",
-    "where-object",
+    "group-object",
     "convertto-json",
+    "convertfrom-json",
+    "convertto-csv",
+    "convertto-xml",
     "out-string",
+    "select-string",
+    "write-output",
+    "echo",
 ];
 
 const READONLY_FIRST_COMMANDS: &[&str] = &[
@@ -380,9 +391,10 @@ const READONLY_FIRST_COMMANDS: &[&str] = &[
     "ver",
     "wmic",
     "ipconfig",
-    "where.exe",
     "nvidia-smi",
     "dxdiag",
+    "where.exe",
+    "dir",
     // Unix probes
     "uname",
     "sw_vers",
@@ -394,6 +406,10 @@ const READONLY_FIRST_COMMANDS: &[&str] = &[
     "date",
     "pwd",
     "ls",
+    "cat",
+    "type",
+    "findstr",
+    "rg",
     // Version / VCS probes (validated further below)
     "git",
     "rustc",
@@ -401,6 +417,289 @@ const READONLY_FIRST_COMMANDS: &[&str] = &[
     "node",
     "python",
     "python3",
+];
+
+const FORBIDDEN_READONLY_COMMANDS: &[&str] = &[
+    "remove-item",
+    "set-content",
+    "add-content",
+    "clear-content",
+    "set-item",
+    "set-itemproperty",
+    "new-itemproperty",
+    "remove-itemproperty",
+    "move-item",
+    "copy-item",
+    "rename-item",
+    "new-item",
+    "clear-item",
+    "out-file",
+    "export-csv",
+    "export-clixml",
+    "tee-object",
+    "set-acl",
+    "takeown",
+    "icacls",
+    "attrib",
+    "del",
+    "erase",
+    "rmdir",
+    "rd",
+    "rm",
+    "mv",
+    "cp",
+    "move",
+    "copy",
+    "mkdir",
+    "md",
+    "touch",
+    "chmod",
+    "chown",
+    "ln",
+    "dd",
+    "mkfs",
+    "fdisk",
+    "diskpart",
+    "bcdedit",
+    "bootrec",
+    "format-volume",
+    "clear-disk",
+    "remove-partition",
+    "initialize-disk",
+    "stop-process",
+    "start-process",
+    "kill",
+    "taskkill",
+    "taskkill.exe",
+    "restart-computer",
+    "stop-computer",
+    "shutdown",
+    "set-service",
+    "start-service",
+    "stop-service",
+    "restart-service",
+    "new-service",
+    "remove-service",
+    "suspend-service",
+    "resume-service",
+    "reg",
+    "reg.exe",
+    "setx",
+    "schtasks",
+    "winget",
+    "choco",
+    "choco.exe",
+    "scoop",
+    "pip",
+    "pip3",
+    "npm",
+    "install",
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "iwr",
+    "irm",
+    "curl",
+    "curl.exe",
+    "wget",
+    "wget.exe",
+    "iex",
+    "invoke-expression",
+    "invoke-command",
+    "start-bitstransfer",
+    "ssh",
+    "scp",
+    "ftp",
+    "telnet",
+    "nc",
+    "ncat",
+    "runas",
+    "sudo",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "cmd",
+    "cmd.exe",
+    "bash",
+    "bash.exe",
+    "sh",
+    "cscript",
+    "cscript.exe",
+    "wscript",
+    "wscript.exe",
+    "mshta",
+    "mshta.exe",
+    "msiexec",
+    "msiexec.exe",
+    "dism",
+    "dism.exe",
+    "sfc",
+    "sfc.exe",
+    "chkdsk",
+    "chkdsk.exe",
+    "set-executionpolicy",
+    "enable-psremoting",
+    "add-type",
+    "new-object",
+    "mount",
+    "dismount",
+    "subst",
+    "net",
+    "net.exe",
+    "netsh",
+    "netsh.exe",
+    "sc",
+    "sc.exe",
+];
+
+const FORBIDDEN_METHOD_PATTERNS: &[&str] = &[
+    ".delete(",
+    ".deleteall",
+    ".remove(",
+    ".move(",
+    ".moveto(",
+    ".copy(",
+    ".write",
+    ".create(",
+    ".createall",
+    ".kill(",
+    ".start(",
+    ".stop(",
+    ".invoke(",
+    ".download",
+    ".upload",
+    ".set_",
+    ".rename(",
+];
+
+/// Commands that mutate system state, persistent settings, or reach out to the
+/// network. In `Restricted` mode these require explicit approval.
+const SYSTEM_MUTATION_COMMANDS: &[&str] = &[
+    "stop-process",
+    "start-process",
+    "restart-computer",
+    "stop-computer",
+    "set-service",
+    "start-service",
+    "stop-service",
+    "restart-service",
+    "new-service",
+    "remove-service",
+    "suspend-service",
+    "resume-service",
+    "set-executionpolicy",
+    "enable-psremoting",
+    "setx",
+    "schtasks",
+    "winget",
+    "choco",
+    "choco.exe",
+    "scoop",
+    "curl",
+    "curl.exe",
+    "wget",
+    "wget.exe",
+    "iwr",
+    "irm",
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "iex",
+    "invoke-expression",
+    "invoke-command",
+    "start-bitstransfer",
+    "install-module",
+    "install-script",
+    "install-packageprovider",
+    "ssh",
+    "scp",
+    "ftp",
+    "telnet",
+    "nc",
+    "ncat",
+    "runas",
+    "sudo",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "cmd",
+    "cmd.exe",
+    "bash",
+    "bash.exe",
+    "sh",
+    "wsl",
+    "wsl.exe",
+    "cscript",
+    "cscript.exe",
+    "wscript",
+    "wscript.exe",
+    "mshta",
+    "mshta.exe",
+    "msiexec",
+    "msiexec.exe",
+    "dism",
+    "dism.exe",
+    "sfc",
+    "sfc.exe",
+    "chkdsk",
+    "chkdsk.exe",
+    "reg",
+    "reg.exe",
+    "netsh",
+    "netsh.exe",
+    "net",
+    "net.exe",
+    "sc",
+    "sc.exe",
+    "taskkill",
+    "taskkill.exe",
+    "kill",
+    "reboot",
+    "poweroff",
+    "mount",
+    "dismount",
+    "subst",
+    "add-mp-preference",
+    "disable-netadapter",
+    "enable-netadapter",
+    "new-netfirewallrule",
+    "set-netfirewallprofile",
+    "set-netipinterface",
+    "disable-windowsoptionalfeature",
+    "enable-windowsoptionalfeature",
+    "reset-computer",
+    "add-localgroupmember",
+    "remove-localgroupmember",
+    "new-localuser",
+    "set-localuser",
+    "rename-localuser",
+    "remove-localuser",
+    "clear-eventlog",
+    "new-eventlog",
+    "remove-eventlog",
+    "set-winsystemlocale",
+    "set-timezone",
+    "set-date",
+];
+
+const SYSTEM_MUTATION_PHRASES: &[&str] = &[
+    "pip install",
+    "pip3 install",
+    "pip uninstall",
+    "python -m pip",
+    "py -m pip",
+    "npm install",
+    "npm i ",
+    "npm add",
+    "npm uninstall",
+    "yarn add",
+    "yarn install",
+    "pnpm add",
+    "pnpm install",
+    "cargo install",
+    "cargo uninstall",
+    "conda install",
+    "-verb runas",
 ];
 
 const DESTRUCTIVE_SHELL_PATTERNS: &[&str] = &[
@@ -411,25 +710,22 @@ const DESTRUCTIVE_SHELL_PATTERNS: &[&str] = &[
     "diskpart",
     "bcdedit",
     "bootrec",
-    "reg delete",
-    "reg add",
-    "reg import",
     "vssadmin delete",
     "wbadmin delete",
     "cipher /w",
     "shutdown",
-    "restart-computer",
-    "stop-computer",
     "reboot",
     "poweroff",
     "halt",
-    "remove-item -recurse -force c:\\",
     "remove-item -recurse -force c:/",
+    "remove-item -recurse -force /",
+    "remove-item -recurse -force ~",
     "rm -rf /",
     "rm -fr /",
     "rm -rf ~",
     "rm -rf $home",
     "rm -rf .",
+    "rm -rf /*",
     "chmod -r 777 /",
     "chown -r",
     "mkfs",
@@ -440,12 +736,14 @@ const DESTRUCTIVE_SHELL_PATTERNS: &[&str] = &[
     "fork bomb",
     "kill -9 -1",
     "> /dev/sd",
-    "del /f /s /q c:\\",
-    "rd /s /q c:\\",
-    "del /s /q c:\\",
-    "rmdir /s /q c:\\",
+    "del /f /s /q c:/",
+    "rd /s /q c:/",
+    "rd /s /q d:/",
+    "del /s /q c:/",
+    "rmdir /s /q c:/",
     "format c:",
     "format d:",
+    "format e:",
 ];
 
 fn normalize_command_text(command: &str) -> String {
@@ -527,8 +825,8 @@ pub fn command_touches_protected_path(paths: &AppPaths, command: &str) -> bool {
     !home.is_empty() && stripped.contains(&home)
 }
 
-/// Commands that are destructive to the host and always hard-denied, even if
-/// the user would otherwise be asked to approve them.
+/// Commands that are destructive to the host disk/boot state and are always
+/// hard-denied, even in `FullAccess` mode.
 pub fn is_destructive_shell_command(command: &str) -> bool {
     let normalized = collapse_whitespace(&normalize_command_text(command));
     DESTRUCTIVE_SHELL_PATTERNS
@@ -637,64 +935,672 @@ fn is_allowed_first_command(command: &str, words: &[String]) -> bool {
     }
 }
 
-/// Conservative classifier for pure read-only probe commands that may run
-/// without user approval.
-///
-/// Only a single command is accepted: no `;`, `&&`, `||`, background `&`,
-/// backticks, `$()`, subshells/script blocks, redirection (`>`/`<`), or
-/// newlines. Pipes are allowed only into a short list of read-only filter /
-/// format cmdlets. The first command must come from an explicit whitelist and
-/// its arguments must not reference protected config/data paths.
-pub fn is_safe_readonly_shell_command(command: &str) -> bool {
-    let trimmed = command.trim();
+fn is_allowed_readonly_command(command: &str, words: &[String]) -> bool {
+    let base = if command == "where.exe" {
+        "where.exe"
+    } else {
+        command.strip_suffix(".exe").unwrap_or(command)
+    };
+    if base.starts_with("get-") || base.starts_with("format-") {
+        return true;
+    }
+    if SAFE_PIPE_CMDLETS.contains(&base) {
+        return true;
+    }
+    if READONLY_FIRST_COMMANDS.contains(&base) {
+        return is_allowed_first_command(command, words);
+    }
+    false
+}
+
+fn strip_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+                out.push(' ');
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    out.push(' ');
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn lowercase_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    for ch in text.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':' | '$' | '@') {
+            token.push(ch);
+        } else if !token.is_empty() {
+            tokens.push(std::mem::take(&mut token));
+        }
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    tokens
+}
+
+fn has_forbidden_readonly_operators(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '>' | '<' | '&' => return true,
+            '|' if index + 1 < chars.len() && chars[index + 1] == '|' => return true,
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
+fn forbidden_readonly_token_scan(stripped: &str) -> bool {
+    let lower = stripped.to_ascii_lowercase();
+    if FORBIDDEN_METHOD_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+    {
+        return true;
+    }
+    if lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("ftp://")
+        || lower.contains("ws://")
+        || lower.contains("wss://")
+    {
+        return true;
+    }
+    lowercase_tokens(stripped)
+        .iter()
+        .any(|token| FORBIDDEN_READONLY_COMMANDS.contains(&token.as_str()))
+}
+
+fn split_top_level(input: &str, separators: &[char]) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut depth: i32 = 0;
+    for ch in input.chars() {
+        if let Some(q) = quote {
+            current.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '(' | '{' | '[' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' | '}' | ']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+                current.push(ch);
+            }
+            _ if depth == 0 && separators.contains(&ch) => {
+                parts.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    if quote.is_some() || depth != 0 {
+        return None;
+    }
+    parts.push(current);
+    Some(parts)
+}
+
+fn balanced_group(text: &str, start_byte: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let open = *bytes.get(start_byte)?;
+    let close = match open {
+        b'(' => b')',
+        b'{' => b'}',
+        b'[' => b']',
+        _ => return None,
+    };
+    let mut stack = vec![close];
+    let mut quote: Option<u8> = None;
+    let mut index = start_byte + 1;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(q) = quote {
+            if byte == q {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'\'' || byte == b'"' {
+            quote = Some(byte);
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'(' => stack.push(b')'),
+            b'{' => stack.push(b'}'),
+            b'[' => stack.push(b']'),
+            b')' | b'}' | b']' => {
+                if stack.pop() != Some(byte) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some((start_byte + 1, index));
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn assignment_rhs(stage: &str) -> Option<&str> {
+    if !stage.starts_with('$') {
+        return None;
+    }
+    let mut end = 1;
+    for (offset, ch) in stage[1..].char_indices() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '.') {
+            end = 1 + offset + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 1 {
+        return None;
+    }
+    let rest = stage[end..].trim_start();
+    let rest = rest.strip_prefix('=')?;
+    if rest.starts_with('=') || rest.starts_with('~') {
+        return None;
+    }
+    Some(rest.trim_start())
+}
+
+fn validate_hash_literal(inner: &str) -> bool {
+    let mut index = 0;
+    let bytes = inner.as_bytes();
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(q) = quote {
+            if byte == q {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => {
+                quote = Some(byte);
+                index += 1;
+            }
+            b'{' | b'(' => {
+                let Some((inner_start, inner_end)) = balanced_group(inner, index) else {
+                    return false;
+                };
+                if !validate_readonly_script(&inner[inner_start..inner_end]) {
+                    return false;
+                }
+                index = inner_end + 1;
+            }
+            b'[' => {
+                let Some((_, inner_end)) = balanced_group(inner, index) else {
+                    return false;
+                };
+                index = inner_end + 1;
+            }
+            _ => index += 1,
+        }
+    }
+    quote.is_none()
+}
+
+fn validate_readonly_args(args: &str) -> bool {
+    let mut index = 0;
+    let bytes = args.as_bytes();
+    let mut quote: Option<u8> = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(q) = quote {
+            if byte == q {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => {
+                quote = Some(byte);
+                index += 1;
+            }
+            b'@' if bytes.get(index + 1) == Some(&b'{') => {
+                let Some((inner_start, inner_end)) = balanced_group(args, index + 1) else {
+                    return false;
+                };
+                if !validate_hash_literal(&args[inner_start..inner_end]) {
+                    return false;
+                }
+                index = inner_end + 1;
+            }
+            b'@' if bytes.get(index + 1) == Some(&b'(') => {
+                let Some((inner_start, inner_end)) = balanced_group(args, index + 1) else {
+                    return false;
+                };
+                if !validate_readonly_script(&args[inner_start..inner_end]) {
+                    return false;
+                }
+                index = inner_end + 1;
+            }
+            b'$' if bytes.get(index + 1) == Some(&b'(') => {
+                let Some((inner_start, inner_end)) = balanced_group(args, index + 1) else {
+                    return false;
+                };
+                if !validate_readonly_script(&args[inner_start..inner_end]) {
+                    return false;
+                }
+                index = inner_end + 1;
+            }
+            b'(' | b'{' => {
+                let Some((inner_start, inner_end)) = balanced_group(args, index) else {
+                    return false;
+                };
+                if !validate_readonly_script(&args[inner_start..inner_end]) {
+                    return false;
+                }
+                index = inner_end + 1;
+            }
+            b'[' => {
+                let Some((_, inner_end)) = balanced_group(args, index) else {
+                    return false;
+                };
+                index = inner_end + 1;
+            }
+            _ => index += 1,
+        }
+    }
+    quote.is_none()
+}
+
+fn first_command_word(stage: &str) -> Option<(String, &str)> {
+    let trimmed = stage.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut end = 0;
+    for (index, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() || matches!(ch, '{' | '}' | '(' | ')' | '|' | ';' | ',') {
+            break;
+        }
+        end = index + ch.len_utf8();
+    }
+    if end == 0 {
+        return None;
+    }
+    Some((trimmed[..end].to_string(), &trimmed[end..]))
+}
+
+fn validate_readonly_command_stage(stage: &str) -> bool {
+    let Some((word, args)) = first_command_word(stage) else {
+        return false;
+    };
+    if word.contains('&')
+        || word.starts_with('.')
+        || word.contains('"')
+        || word.contains('\'')
+        || word.contains('=')
+    {
+        return false;
+    }
+    let lower = word.to_ascii_lowercase();
+    let words = split_shell_words(stage);
+    if words.is_empty() || !is_allowed_readonly_command(&lower, &words) {
+        return false;
+    }
+    validate_readonly_args(args)
+}
+
+fn validate_readonly_stage(stage: &str) -> bool {
+    let trimmed = stage.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.contains(['\n', '\r', ';', '`', '>', '<', '&', '(', ')', '{', '}']) {
-        return false;
-    }
-    if trimmed.contains("$(") {
-        return false;
-    }
-    let normalized = normalize_command_text(trimmed);
-    if protected_literal_mentioned(&normalized) || is_destructive_shell_command(trimmed) {
-        return false;
-    }
-    let segments: Vec<&str> = trimmed.split('|').map(str::trim).collect();
-    if segments.iter().any(|segment| segment.is_empty()) {
-        return false;
-    }
-    for (index, segment) in segments.iter().enumerate() {
-        let words = split_shell_words(segment);
-        if words.is_empty() {
+    if let Some(rhs) = assignment_rhs(trimmed) {
+        if rhs.is_empty() {
             return false;
         }
-        let first = words[0].to_ascii_lowercase();
-        if index == 0 {
-            if !is_allowed_first_command(&first, &words) {
+        return validate_readonly_pipeline(rhs);
+    }
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    match first {
+        '$' => validate_readonly_args(trimmed),
+        '(' | '@' => {
+            let bytes = trimmed.as_bytes();
+            let group_start = if first == '@' {
+                if matches!(bytes.get(1), Some(b'(' | b'{')) {
+                    1
+                } else {
+                    return false;
+                }
+            } else {
+                0
+            };
+            let Some((inner_start, inner_end)) = balanced_group(trimmed, group_start) else {
+                return false;
+            };
+            let inner = &trimmed[inner_start..inner_end];
+            let valid = if bytes[group_start] == b'{' {
+                validate_hash_literal(inner)
+            } else {
+                validate_readonly_script(inner)
+            };
+            if !valid {
                 return false;
             }
-        } else if !SAFE_PIPE_CMDLETS.contains(&first.as_str()) {
+            let trailing = trimmed[inner_end + 1..].trim();
+            trailing.is_empty() || trailing.starts_with('.') || trailing.starts_with('[')
+        }
+        '\'' | '"' => true,
+        c if c.is_ascii_digit() => validate_readonly_args(trimmed),
+        '[' => validate_readonly_args(trimmed),
+        _ => validate_readonly_command_stage(trimmed),
+    }
+}
+
+fn validate_readonly_pipeline(statement: &str) -> bool {
+    let Some(stages) = split_top_level(statement, &['|']) else {
+        return false;
+    };
+    for stage in stages {
+        let trimmed = stage.trim();
+        if trimmed.is_empty() || !validate_readonly_stage(trimmed) {
             return false;
         }
     }
     true
 }
 
-/// Three-tier policy for Metis's native built-in tools plus the existing MCP
-/// read-only whitelist.
+fn validate_readonly_script(script: &str) -> bool {
+    let Some(statements) = split_top_level(script, &[';', '\n', '\r']) else {
+        return false;
+    };
+    for statement in statements {
+        let trimmed = statement.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !validate_readonly_pipeline(trimmed) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Conservative classifier for pure read-only probe / query commands that may
+/// run without user approval in `Restricted` mode.
 ///
-/// - Hard `Deny`: protected config/data paths, shell commands touching them,
-///   destructive host commands.
-/// - Auto `Allow`: non-protected `read_file`, workspace-contained
-///   `write_file`/`edit_file`, and shell commands matching
-///   [`is_safe_readonly_shell_command`].
-/// - `RequireApproval`: writes/edits outside the workspace and any other shell
-///   command, with the full command / target path and cwd in the summary.
+/// Composite command lines are supported as long as every statement and pipe
+/// stage only uses read-only probes or in-memory filter/format cmdlets:
+/// `;`, newlines, top-level pipes, `$()` / `(...)` / `@(...)` expressions,
+/// `@{n=...;e=...}` property hashes, `ForEach-Object` / `Where-Object` script
+/// blocks, and local variable assignments (`$x = ...`). Redirection,
+/// `&&`/`||`/`&`, backticks, URL literals, protected Metis paths, destructive
+/// host commands, and any write/delete/modify/system/network verb are rejected.
+pub fn is_safe_readonly_shell_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('`') {
+        return false;
+    }
+    let normalized = normalize_command_text(trimmed);
+    if protected_literal_mentioned(&normalized) || is_destructive_shell_command(trimmed) {
+        return false;
+    }
+    if has_forbidden_readonly_operators(trimmed) {
+        return false;
+    }
+    let stripped = strip_quoted(trimmed);
+    if forbidden_readonly_token_scan(&stripped) {
+        return false;
+    }
+    validate_readonly_script(trimmed)
+}
+
+fn contains_system_or_network_mutation(command: &str) -> bool {
+    let stripped = strip_quoted(command);
+    let lower = stripped.to_ascii_lowercase();
+    if lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("ftp://")
+        || lower.contains("ws://")
+        || lower.contains("wss://")
+    {
+        return true;
+    }
+    if lower.contains("hklm:")
+        || lower.contains("hkcu:")
+        || lower.contains("hkcr:")
+        || lower.contains("hku:")
+        || lower.contains("hkcc:")
+        || lower.contains("registry::")
+    {
+        return true;
+    }
+    let collapsed = collapse_whitespace(&lower);
+    if SYSTEM_MUTATION_PHRASES
+        .iter()
+        .any(|phrase| collapsed.contains(phrase))
+    {
+        return true;
+    }
+    let tokens = lowercase_tokens(&lower);
+    if tokens
+        .iter()
+        .any(|token| SYSTEM_MUTATION_COMMANDS.contains(&token.as_str()))
+    {
+        return true;
+    }
+    if tokens.iter().any(|token| token == "wmic")
+        && tokens.iter().any(|token| {
+            matches!(
+                token.as_str(),
+                "call" | "create" | "delete" | "set" | "terminate"
+            )
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn raw_shell_tokens(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            c if c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|' | '(' | ')' | '{' | '}' | ',' | '=' | '<' | '>' | '&' | '[' | ']'
+                ) =>
+            {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn token_is_outside_path(paths: &AppPaths, cwd: &std::path::Path, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase().replace('\\', "/");
+    if lower.contains("hklm:/")
+        || lower.contains("hkcu:/")
+        || lower.contains("hkcr:/")
+        || lower.contains("hku:/")
+        || lower.contains("hkcc:/")
+        || lower.contains("registry::")
+        || token.to_ascii_lowercase().contains("hklm:")
+        || token.to_ascii_lowercase().contains("hkcu:")
+    {
+        return true;
+    }
+    for marker in [
+        "$env:userprofile",
+        "$env:appdata",
+        "$env:localappdata",
+        "$env:home",
+        "$env:temp",
+        "$env:tmp",
+        "$env:programfiles",
+        "$env:programdata",
+        "$env:systemroot",
+        "$env:windir",
+        "%userprofile%",
+        "%appdata%",
+        "%localappdata%",
+        "%temp%",
+        "%tmp%",
+        "%programfiles%",
+        "%programdata%",
+        "%systemroot%",
+        "%windir%",
+        "$home",
+    ] {
+        if lower.contains(marker) {
+            if lower.contains("/.metis/workspace") || lower.contains(".metis/workspace") {
+                continue;
+            }
+            return true;
+        }
+    }
+    if lower.starts_with('~') || lower.starts_with("$home") {
+        return true;
+    }
+    let bytes = token.as_bytes();
+    if bytes.len() >= 3 {
+        for index in 0..=bytes.len() - 3 {
+            if bytes[index].is_ascii_alphabetic()
+                && bytes[index + 1] == b':'
+                && (bytes[index + 2] == b'\\' || bytes[index + 2] == b'/')
+            {
+                let candidate = &token[index..];
+                let normalized = metis_core::normalize_path(std::path::Path::new(candidate));
+                return !paths.is_within_workspace(&normalized);
+            }
+        }
+    }
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !bytes.get(2).is_some_and(|b| *b == b'\\' || *b == b'/')
+    {
+        // Drive-relative path (`C:foo`) resolves against an unknown drive cwd.
+        return true;
+    }
+    if token.starts_with("//") || token.starts_with("\\\\") || token.starts_with('/') {
+        return true;
+    }
+    if token.split(['/', '\\']).any(|component| component == "..") {
+        let normalized = metis_core::normalize_path(&cwd.join(token));
+        return !paths.is_within_workspace(&normalized);
+    }
+    false
+}
+
+fn shell_references_outside_workspace(
+    paths: &AppPaths,
+    command: &str,
+    cwd: &std::path::Path,
+) -> bool {
+    raw_shell_tokens(command)
+        .iter()
+        .any(|token| token_is_outside_path(paths, cwd, token))
+}
+
+/// Shared, runtime-switchable access-mode handle. Cloning gives another crate
+/// (for example the desktop backend) immediate control over policy decisions.
+pub type SharedAccessMode = Arc<RwLock<AccessMode>>;
+
+fn read_access_mode(lock: &RwLock<AccessMode>) -> AccessMode {
+    *lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_access_mode(lock: &RwLock<AccessMode>, mode: AccessMode) {
+    *lock
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+}
+
+/// Policy for Metis's native built-in tools plus the existing MCP read-only
+/// whitelist, supporting runtime-switchable [`AccessMode`].
+///
+/// - Hard `Deny` in every mode: non-`ToolUse` stop reasons, unknown tools,
+///   protected Metis config/data paths, and destructive disk/boot commands.
+/// - `Restricted` (default): workspace-first boundary. Reads and composite
+///   read-only probes are allowed, workspace-contained writes/edits and shell
+///   file/script operations are allowed; out-of-workspace writes or shell
+///   access and system/network mutations require explicit approval.
+/// - `FullAccess`: the four built-in tools are allowed without approval,
+///   except for the hard redlines above.
 #[derive(Clone)]
 pub struct MetisToolPolicy {
     paths: AppPaths,
     mcp: Arc<dyn ToolPolicy>,
+    access_mode: SharedAccessMode,
 }
 
 impl MetisToolPolicy {
@@ -702,12 +1608,39 @@ impl MetisToolPolicy {
         Self {
             paths,
             mcp: Arc::new(ReadOnlyToolPolicy::empty()),
+            access_mode: Arc::new(RwLock::new(AccessMode::Restricted)),
         }
     }
 
     pub fn with_mcp_policy(mut self, mcp: Arc<dyn ToolPolicy>) -> Self {
         self.mcp = mcp;
         self
+    }
+
+    /// Share an externally owned runtime access-mode handle.
+    pub fn with_access_mode(mut self, handle: SharedAccessMode) -> Self {
+        self.access_mode = handle;
+        self
+    }
+
+    /// Initialize with a fresh handle set to `mode`.
+    pub fn with_initial_access_mode(mut self, mode: AccessMode) -> Self {
+        self.access_mode = Arc::new(RwLock::new(mode));
+        self
+    }
+
+    pub fn access_mode_handle(&self) -> SharedAccessMode {
+        Arc::clone(&self.access_mode)
+    }
+
+    pub fn access_mode(&self) -> AccessMode {
+        read_access_mode(&self.access_mode)
+    }
+
+    /// Switch the mode immediately; the next decision observes the new value
+    /// without rebuilding the policy or the adapter.
+    pub fn set_access_mode(&self, mode: AccessMode) {
+        write_access_mode(&self.access_mode, mode);
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -748,6 +1681,7 @@ impl MetisToolPolicy {
                 "invalid arguments for built-in tool '{tool}': {error}"
             ));
         }
+        let mode = self.access_mode();
         match tool {
             BUILTIN_READ_FILE => {
                 let Some(path) = args.get("path").and_then(Value::as_str) else {
@@ -773,18 +1707,13 @@ impl MetisToolPolicy {
                         resolved.display()
                     ));
                 }
-                if is_within_workspace_real(&self.paths, &resolved) {
+                if mode.is_full_access() || is_within_workspace_real(&self.paths, &resolved) {
                     ToolPolicyDecision::Allow
                 } else {
                     let workspace = metis_core::normalize_path(&self.paths.workspace_dir);
-                    let action = if tool == BUILTIN_WRITE_FILE {
-                        "写入"
-                    } else {
-                        "编辑"
-                    };
                     ToolPolicyDecision::RequireApproval {
                         summary: format!(
-                            "工具 {BUILTIN_SERVER_NAME}__{tool} 请求{action}工作区外路径：\n目标路径：{}\n工作目录：{}",
+                            "正在请求修改沙箱工作区外的文件：{}\n工具：{BUILTIN_SERVER_NAME}__{tool}\n工作目录：{}",
                             resolved.display(),
                             workspace.display()
                         ),
@@ -813,16 +1742,31 @@ impl MetisToolPolicy {
                         "built-in tool '{BUILTIN_SERVER_NAME}__shell' command is destructive and always denied"
                     ));
                 }
-                if is_safe_readonly_shell_command(command) {
-                    ToolPolicyDecision::Allow
-                } else {
-                    ToolPolicyDecision::RequireApproval {
+                if mode.is_full_access() {
+                    return ToolPolicyDecision::Allow;
+                }
+                if !is_within_workspace_real(&self.paths, &cwd) {
+                    return ToolPolicyDecision::RequireApproval {
                         summary: format!(
-                            "工具 {BUILTIN_SERVER_NAME}__shell 请求执行命令：\n{command}\n工作目录：{}",
+                            "命令请求在沙箱工作区外的目录执行：\n{command}\n工作目录：{}",
                             cwd.display()
                         ),
-                    }
+                    };
                 }
+                if is_safe_readonly_shell_command(command) {
+                    return ToolPolicyDecision::Allow;
+                }
+                if contains_system_or_network_mutation(command)
+                    || shell_references_outside_workspace(&self.paths, command, &cwd)
+                {
+                    return ToolPolicyDecision::RequireApproval {
+                        summary: format!(
+                            "命令尝试访问沙箱工作区外路径或执行系统变更，需确认：\n{command}\n工作目录：{}",
+                            cwd.display()
+                        ),
+                    };
+                }
+                ToolPolicyDecision::Allow
             }
             _ => Self::denial(format!("unknown built-in tool '{tool}' is not allowed")),
         }
@@ -1243,6 +2187,20 @@ mod metis_tool_policy_tests {
             "pwd",
             "ls -la",
             "Get-Disk | ConvertTo-Json",
+            // Composite read-only probes: statements, pipes, hashes, blocks,
+            // subexpressions, and local variable assignments.
+            "Get-CimInstance Win32_OperatingSystem; Get-CimInstance Win32_Processor",
+            "Get-CimInstance Win32_OperatingSystem\nGet-CimInstance Win32_Processor",
+            "Get-CimInstance Win32_OperatingSystem\r\nGet-CimInstance Win32_Processor",
+            "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors | Format-List",
+            "Get-CimInstance Win32_VideoController | Select-Object @{n='Name';e={$_.Name}}",
+            "Get-CimInstance Win32_Processor | ForEach-Object { $_.Name }",
+            "Get-Process | Where-Object { $_.CPU -gt 1 } | Sort-Object CPU -Descending | Select-Object -First 5 | Measure-Object",
+            "$cpu = Get-CimInstance Win32_Processor; $cpu | Select-Object Name | ConvertTo-Json",
+            "$os = Get-CimInstance Win32_OperatingSystem\n$os | Format-List Caption, Version",
+            "$(Get-CimInstance Win32_OperatingSystem).Caption",
+            "Get-Date $(whoami)",
+            "echo hello",
         ] {
             assert!(
                 is_safe_readonly_shell_command(command),
@@ -1260,8 +2218,6 @@ mod metis_tool_policy_tests {
             "Get-Date > out.txt",
             "Get-Content notes.txt 2> err.txt",
             "Get-Date | Out-File out.txt",
-            "Get-Date\nwhoami",
-            "Get-Date\r\nwhoami",
             "Remove-Item notes.txt",
             "Set-Content notes.txt hi",
             "Invoke-WebRequest https://example.com",
@@ -1269,10 +2225,9 @@ mod metis_tool_policy_tests {
             "Get-Content config.toml",
             "Get-Content ~/.metis/metis.db",
             "Get-Content $env:LOCALAPPDATA/metis/metis.db",
-            "Get-CimInstance Win32_OperatingSystem | ForEach-Object { $_ }",
-            "echo hello",
+            "Get-ChildItem | ForEach-Object { $_.Delete() }",
+            "Get-CimInstance Win32_Process | ForEach-Object { Stop-Process -Id $_.ProcessId }",
             "Get-Date `whoami`",
-            "Get-Date $(whoami)",
             "git push",
             "git log --output=leak.txt",
             "hostname new-name",
@@ -1360,6 +2315,10 @@ mod metis_tool_policy_tests {
             }
             match policy.decide(&builtin(tool, args)) {
                 ToolPolicyDecision::RequireApproval { summary } => {
+                    assert!(summary.starts_with(&format!(
+                        "正在请求修改沙箱工作区外的文件：{}",
+                        metis_core::normalize_path(&outside_path).display()
+                    )));
                     assert!(summary.contains(&format!("builtin__{tool}")));
                     assert!(summary.contains("outside.txt"));
                     assert!(
@@ -1405,29 +2364,82 @@ mod metis_tool_policy_tests {
             ToolPolicyDecision::Allow
         );
 
-        let command = "Set-Content -Path notes.txt -Value 'hello'";
+        // Workspace-contained file organization / scripts are auto-allowed.
+        for command in [
+            "Set-Content -Path notes.txt -Value 'hello'",
+            "Remove-Item notes.txt",
+            "Move-Item notes.txt archive/notes.txt",
+            "Copy-Item notes.txt backup.txt",
+            "New-Item -ItemType Directory -Path drafts",
+            "Get-Date; Set-Content -Path notes.txt -Value 'hi'",
+        ] {
+            match policy.decide(&builtin(
+                "shell",
+                json!({"command": command, "cwd": "subdir"}),
+            )) {
+                ToolPolicyDecision::Allow => {}
+                other => panic!("expected Allow for workspace command {command}, got {other:?}"),
+            }
+        }
+
+        // Explicit cwd outside the workspace always needs approval.
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
         match policy.decide(&builtin(
             "shell",
-            json!({"command": command, "cwd": "subdir"}),
+            json!({"command": "Get-Date", "cwd": outside_dir.path().to_string_lossy()}),
         )) {
             ToolPolicyDecision::RequireApproval { summary } => {
-                assert!(summary.contains("builtin__shell"));
-                assert!(summary.contains(command));
+                assert!(summary.contains("Get-Date"));
                 assert!(
                     summary.contains(
-                        &metis_core::normalize_path(&paths.workspace_dir.join("subdir"))
+                        &metis_core::normalize_path(outside_dir.path())
                             .display()
                             .to_string()
                     )
                 );
             }
-            other => panic!("expected RequireApproval, got {other:?}"),
+            other => panic!("expected RequireApproval for outside cwd, got {other:?}"),
+        }
+
+        let outside_file = outside_dir.path().join("escape.txt");
+        for command in [
+            format!("Remove-Item {}", outside_file.display()),
+            "Remove-Item ..\\escape.txt".to_string(),
+            "Set-Content $env:USERPROFILE\\metis-out.txt hi".to_string(),
+            "Set-Content D:\\metis-out.txt hi".to_string(),
+            "Set-Content notes.txt hi > C:\\metis-out.txt".to_string(),
+            "Move-Item notes.txt ..\\moved.txt".to_string(),
+            "Copy-Item notes.txt $env:APPDATA\\copied.txt".to_string(),
+        ] {
+            match policy.decide(&builtin("shell", json!({"command": command}))) {
+                ToolPolicyDecision::RequireApproval { summary } => {
+                    assert!(
+                        summary.contains(&command),
+                        "summary must include full command: {summary}"
+                    );
+                    assert!(summary.contains("沙箱工作区外路径或执行系统变更"));
+                }
+                other => panic!("expected RequireApproval for {command}, got {other:?}"),
+            }
         }
 
         for command in [
-            "Remove-Item notes.txt",
-            "Get-Date; Remove-Item notes.txt",
             "Invoke-WebRequest https://example.com",
+            "Invoke-RestMethod https://example.com/api",
+            "curl https://example.com",
+            "wget https://example.com",
+            "iex (Get-Content script.txt)",
+            "Start-Process notepad.exe",
+            "Stop-Process -Name notepad",
+            "Restart-Computer -Force",
+            "Set-Service -Name W32Time -StartupType Automatic",
+            "reg add HKCU\\Software\\Test /v x /d 1",
+            "reg delete HKLM\\Software\\Metis /f",
+            "schtasks /create /tn test /tr calc.exe /sc once /st 00:00",
+            "winget install --id Git.Git",
+            "choco install git",
+            "pip install requests",
+            "Set-Content notes.txt hi; Stop-Process -Name notepad",
         ] {
             match policy.decide(&builtin("shell", json!({"command": command}))) {
                 ToolPolicyDecision::RequireApproval { summary } => {
@@ -1443,9 +2455,14 @@ mod metis_tool_policy_tests {
         for command in [
             "Get-Content config.toml",
             "Get-Content metis.db",
+            "Set-Content config.toml hi",
             "Format-Volume -DriveLetter C",
-            "reg delete HKLM\\Software\\Metis",
+            "Clear-Disk -Number 0",
+            "diskpart /s script.txt",
+            "bcdedit /set {default}",
             "rm -rf /",
+            "rd /s /q C:\\",
+            "Remove-Item -Recurse -Force C:\\",
         ] {
             assert!(
                 matches!(
@@ -1532,5 +2549,161 @@ mod metis_tool_policy_tests {
         let denied_mcp = policy.decide(&mcp_invocation("shell", json!({"command": "Get-Date"})));
         assert!(matches!(denied_mcp, ToolPolicyDecision::Deny { .. }));
         assert_eq!(policy.name(), "metis-builtin-policy");
+    }
+
+    #[test]
+    fn restricted_composite_hardware_queries_need_zero_approvals() {
+        let (_dir, paths) = test_paths();
+        let policy = MetisToolPolicy::new(paths);
+        let commands = [
+            "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors | Format-List",
+            "Get-CimInstance Win32_VideoController | Select-Object @{n='Name';e={$_.Name}} | ConvertTo-Json",
+            "$cpu = Get-CimInstance Win32_Processor; $mem = Get-CimInstance Win32_OperatingSystem; $cpu | Select-Object Name; $mem | Select-Object TotalVisibleMemorySize",
+            "Get-CimInstance Win32_OperatingSystem\nGet-CimInstance Win32_Processor\nGet-CimInstance Win32_DiskDrive | Select-Object Model,Size",
+            "Get-Process | Where-Object { $_.CPU -gt 1 } | Sort-Object CPU -Descending | Select-Object -First 5",
+            "Get-CimInstance Win32_Processor | ForEach-Object { $_.Name }",
+            "$cpu = Get-CimInstance Win32_Processor; $gpu = Get-CimInstance Win32_VideoController; $os = Get-CimInstance Win32_OperatingSystem; [PSCustomObject]@{ CPU = $cpu.Name; GPU = $gpu.Name; OS = $os.Caption } | ConvertTo-Json -Compress",
+        ];
+        for command in commands {
+            let args = json!({"command": command});
+            let decision = policy.decide(&builtin("shell", args));
+            assert_eq!(
+                decision,
+                ToolPolicyDecision::Allow,
+                "expected Allow for composite query: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_access_allows_local_writes_and_system_commands_but_keeps_hard_redlines() {
+        let (_dir, paths) = test_paths();
+        let policy =
+            MetisToolPolicy::new(paths.clone()).with_initial_access_mode(AccessMode::FullAccess);
+        assert_eq!(policy.access_mode(), AccessMode::FullAccess);
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        let outside = outside_dir.path().join("outside.txt");
+
+        assert_eq!(
+            policy.decide(&builtin(
+                "write_file",
+                json!({"path": outside.to_string_lossy(), "content": "hello"})
+            )),
+            ToolPolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.decide(&builtin(
+                "shell",
+                json!({"command": "Restart-Computer -Force"})
+            )),
+            ToolPolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.decide(&builtin(
+                "shell",
+                json!({"command": format!("Set-Content {} hi", outside.display())})
+            )),
+            ToolPolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.decide(&builtin(
+                "shell",
+                json!({"command": "reg add HKCU\\Software\\Test /v x /d 1"})
+            )),
+            ToolPolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.decide(&builtin(
+                "shell",
+                json!({"command": "Get-Date", "cwd": outside_dir.path().to_string_lossy()})
+            )),
+            ToolPolicyDecision::Allow
+        );
+
+        // Hard redlines stay denied in FullAccess.
+        for protected in [
+            paths.config_path(),
+            paths.database_path(),
+            paths.data_dir.join("metis.db"),
+        ] {
+            assert!(matches!(
+                policy.decide(&builtin(
+                    "read_file",
+                    json!({"path": protected.to_string_lossy()})
+                )),
+                ToolPolicyDecision::Deny { .. }
+            ));
+            assert!(matches!(
+                policy.decide(&builtin(
+                    "write_file",
+                    json!({"path": protected.to_string_lossy(), "content": "x"})
+                )),
+                ToolPolicyDecision::Deny { .. }
+            ));
+        }
+        for command in [
+            "Get-Content config.toml",
+            "Format-Volume -DriveLetter C",
+            "Clear-Disk -Number 0",
+            "diskpart /s script.txt",
+            "bcdedit /set {default}",
+            "rm -rf /",
+            "rd /s /q C:\\",
+        ] {
+            assert!(
+                matches!(
+                    policy.decide(&builtin("shell", json!({"command": command}))),
+                    ToolPolicyDecision::Deny { .. }
+                ),
+                "expected hard Deny in FullAccess for {command}"
+            );
+        }
+        assert!(matches!(
+            policy.decide(&invocation(
+                "builtin",
+                "builtin__shell",
+                json!({"command": "Get-Date"}),
+                StopReason::Length,
+            )),
+            ToolPolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            policy.decide(&builtin("delete_everything", json!({"path": "x"}))),
+            ToolPolicyDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn dynamic_access_mode_switch_changes_next_decision_without_rebuild() {
+        let (_dir, paths) = test_paths();
+        let policy = MetisToolPolicy::new(paths.clone());
+        let handle = policy.access_mode_handle();
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        let outside_command = format!(
+            "Set-Content {} hi",
+            outside_dir.path().join("outside.txt").display()
+        );
+        let args = json!({"command": outside_command});
+
+        assert_eq!(policy.access_mode(), AccessMode::Restricted);
+        assert!(matches!(
+            policy.decide(&builtin("shell", args.clone())),
+            ToolPolicyDecision::RequireApproval { .. }
+        ));
+
+        // Switch through the shared handle used by the backend; the same policy
+        // instance immediately observes the new mode.
+        *handle.write().unwrap() = AccessMode::FullAccess;
+        assert_eq!(
+            policy.decide(&builtin("shell", args.clone())),
+            ToolPolicyDecision::Allow
+        );
+
+        policy.set_access_mode(AccessMode::Restricted);
+        assert_eq!(policy.access_mode(), AccessMode::Restricted);
+        assert!(matches!(
+            policy.decide(&builtin("shell", args)),
+            ToolPolicyDecision::RequireApproval { .. }
+        ));
     }
 }

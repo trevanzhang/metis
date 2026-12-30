@@ -66,9 +66,17 @@ fn adapter(
     paths: &AppPaths,
     handler: Option<Arc<dyn ApprovalHandler>>,
 ) -> AgentAdapter {
+    adapter_with_timeout(model, paths, handler, Duration::from_secs(10))
+}
+
+fn adapter_with_timeout(
+    model: &MockModelServer,
+    paths: &AppPaths,
+    handler: Option<Arc<dyn ApprovalHandler>>,
+    run_timeout: Duration,
+) -> AgentAdapter {
     let policy = Arc::new(MetisToolPolicy::new(paths.clone()));
-    let mut config =
-        AdapterConfig::new(provider(model), policy).with_run_timeout(Duration::from_secs(10));
+    let mut config = AdapterConfig::new(provider(model), policy).with_run_timeout(run_timeout);
     for registration in builtin_tool_registrations(paths) {
         config = config.with_registration(registration);
     }
@@ -76,6 +84,27 @@ fn adapter(
         config = config.with_approval_handler(handler);
     }
     AgentAdapter::new(config)
+}
+
+struct DelayApproveHandler {
+    delay: Duration,
+    requests: mpsc::UnboundedSender<ApprovalRequest>,
+}
+
+#[async_trait]
+impl ApprovalHandler for DelayApproveHandler {
+    async fn request_approval(&self, request: ApprovalRequest) -> bool {
+        let _ = self.requests.send(request);
+        tokio::time::sleep(self.delay).await;
+        true
+    }
+}
+
+fn outside_command(path_prefix: &str, value: &str) -> (tempfile::TempDir, String) {
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+    let path = outside_dir.path().join(path_prefix);
+    let command = format!("Set-Content -Path \"{}\" -Value {}", path.display(), value);
+    (outside_dir, command)
 }
 
 fn find_receipt(receipts: &[ToolReceipt], id: &str) -> ToolReceipt {
@@ -168,7 +197,8 @@ async fn workspace_write_and_read_are_auto_allowed_without_approval() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_approve_executes_shell_exactly_once() {
     let (_dir, paths) = test_paths();
-    let command = "Add-Content -Path approval-log.txt -Value approved-once";
+    let (outside_dir, command) = outside_command("approval-log.txt", "approved-once");
+    let expected_path = outside_dir.path().join("approval-log.txt");
     let model = MockModelServer::start(vec![
         MockModelResponse::tool_calls(vec![MockToolCall::new(
             "call_shell_approve",
@@ -203,9 +233,9 @@ async fn approval_approve_executes_shell_exactly_once() {
     assert_eq!(request.tool_call_id, "call_shell_approve");
     assert_eq!(request.server_name, "builtin");
     assert_eq!(request.tool_name, "shell");
-    assert!(request.summary.contains(command));
+    assert!(request.summary.contains(&command));
     assert!(
-        !paths.workspace_dir.join("approval-log.txt").exists(),
+        !expected_path.exists(),
         "shell must not execute before approval"
     );
     let pending_events = drain_events(&mut rx);
@@ -220,7 +250,7 @@ async fn approval_approve_executes_shell_exactly_once() {
             } if tool_call_id == "call_shell_approve"
                 && server_name == "builtin"
                 && tool_name == "shell"
-                && summary.contains(command)
+                && summary.contains(&command)
         )),
         "missing ToolApprovalRequired event in {pending_events:?}"
     );
@@ -234,7 +264,7 @@ async fn approval_approve_executes_shell_exactly_once() {
     let events = drain_events(&mut rx);
     assert_eq!(outcome.status, RunStatus::Succeeded, "{outcome:?}");
     assert_eq!(model.request_count(), 2);
-    let log = std::fs::read_to_string(paths.workspace_dir.join("approval-log.txt")).unwrap();
+    let log = std::fs::read_to_string(&expected_path).unwrap();
     assert_eq!(
         log.lines().count(),
         1,
@@ -256,7 +286,8 @@ async fn approval_approve_executes_shell_exactly_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_reject_does_not_execute_shell() {
     let (_dir, paths) = test_paths();
-    let command = "Set-Content -Path rejected.txt -Value should-not-exist";
+    let (outside_dir, command) = outside_command("rejected.txt", "should-not-exist");
+    let rejected_path = outside_dir.path().join("rejected.txt");
     let model = MockModelServer::start(vec![
         MockModelResponse::tool_calls(vec![MockToolCall::new(
             "call_shell_reject",
@@ -291,7 +322,7 @@ async fn approval_reject_does_not_execute_shell() {
         .expect("join")
         .expect("run_turn");
     assert_eq!(outcome.status, RunStatus::Succeeded, "{outcome:?}");
-    assert!(!paths.workspace_dir.join("rejected.txt").exists());
+    assert!(!rejected_path.exists());
     let receipt = find_receipt(&outcome.receipts, "call_shell_reject");
     assert_eq!(receipt.phase, ToolPhase::Denied);
     assert_eq!(model.request_count(), 2);
@@ -305,7 +336,8 @@ async fn approval_reject_does_not_execute_shell() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_during_approval_exits_cleanly_without_execution() {
     let (_dir, paths) = test_paths();
-    let command = "Set-Content -Path cancelled.txt -Value should-not-exist";
+    let (outside_dir, command) = outside_command("cancelled.txt", "should-not-exist");
+    let cancelled_path = outside_dir.path().join("cancelled.txt");
     let model = MockModelServer::start(vec![
         MockModelResponse::tool_calls(vec![MockToolCall::new(
             "call_shell_cancel",
@@ -343,7 +375,7 @@ async fn cancel_during_approval_exits_cleanly_without_execution() {
     drop(decision_tx);
     let events = drain_events(&mut rx);
     assert_eq!(outcome.status, RunStatus::Cancelled, "{outcome:?}");
-    assert!(!paths.workspace_dir.join("cancelled.txt").exists());
+    assert!(!cancelled_path.exists());
     let receipt = find_receipt(&outcome.receipts, "call_shell_cancel");
     assert_eq!(receipt.phase, ToolPhase::Denied);
     assert!(events.iter().any(|event| matches!(
@@ -365,7 +397,8 @@ async fn cancel_during_approval_exits_cleanly_without_execution() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finish_reason_length_skips_approval_and_execution() {
     let (_dir, paths) = test_paths();
-    let command = "Set-Content -Path truncated.txt -Value should-not-exist";
+    let (outside_dir, command) = outside_command("truncated.txt", "should-not-exist");
+    let truncated_path = outside_dir.path().join("truncated.txt");
     let model = MockModelServer::start(vec![
         MockModelResponse::tool_calls(vec![MockToolCall::new(
             "call_shell_length",
@@ -397,7 +430,7 @@ async fn finish_reason_length_skips_approval_and_execution() {
             .any(|event| matches!(event.kind, AppEventKind::ToolApprovalRequired { .. })),
         "no approval event on truncation"
     );
-    assert!(!paths.workspace_dir.join("truncated.txt").exists());
+    assert!(!truncated_path.exists());
     assert_eq!(
         find_receipt(&outcome.receipts, "call_shell_length").phase,
         ToolPhase::Denied
@@ -407,7 +440,8 @@ async fn finish_reason_length_skips_approval_and_execution() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_handler_require_approval_denies_without_execution() {
     let (_dir, paths) = test_paths();
-    let command = "Set-Content -Path no-handler.txt -Value should-not-exist";
+    let (outside_dir, command) = outside_command("no-handler.txt", "should-not-exist");
+    let no_handler_path = outside_dir.path().join("no-handler.txt");
     let model = MockModelServer::start(vec![
         MockModelResponse::tool_calls(vec![MockToolCall::new(
             "call_shell_no_handler",
@@ -428,7 +462,7 @@ async fn without_handler_require_approval_denies_without_execution() {
         .expect("run_turn");
     let events = drain_events(&mut rx);
     assert_eq!(outcome.status, RunStatus::Succeeded);
-    assert!(!paths.workspace_dir.join("no-handler.txt").exists());
+    assert!(!no_handler_path.exists());
     assert_eq!(
         find_receipt(&outcome.receipts, "call_shell_no_handler").phase,
         ToolPhase::Denied
@@ -438,4 +472,106 @@ async fn without_handler_require_approval_denies_without_execution() {
             .iter()
             .any(|event| matches!(event.kind, AppEventKind::ToolApprovalRequired { .. }))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_wait_does_not_count_toward_run_timeout() {
+    let (_dir, paths) = test_paths();
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+    let expected_path = outside_dir.path().join("slow-approval.txt");
+    let model = MockModelServer::start(vec![
+        MockModelResponse::tool_calls(vec![MockToolCall::new(
+            "call_slow_approval",
+            "builtin__write_file",
+            json!({"path": expected_path.to_string_lossy(), "content": "approved"}),
+        )]),
+        MockModelResponse::text("批准后完成。"),
+    ])
+    .await;
+    let (requests_tx, mut approvals) = mpsc::unbounded_channel();
+    let handler = Arc::new(DelayApproveHandler {
+        delay: Duration::from_millis(600),
+        requests: requests_tx,
+    });
+    // Run timeout is shorter than the approval wait: the wait must pause it.
+    let adapter = adapter_with_timeout(&model, &paths, Some(handler), Duration::from_millis(300));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.run_turn(
+            RunRequest::new("sess-slow-approval", "run-slow-approval", "等待批准"),
+            tx,
+        ),
+    )
+    .await
+    .expect("run should not hang")
+    .expect("run_turn");
+    let elapsed = started.elapsed();
+    assert_eq!(outcome.status, RunStatus::Succeeded, "{outcome:?}");
+    assert!(
+        elapsed >= Duration::from_millis(550),
+        "test should really wait for approval, elapsed={elapsed:?}"
+    );
+    assert!(
+        approvals.try_recv().is_ok(),
+        "approval handler should have been consulted"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&expected_path).unwrap().trim(),
+        "approved"
+    );
+    assert_eq!(
+        find_receipt(&outcome.receipts, "call_slow_approval").phase,
+        ToolPhase::Completed
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_hanging_after_approval_still_times_out() {
+    let (_dir, paths) = test_paths();
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+    let outside_path = outside_dir.path().join("hang.txt");
+    // Outside-workspace write triggers approval; the appended sleep hangs well
+    // past the active run timeout once approved.
+    let command = format!(
+        "Set-Content -Path \"{}\" -Value hi; Start-Sleep -Seconds 10",
+        outside_path.display()
+    );
+    let model = MockModelServer::start(vec![
+        MockModelResponse::tool_calls(vec![MockToolCall::new(
+            "call_hang_after_approval",
+            "builtin__shell",
+            json!({"command": command}),
+        )]),
+        MockModelResponse::text("不应到达这里。"),
+    ])
+    .await;
+    let (requests_tx, mut approvals) = mpsc::unbounded_channel();
+    let handler = Arc::new(DelayApproveHandler {
+        delay: Duration::from_millis(20),
+        requests: requests_tx,
+    });
+    let adapter = adapter_with_timeout(&model, &paths, Some(handler), Duration::from_millis(300));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.run_turn(RunRequest::new("sess-hang", "run-hang", "批准后卡住"), tx),
+    )
+    .await
+    .expect("run should terminate after timeout")
+    .expect("run_turn");
+    let elapsed = started.elapsed();
+    assert_eq!(outcome.status, RunStatus::Failed, "{outcome:?}");
+    let message = outcome.message.clone().unwrap_or_default();
+    assert!(
+        message.contains("超时"),
+        "expected timeout message, got: {message}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(9),
+        "hang must be interrupted by run timeout, elapsed={elapsed:?}"
+    );
+    assert!(approvals.try_recv().is_ok());
 }

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -23,9 +23,9 @@ use metis_agent::mcp::{McpServerConfig as AgentMcpServerConfig, McpService, McpS
 use metis_agent::policy::{MetisToolPolicy, ReadOnlyToolPolicy, ToolPolicy};
 use metis_agent::provider::ProviderConfig;
 use metis_core::{
-    AppConfig, AppEvent, AppEventKind, AppPaths, CURRENT_MESSAGE_FORMAT_VERSION, ChatMessage,
-    ClearSummary, ConfigStore, MessageRole, QueueState, QueuedMessage, RecoveryReport, RunState,
-    RunStatus, SessionCoordinator, SessionInfo, SessionSearchHit, SourceLink, Store,
+    AccessMode, AppConfig, AppEvent, AppEventKind, AppPaths, CURRENT_MESSAGE_FORMAT_VERSION,
+    ChatMessage, ClearSummary, ConfigStore, MessageRole, QueueState, QueuedMessage, RecoveryReport,
+    RunState, RunStatus, SessionCoordinator, SessionInfo, SessionSearchHit, SourceLink, Store,
     ToolCallRecord, ToolPhase, TranslationContext,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -39,23 +39,23 @@ pub const DEFAULT_MCP_ALLOWED_TOOLS: [&str; 2] = ["web_search", "web_fetch"];
 pub const DEFAULT_SESSION_TITLE: &str = "新会话";
 
 fn build_chat_system_prompt(mcp_connected: bool) -> String {
-    let (os, shell) = if cfg!(windows) {
-        ("Windows", "PowerShell")
+    let env_line = if cfg!(windows) {
+        "环境：Windows，Shell 为 PowerShell，工作区：~/.metis/workspace/。"
     } else if cfg!(target_os = "macos") {
-        ("macOS", "bash/sh")
+        "环境：macOS，Shell 为 bash/sh，工作区：~/.metis/workspace/。"
     } else {
-        ("Unix", "bash/sh")
+        "环境：Unix，Shell 为 bash/sh，工作区：~/.metis/workspace/。"
     };
     let search_hint = if mcp_connected {
-        "已连接联网搜索工具。"
+        "联网搜索工具已连接。"
     } else {
-        "未连接搜索工具，无法联网时请如实说明。"
+        "未连接联网搜索工具，无法联网时如实说明。"
     };
     format!(
-        "你是 Metis 桌面助手，用用户语言回答。\n\
-环境：{os}，默认 shell：{shell}，工作目录：~/.metis/workspace/。\n\
-内置工具：builtin__read_file、builtin__write_file、builtin__edit_file、builtin__shell。\n\
-机器信息请实际调用 builtin__shell 查询，不要编造；{search_hint}\n\
+        "你是 Metis 桌面助手，用用户的语言简洁回答；不要啰嗦、不要提前预告步骤。\n\
+{env_line}\n\
+4 个内置工具已就绪：builtin__read_file、builtin__write_file、builtin__edit_file、builtin__shell。\n\
+查询本机配置或执行命令时，直接调用 builtin__shell，一次性给出清晰精简的命令并实际执行，不要编造；{search_hint}\n\
 不要声称执行了未执行的操作。"
     )
 }
@@ -216,6 +216,7 @@ pub struct StateSnapshot {
     pub model: ModelView,
     pub mcp: McpView,
     pub hotkey: HotkeyView,
+    pub access_mode: AccessMode,
     pub recovery: RecoveryReport,
 }
 
@@ -250,6 +251,7 @@ impl StateSnapshot {
                 primary: crate::platform::windows::hotkey::DEFAULT_HOTKEY.to_string(),
                 alternatives: Vec::new(),
             },
+            access_mode: AccessMode::Restricted,
             recovery: RecoveryReport::default(),
         }
     }
@@ -501,6 +503,7 @@ struct BackendInner {
     translation_id: AtomicU64,
     startup_notice: Mutex<Option<Notice>>,
     pending_approvals: Mutex<HashMap<(String, String), PendingApproval>>,
+    access_mode: Arc<RwLock<AccessMode>>,
 }
 
 /// Cheap cloneable handle to the backend runtime.
@@ -594,6 +597,7 @@ impl Backend {
 
         let empty_policy: Arc<dyn ToolPolicy> = Arc::new(ReadOnlyToolPolicy::empty());
         let initial_service = Arc::new(McpService::new(empty_policy.clone()));
+        let access_mode = Arc::new(RwLock::new(config.access_mode));
         let inner = Arc::new(BackendInner {
             paths,
             store,
@@ -618,6 +622,7 @@ impl Backend {
             translation_id: AtomicU64::new(0),
             startup_notice: Mutex::new(startup_notice),
             pending_approvals: Mutex::new(HashMap::new()),
+            access_mode,
         });
         let backend = Self { inner };
         backend.inner.apply_mcp_runtime(&config);
@@ -1154,6 +1159,40 @@ impl Backend {
         }
     }
 
+    /// Switch the builtin-tool access mode immediately in memory and persist
+    /// it atomically to `config.toml`. Switching to `FullAccess` also approves
+    /// every currently pending approval request so an in-flight run proceeds
+    /// without another confirmation.
+    pub fn set_access_mode(&self, mode: AccessMode) -> Result<(), String> {
+        let mut config = self.config();
+        if config.access_mode != mode {
+            config.access_mode = mode;
+            config
+                .validate()
+                .map_err(|error| format!("配置校验失败：{error}"))?;
+            self.inner
+                .config_store
+                .save(&config)
+                .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+            *lock(&self.inner.config) = config;
+        }
+        *self
+            .inner
+            .access_mode
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+        if mode.is_full_access() {
+            self.inner.approve_all_pending();
+        }
+        self.inner.emit_snapshot();
+        Ok(())
+    }
+
+    /// Current runtime access mode shared with the builtin policy.
+    pub fn access_mode(&self) -> AccessMode {
+        self.inner.access_mode()
+    }
+
     // ---- queue management -------------------------------------------------
 
     pub fn edit_queued(
@@ -1551,6 +1590,23 @@ impl BackendInner {
         lock(&self.pending_approvals).clear();
     }
 
+    fn access_mode(&self) -> AccessMode {
+        *self
+            .access_mode
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn approve_all_pending(&self) {
+        let drained: Vec<PendingApproval> = {
+            let mut pending = lock(&self.pending_approvals);
+            pending.drain().map(|(_, approval)| approval).collect()
+        };
+        for approval in drained {
+            let _ = approval.decision.send(true);
+        }
+    }
+
     fn snapshot(&self) -> StateSnapshot {
         let config = lock(&self.config).clone();
         let recovery = lock(&self.recovery).clone();
@@ -1577,6 +1633,7 @@ impl BackendInner {
                 primary: config.hotkey.primary,
                 alternatives: config.hotkey.alternatives,
             },
+            access_mode: self.access_mode(),
             recovery,
         }
     }
@@ -2271,8 +2328,11 @@ impl BackendInner {
         .map_err(|error| error.to_string())?
         .with_timeout(MODEL_PROVIDER_TIMEOUT)
         .with_system_prompt(build_chat_system_prompt(mcp_connected));
-        let policy: Arc<dyn ToolPolicy> =
-            Arc::new(MetisToolPolicy::new(self.paths.clone()).with_mcp_policy(mcp_policy));
+        let policy: Arc<dyn ToolPolicy> = Arc::new(
+            MetisToolPolicy::new(self.paths.clone())
+                .with_access_mode(Arc::clone(&self.access_mode))
+                .with_mcp_policy(mcp_policy),
+        );
         let mut adapter_config = AdapterConfig::new(provider, policy)
             .with_run_timeout(RUN_TIMEOUT)
             .with_mcp_service(service)

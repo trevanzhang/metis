@@ -29,6 +29,28 @@ pub struct AppPaths {
     pub data_dir: PathBuf,
 }
 
+/// Runtime access mode for the builtin file/shell tools.
+///
+/// - `Restricted` (default): workspace-first boundary. Reads and queries are
+///   allowed, writes inside `workspace_dir` are allowed, and out-of-workspace
+///   or system-changing operations require explicit approval.
+/// - `FullAccess`: local file and command tools run without approval, still
+///   subject to the hard redlines (protected paths, destructive disk/boot
+///   commands, unknown tools, truncated runs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    #[default]
+    Restricted,
+    FullAccess,
+}
+
+impl AccessMode {
+    pub fn is_full_access(self) -> bool {
+        matches!(self, Self::FullAccess)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageRole {

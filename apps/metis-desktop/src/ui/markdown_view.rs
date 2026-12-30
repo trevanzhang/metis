@@ -12,14 +12,14 @@ use gpui::{
     AnyElement, App, Bounds, DispatchPhase, Element, ElementId, Entity, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window, div,
-    fill, point, prelude::*, px,
+    fill, point, prelude::*, px, rgba,
 };
 
 use super::super::markdown::{Block, Inline, parse_markdown};
 use super::super::state::TextSelection;
 use super::super::ui::theme::{
-    MONO_FONT, accent, code_bg, code_inline_bg, divider, mono_font, selection_bg, surface_hover,
-    text_muted, text_primary, text_secondary, ui_font, ui_font_bold,
+    MONO_FONT, accent, code_bg, code_header_bg, code_inline_bg, divider, mono_font, selection_bg,
+    surface_hover, text_muted, text_primary, text_secondary, ui_font, ui_font_bold,
 };
 use super::MetisView;
 use super::text_layout::{MultiLineLayout, layout_text};
@@ -489,6 +489,7 @@ pub fn render_markdown_blocks(
                                 .justify_between()
                                 .px(px(10.0))
                                 .py(px(5.0))
+                                .bg(code_header_bg())
                                 .border_b_1()
                                 .border_color(divider())
                                 .child(
@@ -500,9 +501,10 @@ pub fn render_markdown_blocks(
                                 )
                                 .child(
                                     div()
-                                        .px(px(7.0))
+                                        .px(px(8.0))
                                         .py(px(3.0))
-                                        .rounded(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgba(0xFFFFFF0D))
                                         .text_size(px(11.0))
                                         .text_color(if copied {
                                             accent()

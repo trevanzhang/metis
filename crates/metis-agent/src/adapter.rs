@@ -21,6 +21,7 @@
 //!   redacted before they reach events or logs.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ use metis_core::contracts::{
     ToolPolicyDecision, ToolReceipt,
 };
 use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use yoagent::extension::{Extension, ExtensionError, ExtensionMode, RunContext, RunHooks};
 use yoagent::{
@@ -49,6 +50,50 @@ use crate::search::parse_search_results;
 
 const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const DRAIN_AFTER_ABORT: Duration = Duration::from_secs(5);
+
+/// Tracks whether a run is currently blocked inside
+/// [`ApprovalHandler::request_approval`]. The active run timeout is paused
+/// while this counter is non-zero so a slow human decision never consumes
+/// model/tool execution time.
+struct ApprovalPauseTracker {
+    waiting: AtomicUsize,
+    tx: watch::Sender<usize>,
+}
+
+impl ApprovalPauseTracker {
+    fn new() -> Self {
+        let (tx, _) = watch::channel(0);
+        Self {
+            waiting: AtomicUsize::new(0),
+            tx,
+        }
+    }
+
+    fn enter(&self) -> ApprovalPauseGuard<'_> {
+        let next = self.waiting.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.tx.send(next);
+        ApprovalPauseGuard { tracker: self }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) > 0
+    }
+
+    fn subscribe(&self) -> watch::Receiver<usize> {
+        self.tx.subscribe()
+    }
+}
+
+struct ApprovalPauseGuard<'a> {
+    tracker: &'a ApprovalPauseTracker,
+}
+
+impl Drop for ApprovalPauseGuard<'_> {
+    fn drop(&mut self) {
+        let previous = self.tracker.waiting.fetch_sub(1, Ordering::SeqCst);
+        let _ = self.tracker.tx.send(previous.saturating_sub(1));
+    }
+}
 
 /// A tool call that needs explicit user approval before dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -826,9 +871,11 @@ struct PolicyExtension {
     active_run: Arc<StdMutex<Option<ActiveRun>>>,
     emitter: Arc<StdMutex<Option<RunEmitter>>>,
     approval_handler: Option<Arc<dyn ApprovalHandler>>,
+    approval_pause: Arc<ApprovalPauseTracker>,
 }
 
 impl PolicyExtension {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         policy: Arc<dyn ToolPolicy>,
         receipts: Arc<ReceiptTracker>,
@@ -837,6 +884,7 @@ impl PolicyExtension {
         active_run: Arc<StdMutex<Option<ActiveRun>>>,
         emitter: Arc<StdMutex<Option<RunEmitter>>>,
         approval_handler: Option<Arc<dyn ApprovalHandler>>,
+        approval_pause: Arc<ApprovalPauseTracker>,
     ) -> Self {
         Self {
             policy,
@@ -846,6 +894,7 @@ impl PolicyExtension {
             active_run,
             emitter,
             approval_handler,
+            approval_pause,
         }
     }
 }
@@ -916,6 +965,7 @@ impl Extension for PolicyExtension {
             control_cancel,
             emitter,
             approval_handler: self.approval_handler.clone(),
+            approval_pause: Arc::clone(&self.approval_pause),
         }))
     }
 }
@@ -929,6 +979,7 @@ struct PolicyHooks {
     control_cancel: CancellationToken,
     emitter: Option<RunEmitter>,
     approval_handler: Option<Arc<dyn ApprovalHandler>>,
+    approval_pause: Arc<ApprovalPauseTracker>,
 }
 
 impl PolicyHooks {
@@ -1021,12 +1072,16 @@ impl PolicyHooks {
             tool_name: identity.tool_name.clone(),
             summary,
         };
+        // Pause the active run timeout while a human is deciding; only cancel
+        // tokens are observed during this wait.
+        let pause_guard = self.approval_pause.enter();
         let decision = tokio::select! {
             biased;
             _ = self.control_cancel.cancelled() => None,
             _ = self.run_cancel.cancelled() => None,
             approved = handler.request_approval(request) => Some(approved),
         };
+        drop(pause_guard);
         match decision {
             Some(true) => {
                 if let Some(reason) = self.cancelled_reason() {
@@ -1453,6 +1508,7 @@ pub struct AgentAdapter {
     run_emitter: Arc<StdMutex<Option<RunEmitter>>>,
     run_slot: AsyncMutex<()>,
     run_timeout: Duration,
+    approval_pause: Arc<ApprovalPauseTracker>,
 }
 
 impl AgentAdapter {
@@ -1473,6 +1529,7 @@ impl AgentAdapter {
         let gate = Arc::new(GateState::default());
         let active_run = Arc::new(StdMutex::new(Option::<ActiveRun>::None));
         let run_emitter = Arc::new(StdMutex::new(Option::<RunEmitter>::None));
+        let approval_pause = Arc::new(ApprovalPauseTracker::new());
 
         let mut advertised_static_tools: Vec<Box<dyn AgentTool>> = Vec::new();
         for registration in static_tools {
@@ -1502,6 +1559,7 @@ impl AgentAdapter {
             Arc::clone(&active_run),
             Arc::clone(&run_emitter),
             approval_handler,
+            Arc::clone(&approval_pause),
         );
 
         let mut agent =
@@ -1536,6 +1594,7 @@ impl AgentAdapter {
             run_emitter,
             run_slot: AsyncMutex::new(()),
             run_timeout,
+            approval_pause,
         }
     }
 
@@ -1630,8 +1689,10 @@ impl AgentAdapter {
         };
 
         let timeout = request.timeout.unwrap_or(self.run_timeout);
-        let run_deadline = tokio::time::sleep(timeout);
-        tokio::pin!(run_deadline);
+        let mut pause_rx = self.approval_pause.subscribe();
+        let mut active_elapsed = Duration::ZERO;
+        let mut last_tick = tokio::time::Instant::now();
+        let mut was_paused = self.approval_pause.is_paused();
         let cancel_wait = control.cancelled();
         tokio::pin!(cancel_wait);
 
@@ -1639,8 +1700,34 @@ impl AgentAdapter {
         let mut timed_out = false;
         let mut agent_aborted = false;
         let mut drain_deadline: Option<tokio::time::Instant> = None;
+        let mut pause_watch_closed = false;
 
         loop {
+            let now = tokio::time::Instant::now();
+            let paused = self.approval_pause.is_paused();
+            if !was_paused {
+                // Count active time from the previous tick up to now (including
+                // the tiny interval before a pause was observed).
+                active_elapsed =
+                    active_elapsed.saturating_add(now.saturating_duration_since(last_tick));
+            }
+            was_paused = paused;
+            last_tick = now;
+
+            let timeout_active = !timed_out && !user_cancelled && !paused;
+            let remaining = timeout.saturating_sub(active_elapsed);
+            let timeout_wait = async move {
+                if timeout_active {
+                    tokio::time::sleep(remaining).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(timeout_wait);
+
+            let pause_changed = pause_rx.changed();
+            tokio::pin!(pause_changed);
+
             let drain_snapshot = drain_deadline;
             let drain_wait = async move {
                 match drain_snapshot {
@@ -1659,7 +1746,17 @@ impl AgentAdapter {
                         self.agent.lock().await.abort();
                     }
                 }
-                _ = &mut run_deadline, if !timed_out && !user_cancelled => {
+                result = &mut pause_changed, if !pause_watch_closed => {
+                    if result.is_err() {
+                        pause_watch_closed = true;
+                    }
+                }
+                _ = &mut timeout_wait, if timeout_active => {
+                    if self.approval_pause.is_paused() {
+                        // An approval wait started concurrently with the deadline;
+                        // freeze active timing and re-evaluate on the next tick.
+                        continue;
+                    }
                     timed_out = true;
                     drain_deadline = Some(tokio::time::Instant::now() + DRAIN_AFTER_ABORT);
                     if !agent_aborted {

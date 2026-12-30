@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{MockModelResponse, MockModelServer, MockToolCall};
-use metis_core::{AppEvent, AppEventKind, AppPaths, RunStatus, ToolPhase};
+use metis_core::{AccessMode, AppEvent, AppEventKind, AppPaths, RunStatus, ToolPhase};
 use metis_desktop::backend::{
     Backend, BackendEvent, ModelSettingsInput, StateSnapshot, TranslationEvent,
 };
@@ -193,7 +193,12 @@ async fn builtin_readonly_shell_and_workspace_files_auto_allow_without_mcp() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_readonly_shell_requires_approval_and_executes_after_resolve_true() {
-    let command = "Set-Content -Path 'approval-probe.txt' -Value 'approved-ok'";
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_file = outside.path().join("approval-probe.txt");
+    let command = format!(
+        "Set-Content -Path \"{}\" -Value 'approved-ok'",
+        outside_file.display()
+    );
     let mock = MockModelServer::start(vec![
         MockModelResponse::tool_calls(vec![MockToolCall::new(
             "call_approve_1",
@@ -239,7 +244,7 @@ async fn non_readonly_shell_requires_approval_and_executes_after_resolve_true() 
     };
     assert_eq!(server_name, "builtin");
     assert_eq!(tool_name, "shell");
-    assert!(summary.contains(command), "summary: {summary}");
+    assert!(summary.contains(&command), "summary: {summary}");
     assert!(
         summary.contains(&paths.workspace_dir.to_string_lossy().to_string()),
         "summary must include cwd: {summary}"
@@ -261,9 +266,9 @@ async fn non_readonly_shell_requires_approval_and_executes_after_resolve_true() 
     assert_eq!(pending.server_name, "builtin");
     assert_eq!(pending.tool_name, "shell");
     assert_eq!(pending.display_name(), "builtin__shell");
-    assert!(pending.summary.contains(command));
+    assert!(pending.summary.contains(&command));
     assert!(
-        !paths.workspace_dir.join("approval-probe.txt").exists(),
+        !outside_file.exists(),
         "non-readonly shell must not execute before approval"
     );
     let session_id = snap.active_session_id.clone().expect("active session");
@@ -307,14 +312,19 @@ async fn non_readonly_shell_requires_approval_and_executes_after_resolve_true() 
         })
         .unwrap_or(0);
     assert_eq!(approval_events, 1, "exactly one tool call record");
-    let content = std::fs::read_to_string(paths.workspace_dir.join("approval-probe.txt")).unwrap();
+    let content = std::fs::read_to_string(&outside_file).unwrap();
     assert_eq!(content.trim(), "approved-ok");
     assert_eq!(mock.request_count(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_shell_approval_does_not_execute_and_model_continues() {
-    let command = "Set-Content -Path 'rejected-probe.txt' -Value 'should-not-exist'";
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_file = outside.path().join("rejected-probe.txt");
+    let command = format!(
+        "Set-Content -Path \"{}\" -Value 'should-not-exist'",
+        outside_file.display()
+    );
     let mock = MockModelServer::start(vec![
         MockModelResponse::tool_calls(vec![MockToolCall::new(
             "call_reject_1",
@@ -326,7 +336,7 @@ async fn rejected_shell_approval_does_not_execute_and_model_continues() {
     .await;
     let Context {
         _dir,
-        paths,
+        paths: _,
         backend,
         mut rx,
     } = open_context();
@@ -348,7 +358,7 @@ async fn rejected_shell_approval_does_not_execute_and_model_continues() {
         .and_then(|cur| cur.pending_approval.clone())
         .expect("pending");
     assert_eq!(pending.tool_call_id, "call_reject_1");
-    assert!(!paths.workspace_dir.join("rejected-probe.txt").exists());
+    assert!(!outside_file.exists());
 
     backend
         .resolve_approval(&session_id, "call_reject_1", false)
@@ -357,7 +367,7 @@ async fn rejected_shell_approval_does_not_execute_and_model_continues() {
     let current = snap.current.as_ref().expect("current");
     assert!(current.pending_approval.is_none());
     assert!(
-        !paths.workspace_dir.join("rejected-probe.txt").exists(),
+        !outside_file.exists(),
         "rejected command must never execute"
     );
     let record = current
@@ -382,7 +392,12 @@ async fn rejected_shell_approval_does_not_execute_and_model_continues() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn switching_sessions_keeps_background_run_waiting_approval() {
-    let command = "Set-Content -Path 'background-probe.txt' -Value 'from-background'";
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_file = outside.path().join("background-probe.txt");
+    let command = format!(
+        "Set-Content -Path \"{}\" -Value 'from-background'",
+        outside_file.display()
+    );
     let mock = MockModelServer::start(vec![
         MockModelResponse::tool_calls(vec![MockToolCall::new(
             "call_bg_1",
@@ -394,7 +409,7 @@ async fn switching_sessions_keeps_background_run_waiting_approval() {
     .await;
     let Context {
         _dir,
-        paths,
+        paths: _,
         backend,
         rx: _rx,
     } = open_context();
@@ -434,7 +449,7 @@ async fn switching_sessions_keeps_background_run_waiting_approval() {
         .expect("origin summary");
     assert_eq!(origin_summary.status, Some(RunStatus::WaitingApproval));
     assert!(
-        !paths.workspace_dir.join("background-probe.txt").exists(),
+        !outside_file.exists(),
         "background run must stay paused waiting approval"
     );
 
@@ -464,14 +479,18 @@ async fn switching_sessions_keeps_background_run_waiting_approval() {
         snap.active_session_id.as_deref(),
         Some(origin_session.as_str())
     );
-    let content =
-        std::fs::read_to_string(paths.workspace_dir.join("background-probe.txt")).unwrap();
+    let content = std::fs::read_to_string(&outside_file).unwrap();
     assert_eq!(content.trim(), "from-background");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn switching_sessions_and_cancelling_pending_approval_clears_it() {
-    let command = "Set-Content -Path 'cancel-probe.txt' -Value 'should-not-exist'";
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_file = outside.path().join("cancel-probe.txt");
+    let command = format!(
+        "Set-Content -Path \"{}\" -Value 'should-not-exist'",
+        outside_file.display()
+    );
     let mock = MockModelServer::start(vec![MockModelResponse::tool_calls(vec![
         MockToolCall::new(
             "call_cancel_1",
@@ -482,7 +501,7 @@ async fn switching_sessions_and_cancelling_pending_approval_clears_it() {
     .await;
     let Context {
         _dir,
-        paths,
+        paths: _,
         backend,
         rx: _rx,
     } = open_context();
@@ -511,7 +530,7 @@ async fn switching_sessions_and_cancelling_pending_approval_clears_it() {
     })
     .await;
     assert!(
-        !paths.workspace_dir.join("cancel-probe.txt").exists(),
+        !outside_file.exists(),
         "cancelled approval must never execute"
     );
     assert!(
@@ -581,4 +600,194 @@ async fn independent_translation_exposes_no_builtin_tools() {
             "translation request must not mention {forbidden}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restricted_composite_hardware_query_runs_without_approval() {
+    let command = "Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores | Format-List; Get-CimInstance Win32_OperatingSystem | Select-Object Caption; Get-CimInstance Win32_DiskDrive | Select-Object Model,Size";
+    let mock = MockModelServer::start(vec![
+        MockModelResponse::tool_calls(vec![MockToolCall::new(
+            "call_hw_query",
+            "builtin__shell",
+            json!({"command": command}),
+        )]),
+        MockModelResponse::text("硬件查询完成"),
+    ])
+    .await;
+    let Context {
+        _dir,
+        paths: _paths,
+        backend,
+        mut rx,
+    } = open_context();
+    configure_model(&backend, &mock.base_url());
+    assert_eq!(backend.access_mode(), AccessMode::Restricted);
+    assert_eq!(backend.snapshot().access_mode, AccessMode::Restricted);
+
+    backend
+        .submit_message("查询处理器、显卡与操作系统配置".to_string())
+        .expect("submit message");
+    let snap = wait_run_succeeded(&backend, "硬件查询完成").await;
+    let current = snap.current.as_ref().expect("current session");
+    assert!(
+        current.pending_approval.is_none(),
+        "composite read-only PowerShell query must not ask for approval"
+    );
+    assert_eq!(current.tool_calls.len(), 1, "{:?}", current.tool_calls);
+    assert_eq!(current.tool_calls[0].phase, ToolPhase::Completed);
+    assert_eq!(snap.access_mode, AccessMode::Restricted);
+    assert_eq!(mock.request_count(), 2);
+
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                BackendEvent::App(AppEvent {
+                    kind: AppEventKind::ToolApprovalRequired { .. },
+                    ..
+                })
+            ),
+            "unexpected approval event in Restricted read-only query: {event:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_access_outside_workspace_command_runs_without_approval() {
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_file = outside.path().join("full-access-probe.txt");
+    let command = format!(
+        "Set-Content -Path \"{}\" -Value 'full-access-ok'",
+        outside_file.display()
+    );
+    let mock = MockModelServer::start(vec![
+        MockModelResponse::tool_calls(vec![MockToolCall::new(
+            "call_full_access",
+            "builtin__shell",
+            json!({"command": command}),
+        )]),
+        MockModelResponse::text("完全访问执行完成"),
+    ])
+    .await;
+    let Context {
+        _dir,
+        paths,
+        backend,
+        mut rx,
+    } = open_context();
+    configure_model(&backend, &mock.base_url());
+    backend
+        .set_access_mode(AccessMode::FullAccess)
+        .expect("switch to full access");
+    assert_eq!(backend.access_mode(), AccessMode::FullAccess);
+    assert_eq!(backend.snapshot().access_mode, AccessMode::FullAccess);
+
+    backend
+        .submit_message("写入工作区外的文件".to_string())
+        .expect("submit message");
+    let snap = wait_run_succeeded(&backend, "完全访问执行完成").await;
+    let current = snap.current.as_ref().expect("current session");
+    assert!(current.pending_approval.is_none());
+    assert_eq!(current.tool_calls.len(), 1, "{:?}", current.tool_calls);
+    assert_eq!(current.tool_calls[0].phase, ToolPhase::Completed);
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).unwrap().trim(),
+        "full-access-ok"
+    );
+    let config_text = std::fs::read_to_string(paths.config_path()).unwrap();
+    assert!(
+        config_text.contains("access_mode = \"full_access\""),
+        "config.toml must persist full_access: {config_text}"
+    );
+    assert_eq!(mock.request_count(), 2);
+    while let Ok(event) = rx.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                BackendEvent::App(AppEvent {
+                    kind: AppEventKind::ToolApprovalRequired { .. },
+                    ..
+                })
+            ),
+            "unexpected approval event in FullAccess: {event:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_switch_to_full_access_immediately_allows_and_persists() {
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let outside_file = outside.path().join("switch-full-access-probe.txt");
+    let command = format!(
+        "Set-Content -Path \"{}\" -Value 'switched-ok'",
+        outside_file.display()
+    );
+    let mock = MockModelServer::start(vec![
+        MockModelResponse::tool_calls(vec![MockToolCall::new(
+            "call_switch_full",
+            "builtin__shell",
+            json!({"command": command}),
+        )]),
+        MockModelResponse::text("切换完全访问后完成"),
+    ])
+    .await;
+    let Context {
+        _dir,
+        paths,
+        backend,
+        rx: _rx,
+    } = open_context();
+    configure_model(&backend, &mock.base_url());
+    assert_eq!(backend.access_mode(), AccessMode::Restricted);
+
+    backend
+        .submit_message("等待越界确认".to_string())
+        .expect("submit message");
+    let snap = wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.current.as_ref().is_some_and(|cur| {
+            cur.pending_approval.is_some()
+                && cur
+                    .latest_run
+                    .as_ref()
+                    .is_some_and(|run| run.status == RunStatus::WaitingApproval)
+        })
+    })
+    .await;
+    let pending = snap
+        .current
+        .as_ref()
+        .and_then(|cur| cur.pending_approval.clone())
+        .expect("pending approval");
+    assert_eq!(pending.tool_call_id, "call_switch_full");
+    assert_eq!(pending.tool_name, "shell");
+    assert!(pending.summary.contains(&command));
+    assert!(!outside_file.exists());
+
+    // Same call the approval card's 「切到完全访问」 button performs.
+    backend
+        .set_access_mode(AccessMode::FullAccess)
+        .expect("switch to full access from approval card");
+    let snap = wait_run_succeeded(&backend, "切换完全访问后完成").await;
+    let current = snap.current.as_ref().expect("current session");
+    assert!(
+        current.pending_approval.is_none(),
+        "switching to FullAccess must approve pending calls immediately"
+    );
+    let record = current
+        .tool_calls
+        .iter()
+        .find(|record| record.tool_call_id == "call_switch_full")
+        .expect("tool call record");
+    assert_eq!(record.phase, ToolPhase::Completed);
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).unwrap().trim(),
+        "switched-ok"
+    );
+    assert_eq!(snap.access_mode, AccessMode::FullAccess);
+    assert_eq!(backend.access_mode(), AccessMode::FullAccess);
+    let config_text = std::fs::read_to_string(paths.config_path()).unwrap();
+    assert!(
+        config_text.contains("access_mode = \"full_access\""),
+        "config.toml must persist full_access: {config_text}"
+    );
 }

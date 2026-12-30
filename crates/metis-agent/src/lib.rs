@@ -33,7 +33,7 @@ pub use mcp::{
     McpTransportConfig,
 };
 pub use policy::{
-    MetisToolPolicy, ReadOnlyToolPolicy, TargetScope, ToolInvocation, ToolPolicy,
+    MetisToolPolicy, ReadOnlyToolPolicy, SharedAccessMode, TargetScope, ToolInvocation, ToolPolicy,
     command_touches_protected_path, is_destructive_shell_command, is_safe_readonly_shell_command,
 };
 pub use provider::{ProviderConfig, ProviderConfigError, TimeoutProvider};

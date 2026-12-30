@@ -24,12 +24,13 @@ use gpui::{
     Focusable, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString,
     Subscription, Task, UTF16Selection, Window, WindowControlArea, div, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rgba,
+    linear_gradient, point, prelude::*, px, rgb, rgba,
 };
 use metis_agent::ConnectionErrorKind;
 use metis_agent::connection::ConnectionTestResult;
 use metis_core::{
-    AppEvent, AppEventKind, AppPaths, ChatMessage, MessageRole, RunStatus, SourceLink, ToolPhase,
+    AccessMode, AppEvent, AppEventKind, AppPaths, ChatMessage, MessageRole, RunStatus, SourceLink,
+    ToolPhase,
 };
 
 use crate::backend::{
@@ -54,11 +55,12 @@ use crate::platform::windows::window::{
 use crate::runtime::RuntimeBridge;
 use crate::settings::DesktopSettings;
 use crate::state::{
-    CommandEntry, DemoState, DisplayMessage, EnterAction, EscContext, EscOutcome,
-    FICTIONAL_LONG_DRAFT, QueueModel, ReadingState, ResumeSession, TextSelection,
-    apply_stream_delta, command_menu_entries, command_menu_open, fictional_resume_messages,
-    fictional_resume_sessions, fictional_running_messages, parse_command_input, resolve_enter,
-    resolve_esc, should_show_welcome,
+    AccessModeToggle, CommandEntry, DemoState, DisplayMessage, EnterAction, EscContext, EscOutcome,
+    FICTIONAL_LONG_DRAFT, MODEL_LABEL_MAX_CHARS, QueueModel, ReadingState, ResumeSession,
+    TextSelection, apply_stream_delta, command_menu_entries, command_menu_open,
+    fictional_resume_messages, fictional_resume_sessions, fictional_running_messages,
+    model_short_name, model_tooltip, parse_command_input, resolve_enter, resolve_esc,
+    should_show_welcome,
 };
 
 use fields::{
@@ -70,14 +72,18 @@ use input::{
 };
 use markdown_view::{markdown_plain_blocks, render_markdown_blocks};
 use theme::{
-    MONO_FONT, OUTER_PADDING, TOP_BAR_HEIGHT, UI_FONT, accent, accent_border, accent_soft, bg_top,
-    border, danger, divider, gradient_end, gradient_start, popup_bg, popup_border, surface,
-    surface_hover, surface_raised, text_muted, text_primary, text_secondary, tooltip, user_bubble,
+    MONO_FONT, OUTER_PADDING, TOP_BAR_HEIGHT, UI_FONT, accent, accent_border, accent_soft,
+    access_full_bg, access_full_border, access_full_text, access_restricted_bg,
+    access_restricted_border, access_restricted_text, bg_top, border, composer_bg, composer_border,
+    composer_focus_border, danger, divider, gradient_end, popup_bg, popup_border, suggestion_bg,
+    suggestion_border, suggestion_hover, surface, surface_hover, surface_raised, text_muted,
+    text_primary, text_secondary, tooltip, tooltip_string, user_bubble, user_bubble_border,
     warning, warning_bg,
 };
 
-const INPUT_PLACEHOLDER: &str = "输入消息，或按 / 查看命令";
-const MODEL_CHIP_WIDTH: f32 = 128.0;
+const INPUT_PLACEHOLDER: &str = "输入消息，或按 / 呼出命令";
+const MODEL_CHIP_WIDTH: f32 = 132.0;
+const ACCESS_MENU_WIDTH: f32 = 240.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemporaryCard {
@@ -208,6 +214,7 @@ pub struct MetisView {
     command_selected: usize,
     more_menu_open: bool,
     plus_menu_open: bool,
+    access_mode_toggle: AccessModeToggle,
     temporary_card: Option<TemporaryCard>,
     hotkey_capture: bool,
     hotkey_capture_error: Option<String>,
@@ -290,6 +297,7 @@ impl MetisView {
             command_selected: 0,
             more_menu_open: false,
             plus_menu_open: false,
+            access_mode_toggle: AccessModeToggle::new(AccessMode::Restricted),
             temporary_card: None,
             hotkey_capture: false,
             hotkey_capture_error: None,
@@ -594,6 +602,7 @@ impl MetisView {
                 TrayAction::OpenHotkeySettings => {
                     self.more_menu_open = false;
                     self.plus_menu_open = false;
+                    self.access_mode_toggle.close_menu();
                     self.open_settings_tab(SettingsTab::Hotkey);
                     self.show_window("tray", window, cx);
                     cx.notify();
@@ -645,6 +654,7 @@ impl MetisView {
         self.temporary_card = Some(TemporaryCard::Settings);
         self.more_menu_open = false;
         self.plus_menu_open = false;
+        self.access_mode_toggle.close_menu();
         self.sync_settings_fields_from_snapshot();
         self.active_field = match tab {
             SettingsTab::Model => FieldId::ModelBaseUrl,
@@ -653,9 +663,41 @@ impl MetisView {
         };
     }
 
+    /// Switch the builtin-tool access mode through the backend (persisted to
+    /// `config.toml`) or locally in demo mode.
+    fn set_access_mode(&mut self, mode: AccessMode, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            self.access_mode_toggle.select(mode);
+            self.snapshot.access_mode = mode;
+            cx.notify();
+            return;
+        }
+        let result = self
+            .runtime
+            .backend()
+            .map(|backend| backend.set_access_mode(mode));
+        match result {
+            Some(Ok(())) => {
+                self.access_mode_toggle.select(mode);
+                self.snapshot.access_mode = mode;
+                self.notice = None;
+            }
+            Some(Err(error)) => {
+                self.access_mode_toggle.close_menu();
+                self.set_notice(NoticeLevel::Error, error, None);
+            }
+            None => {
+                self.access_mode_toggle.close_menu();
+                self.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+            }
+        }
+        cx.notify();
+    }
+
     fn open_translate_card(&mut self) {
         self.more_menu_open = false;
         self.plus_menu_open = false;
+        self.access_mode_toggle.close_menu();
         self.temporary_card = Some(TemporaryCard::Translate);
         self.active_field = FieldId::TranslateInput;
         if let Some(state) = self.fields.get_mut(&FieldId::TranslateInput)
@@ -735,6 +777,7 @@ impl MetisView {
                 self.command_dismissed = false;
                 self.command_selected = 0;
                 self.tool_steps_expanded = false;
+                self.access_mode_toggle.close_menu();
                 if let Some(anchor) = current
                     .scroll_anchor
                     .as_deref()
@@ -787,6 +830,8 @@ impl MetisView {
                 self.active_field = FieldId::Composer;
             }
         }
+        self.access_mode_toggle
+            .sync_from_backend(snapshot.access_mode);
         self.snapshot = snapshot;
         self.sync_settings_fields_from_snapshot();
         cx.notify();
@@ -966,10 +1011,7 @@ impl MetisView {
     }
 
     fn composer_text_width(&self, window_width: Pixels) -> Pixels {
-        let extra = if self.busy { 54.0 } else { 0.0 };
-        (f32::from(input_text_width(window_width)) - extra)
-            .max(60.0)
-            .into()
+        f32::from(input_text_width(window_width)).max(60.0).into()
     }
 
     fn prepare_layouts(&mut self, window: &Window) {
@@ -1165,6 +1207,7 @@ impl MetisView {
         if field == FieldId::Composer {
             self.more_menu_open = false;
             self.plus_menu_open = false;
+            self.access_mode_toggle.close_menu();
         }
         self.active_field = field;
         window.focus(&self.focus_handle);
@@ -1356,6 +1399,7 @@ impl MetisView {
         self.command_selected = 0;
         self.more_menu_open = false;
         self.plus_menu_open = false;
+        self.access_mode_toggle.close_menu();
         self.temporary_card = None;
         self.hotkey_capture = false;
         self.hotkey_capture_error = None;
@@ -1910,7 +1954,11 @@ impl MetisView {
         shift: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.more_menu_open || self.plus_menu_open || self.temporary_card.is_some() {
+        if self.more_menu_open
+            || self.plus_menu_open
+            || self.access_mode_toggle.menu_open()
+            || self.temporary_card.is_some()
+        {
             return;
         }
         let extend = shift
@@ -2262,6 +2310,11 @@ impl MetisView {
                 cx.notify();
                 return;
             }
+            if self.access_mode_toggle.menu_open() {
+                self.access_mode_toggle.close_menu();
+                cx.notify();
+                return;
+            }
             let outcome = resolve_esc(EscContext {
                 ime_composing: self.state(self.active_field).is_composing(),
                 command_menu_open: self.command_menu_visible(),
@@ -2433,12 +2486,12 @@ impl MetisView {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(7.0))
+            .rounded(px(9.0))
             .text_size(px(12.0))
             .font_family(UI_FONT)
             .when(active, |el| el.bg(accent_soft()).text_color(accent()))
             .when(!active, |el| el.text_color(text_secondary()))
-            .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
+            .hover(|style| style.bg(rgba(0xFFFFFF0F)).text_color(text_primary()))
             .active(|style| style.opacity(0.8))
             .cursor_pointer()
             .tooltip(tooltip(tooltip_text))
@@ -2447,7 +2500,9 @@ impl MetisView {
             .into_any_element()
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let title_budget =
+            ((f32::from(window.viewport_size().width) - 224.0) / 13.5).clamp(6.0, 40.0) as usize;
         let drag_area = {
             let mut area = div()
                 .id("titlebar-drag-area")
@@ -2460,14 +2515,14 @@ impl MetisView {
                 .pr(px(6.0))
                 .window_control_area(WindowControlArea::Drag);
             if let Some(title) = &self.session_title {
+                let elided = truncate_chars(title, title_budget);
                 area = area.child(
                     div()
                         .min_w(px(0.0))
-                        .truncate()
                         .text_size(px(13.0))
                         .font_family(UI_FONT)
                         .text_color(text_secondary())
-                        .child(title.clone()),
+                        .child(elided),
                 );
             }
             area.into_any_element()
@@ -2482,6 +2537,7 @@ impl MetisView {
             cx,
             |this, _window, cx| {
                 this.plus_menu_open = false;
+                this.access_mode_toggle.close_menu();
                 this.more_menu_open = !this.more_menu_open;
                 cx.notify();
             },
@@ -2535,65 +2591,23 @@ impl MetisView {
             .into_any_element()
     }
 
-    fn render_background(&self, window_height: f32, is_conversation: bool) -> AnyElement {
-        let opacity = if is_conversation { 0.5 } else { 1.0 };
-        let transparent = rgba(0x0F0F0F00);
-        div()
+    fn render_background(&self, _window_height: f32, is_conversation: bool) -> AnyElement {
+        let mut root = div()
             .absolute()
             .top(px(0.0))
             .left(px(0.0))
             .right(px(0.0))
-            .bottom(px(0.0))
-            .bg(bg_top())
-            .child(
-                div()
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .bottom(px(0.0))
-                    .opacity(opacity)
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(0.0))
-                            .right(px(0.0))
-                            .h(px(window_height * 0.46))
-                            .bg(linear_gradient(
-                                180.0,
-                                linear_color_stop(transparent, 0.0),
-                                linear_color_stop(gradient_start(), 1.0),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(window_height * 0.46))
-                            .left(px(0.0))
-                            .right(px(0.0))
-                            .h(px(window_height * 0.36))
-                            .bg(linear_gradient(
-                                180.0,
-                                linear_color_stop(gradient_start(), 0.0),
-                                linear_color_stop(gradient_end(), 1.0),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(window_height * 0.82))
-                            .left(px(0.0))
-                            .right(px(0.0))
-                            .bottom(px(0.0))
-                            .bg(linear_gradient(
-                                180.0,
-                                linear_color_stop(gradient_end(), 0.0),
-                                linear_color_stop(transparent, 1.0),
-                            )),
-                    ),
-            )
-            .into_any_element()
+            .bottom(px(0.0));
+        if is_conversation {
+            root = root.bg(bg_top());
+        } else {
+            root = root.bg(linear_gradient(
+                180.0,
+                linear_color_stop(bg_top(), 0.0),
+                linear_color_stop(gradient_end(), 1.0),
+            ));
+        }
+        root.into_any_element()
     }
 
     fn welcome_brand_image() -> Arc<Image> {
@@ -2613,8 +2627,8 @@ impl MetisView {
             .rounded(px(14.0));
         let title = div()
             .mt(px(16.0))
-            .text_size(px(28.0))
-            .line_height(px(36.0))
+            .text_size(px(26.0))
+            .line_height(px(34.0))
             .font_family(UI_FONT)
             .text_color(text_primary())
             .child("想聊点什么？");
@@ -2663,13 +2677,16 @@ impl MetisView {
             suggestion_rows.push(
                 div()
                     .id(SharedString::from(format!("suggestion-{suggestion}")))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
+                    .px(px(16.0))
+                    .py(px(9.0))
+                    .rounded_full()
+                    .bg(suggestion_bg())
+                    .border_1()
+                    .border_color(suggestion_border())
                     .text_size(px(13.0))
                     .font_family(UI_FONT)
                     .text_color(text_secondary())
-                    .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
+                    .hover(|style| style.bg(suggestion_hover()).text_color(text_primary()))
                     .active(|style| style.opacity(0.8))
                     .cursor_pointer()
                     .on_click(listener)
@@ -2700,7 +2717,7 @@ impl MetisView {
                     .flex()
                     .flex_col()
                     .items_start()
-                    .gap(px(4.0))
+                    .gap(px(10.0))
                     .children(suggestion_rows),
             )
             .into_any_element()
@@ -2735,7 +2752,7 @@ impl MetisView {
                     );
                 }
                 MessageRole::User => {
-                    let wrap = (conv_width * 0.84 - 24.0).max(80.0);
+                    let wrap = (conv_width * 0.84 - 28.0).max(80.0);
                     let content = render_markdown_blocks(
                         &view,
                         &message.id,
@@ -2751,12 +2768,12 @@ impl MetisView {
                             .w_full()
                             .child(
                                 div()
-                                    .rounded(px(12.0))
+                                    .rounded(px(14.0))
                                     .bg(user_bubble())
                                     .border_1()
-                                    .border_color(divider())
-                                    .px(px(12.0))
-                                    .py(px(9.0))
+                                    .border_color(user_bubble_border())
+                                    .px(px(14.0))
+                                    .py(px(10.0))
                                     .child(content),
                             )
                             .into_any_element(),
@@ -2777,23 +2794,6 @@ impl MetisView {
                             selection.as_ref(),
                             copied_key.as_deref(),
                         ));
-                    if message.streaming {
-                        column = column.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().size(px(6.0)).rounded_full().bg(accent()))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_family(UI_FONT)
-                                        .text_color(text_secondary())
-                                        .child("正在生成…"),
-                                ),
-                        );
-                    }
                     if !message.sources.is_empty() {
                         column =
                             column.child(self.render_sources(&message.sources, conv_width, cx));
@@ -3220,13 +3220,14 @@ impl MetisView {
         let visible_height = layout.visible_height;
         let focused =
             self.active_field == FieldId::Composer && self.focus_handle.is_focused(window);
-        let multi_line = f32::from(visible_height) > 28.0;
         let input_element = self.input_element_for(FieldId::Composer, window, cx);
 
         let input_wrap = div()
             .id("composer-input")
             .flex_none()
             .w(composer_width)
+            .min_h(px(22.0))
+            .max_h(px(f32::from(visible_height).max(22.0)))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -3282,9 +3283,11 @@ impl MetisView {
         let plus_button = div()
             .id("composer-plus")
             .flex_none()
-            .size(px(26.0))
-            .rounded(px(8.0))
+            .size(px(28.0))
+            .rounded_full()
             .bg(surface_raised())
+            .border_1()
+            .border_color(theme::divider())
             .flex()
             .items_center()
             .justify_center()
@@ -3295,26 +3298,82 @@ impl MetisView {
             .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
             .active(|style| style.opacity(0.8))
             .cursor_pointer()
-            .tooltip(tooltip("更多输入方式（独立翻译）"))
+            .tooltip(tooltip("更多输入方式（独立翻译 / 粘贴）"))
             .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
                 this.more_menu_open = false;
+                this.access_mode_toggle.close_menu();
                 this.plus_menu_open = !this.plus_menu_open;
                 cx.notify();
             }))
             .child("+");
 
+        let mode = self.access_mode_toggle.mode();
+        let (access_bg, access_border, access_text, access_label) = if mode.is_full_access() {
+            (
+                access_full_bg(),
+                access_full_border(),
+                access_full_text(),
+                "完全访问 ▾",
+            )
+        } else {
+            (
+                access_restricted_bg(),
+                access_restricted_border(),
+                access_restricted_text(),
+                "限制访问 ▾",
+            )
+        };
+        let access_button = div()
+            .id("composer-access-mode")
+            .flex_none()
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded_full()
+            .bg(access_bg)
+            .border_1()
+            .border_color(access_border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .font_family(UI_FONT)
+            .text_color(access_text)
+            .hover(|style| style.opacity(0.9))
+            .active(|style| style.opacity(0.8))
+            .cursor_pointer()
+            .tooltip(tooltip("切换内置工具的访问权限模式"))
+            .on_click(cx.listener(
+                |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                    this.more_menu_open = false;
+                    this.plus_menu_open = false;
+                    this.access_mode_toggle.toggle_menu();
+                    cx.notify();
+                },
+            ))
+            .child(access_label);
+
         let model = self.snapshot.model.clone();
         let model_ready = self.model_ready();
         let model_label = if model_ready && !model.model_name.trim().is_empty() {
-            model.model_name.clone()
+            model_short_name(&model.model_name, MODEL_LABEL_MAX_CHARS)
         } else {
             "配置模型".to_string()
+        };
+        let model_tip = if model_ready {
+            let full = model_tooltip(&model.base_url, &model.model_name);
+            if full.is_empty() {
+                "模型设置".to_string()
+            } else {
+                full
+            }
+        } else {
+            "尚未配置模型：点击配置 Base URL、模型名称与 API Key".to_string()
         };
         let model_button = div()
             .id("composer-model")
             .flex_none()
             .w(px(MODEL_CHIP_WIDTH))
-            .h(px(26.0))
+            .h(px(28.0))
             .px(px(8.0))
             .rounded(px(8.0))
             .flex()
@@ -3326,11 +3385,7 @@ impl MetisView {
             .when(!model_ready, |el| el.bg(accent_soft()).text_color(accent()))
             .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
             .cursor_pointer()
-            .tooltip(tooltip(if model_ready {
-                "模型设置"
-            } else {
-                "尚未配置模型：点击配置 Base URL、模型名称与 API Key"
-            }))
+            .tooltip(tooltip_string(model_tip))
             .on_click(cx.listener(
                 |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
                     this.open_settings_tab(SettingsTab::Model);
@@ -3343,127 +3398,102 @@ impl MetisView {
         let has_text = !self.input.content.trim().is_empty();
         let editing_queue = self.editing_queue_id.is_some();
         let send_enabled = has_text || editing_queue;
-        let send_button = div()
-            .id("composer-send")
-            .flex_none()
-            .size(px(28.0))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(15.0))
-            .font_family(UI_FONT)
-            .when(send_enabled, |el| el.bg(accent()).text_color(bg_top()))
-            .when(!send_enabled, |el| {
-                el.bg(surface_raised()).text_color(text_muted())
-            })
-            .when(send_enabled, |el| el.hover(|style| style.opacity(0.85)))
-            .when(send_enabled, |el| el.cursor_pointer())
-            .when(send_enabled, |el| {
-                el.tooltip(tooltip(if editing_queue {
-                    "保存排队消息（Enter）"
-                } else if self.busy {
-                    "加入待发送队列（Enter）"
-                } else {
-                    "发送（Enter）"
-                }))
-            })
-            .on_click(cx.listener(
-                |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
-                    if this.editing_queue_id.is_some()
-                        || !this.input.content.trim().is_empty()
-                        || this.command_menu_visible()
-                    {
-                        this.activate_send(window, cx);
-                    }
-                },
-            ))
-            .child(if editing_queue { "✓" } else { "↑" });
-
-        let stop_button = if self.busy {
-            Some(
-                div()
-                    .id("composer-stop")
-                    .flex_none()
-                    .h(px(26.0))
-                    .px(px(9.0))
-                    .rounded(px(8.0))
-                    .bg(danger().opacity(0.16))
-                    .border_1()
-                    .border_color(danger().opacity(0.45))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(danger())
-                    .hover(|style| style.bg(danger().opacity(0.28)))
-                    .cursor_pointer()
-                    .tooltip(tooltip("停止当前生成（已生成内容会保留）"))
-                    .on_click(cx.listener(
-                        |this,
-                         _event: &ClickEvent,
-                         _window: &mut Window,
-                         cx: &mut Context<MetisView>| {
-                            this.stop_active_run(cx);
-                        },
-                    ))
-                    .child("停止"),
-            )
+        let send_stop_button = if self.busy {
+            div()
+                .id("composer-stop")
+                .flex_none()
+                .size(px(30.0))
+                .rounded_full()
+                .bg(danger())
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|style| style.opacity(0.86))
+                .cursor_pointer()
+                .tooltip(tooltip("停止当前生成（已生成内容会保留）"))
+                .on_click(cx.listener(
+                    |this,
+                     _event: &ClickEvent,
+                     _window: &mut Window,
+                     cx: &mut Context<MetisView>| {
+                        this.stop_active_run(cx);
+                    },
+                ))
+                .child(div().size(px(10.0)).rounded(px(2.0)).bg(rgb(0xFFFFFF)))
+                .into_any_element()
         } else {
-            None
+            div()
+                .id("composer-send")
+                .flex_none()
+                .size(px(30.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(15.0))
+                .font_family(UI_FONT)
+                .when(send_enabled, |el| el.bg(accent()).text_color(rgb(0xFFFFFF)))
+                .when(!send_enabled, |el| {
+                    el.bg(surface_raised()).text_color(text_muted())
+                })
+                .when(send_enabled, |el| el.hover(|style| style.opacity(0.85)))
+                .when(send_enabled, |el| el.cursor_pointer())
+                .when(send_enabled, |el| {
+                    el.tooltip(tooltip(if editing_queue {
+                        "保存排队消息（Enter）"
+                    } else if self.busy {
+                        "加入待发送队列（Enter）"
+                    } else {
+                        "发送（Enter）"
+                    }))
+                })
+                .on_click(cx.listener(
+                    |this,
+                     _event: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<MetisView>| {
+                        if this.editing_queue_id.is_some()
+                            || !this.input.content.trim().is_empty()
+                            || this.command_menu_visible()
+                        {
+                            this.activate_send(window, cx);
+                        }
+                    },
+                ))
+                .child(if editing_queue { "✓" } else { "↑" })
+                .into_any_element()
         };
+
+        let controls_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .child(plus_button)
+            .child(access_button)
+            .child(div().flex_1().min_w(px(0.0)))
+            .child(model_button)
+            .child(send_stop_button);
 
         let capsule = div()
             .flex()
-            .flex_row()
-            .when(multi_line, |el| el.items_end())
-            .when(!multi_line, |el| el.items_center())
+            .flex_col()
             .gap(px(8.0))
             .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(12.0))
-            .bg(surface())
+            .px(px(14.0))
+            .pt(px(12.0))
+            .pb(px(10.0))
+            .rounded(px(16.0))
+            .bg(composer_bg())
             .border_1()
-            .border_color(if focused { accent_border() } else { divider() })
-            .child(plus_button)
+            .border_color(if focused {
+                composer_focus_border()
+            } else {
+                composer_border()
+            })
             .child(input_wrap)
-            .child(model_button)
-            .children(stop_button)
-            .child(send_button);
-
-        let meter_row = if self.demo_mode {
-            None
-        } else {
-            self.current_session()
-                .map(|session| session.meter.clone())
-                .map(|meter| {
-                    let mut parts = vec![
-                        format!("消息 {}", meter.message_count),
-                        format!(
-                            "约 {} 字符 · 约 {} tokens",
-                            meter.estimated_chars, meter.estimated_tokens
-                        ),
-                    ];
-                    if let Some(ms) = meter.last_turn_ms {
-                        parts.push(format!("上轮 {}", Self::format_elapsed(ms)));
-                    }
-                    div()
-                        .id("context-meter")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .w_full()
-                        .pt(px(4.0))
-                        .text_size(px(10.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_muted())
-                        .child(parts.join(" · "))
-                        .into_any_element()
-                })
-        };
+            .child(controls_row);
 
         let edit_hint = if self.editing_queue_id.is_some() {
             Some(
@@ -3485,11 +3515,10 @@ impl MetisView {
             .flex_col()
             .w_full()
             .px(px(OUTER_PADDING))
-            .pb(px(12.0))
-            .pt(px(2.0))
+            .pb(px(14.0))
+            .pt(px(0.0))
             .children(edit_hint)
             .child(capsule)
-            .children(meter_row)
             .into_any_element()
     }
 
@@ -3502,13 +3531,21 @@ impl MetisView {
             return None;
         }
         let mut children: Vec<AnyElement> = Vec::new();
-        if tool_calls.is_empty() {
-            let text = if self.demo_mode {
+        let active_call = tool_calls.iter().rev().find(|call| {
+            matches!(
+                call.phase,
+                ToolPhase::WaitingApproval | ToolPhase::Dispatched | ToolPhase::NotDispatched
+            )
+        });
+        if self.busy {
+            let status_text = if let Some(call) = active_call {
+                format!("正在执行 {}…", call.tool_name)
+            } else if self.demo_mode {
                 self.tool_status
                     .clone()
-                    .unwrap_or_else(|| "正在生成…".to_string())
+                    .unwrap_or_else(|| "思考中…".to_string())
             } else {
-                "正在等待模型 / 工具…".to_string()
+                "思考中…".to_string()
             };
             children.push(
                 div()
@@ -3525,17 +3562,13 @@ impl MetisView {
                             .text_size(px(12.0))
                             .font_family(UI_FONT)
                             .text_color(text_secondary())
-                            .child(text),
+                            .child(status_text),
                     )
                     .into_any_element(),
             );
-        } else {
+        }
+        if !tool_calls.is_empty() {
             let total = tool_calls.len();
-            let completed = tool_calls
-                .iter()
-                .filter(|call| call.phase == ToolPhase::Completed)
-                .count();
-            let latest = tool_calls.last();
             let expanded = self.tool_steps_expanded;
             let header_listener = cx.listener(
                 |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
@@ -3543,53 +3576,26 @@ impl MetisView {
                     cx.notify();
                 },
             );
-            let latest_summary = latest
-                .map(|call| {
-                    format!(
-                        "{} {} · {}",
-                        call.server_name,
-                        call.tool_name,
-                        tool_phase_label(call.phase)
-                    )
-                })
-                .unwrap_or_default();
             children.push(
                 div()
                     .id("tool-steps-toggle")
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .w_full()
                     .cursor_pointer()
                     .hover(|style| style.opacity(0.9))
                     .on_click(header_listener)
                     .child(
                         div()
-                            .flex_none()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .bg(if self.busy { accent() } else { text_muted() }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(12.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_secondary())
-                            .child(format!(
-                                "工具步骤 · {completed}/{total} 完成 · {latest_summary}"
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
                             .text_size(px(11.0))
                             .font_family(UI_FONT)
                             .text_color(text_muted())
-                            .child(if expanded { "收起 ▾" } else { "展开 ▸" }),
+                            .child(format!(
+                                "已调用 {total} 个工具 {}",
+                                if expanded { "▾" } else { "▸" }
+                            )),
                     )
                     .into_any_element(),
             );
@@ -3824,9 +3830,18 @@ impl MetisView {
     }
 
     fn render_plus_menu(&self, composer_height: f32, cx: &mut Context<Self>) -> AnyElement {
-        let listener = cx.listener(
+        let translate_listener = cx.listener(
             |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
                 this.open_translate_card();
+                window.focus(&this.focus_handle);
+                cx.notify();
+            },
+        );
+        let paste_listener = cx.listener(
+            |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                this.plus_menu_open = false;
+                this.active_field = FieldId::Composer;
+                this.paste_clipboard(window, cx);
                 window.focus(&this.focus_handle);
                 cx.notify();
             },
@@ -3835,9 +3850,9 @@ impl MetisView {
             .id("plus-menu")
             .absolute()
             .left(px(OUTER_PADDING))
-            .bottom(px(composer_height + 8.0))
+            .bottom(px(composer_height + 14.0 + 8.0))
             .w(px(230.0))
-            .rounded(px(10.0))
+            .rounded(px(12.0))
             .bg(popup_bg())
             .border_1()
             .border_color(popup_border())
@@ -3861,7 +3876,7 @@ impl MetisView {
                     .rounded(px(7.0))
                     .hover(|style| style.bg(surface_hover()))
                     .cursor_pointer()
-                    .on_click(listener)
+                    .on_click(translate_listener)
                     .child(
                         div()
                             .text_size(px(13.0))
@@ -3877,6 +3892,138 @@ impl MetisView {
                             .child("不使用主会话历史与 MCP，结果需手动加入对话"),
                     ),
             )
+            .child(
+                div()
+                    .id("plus-menu-paste")
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .hover(|style| style.bg(surface_hover()))
+                    .cursor_pointer()
+                    .on_click(paste_listener)
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_primary())
+                            .child("粘贴到输入框"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_muted())
+                            .child("把剪贴板文本插入当前输入"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_access_menu(&self, composer_height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.access_mode_toggle.mode();
+        let item = |mode: AccessMode,
+                    title: &'static str,
+                    description: &'static str,
+                    cx: &mut Context<Self>| {
+            let selected = current == mode;
+            let listener = cx.listener(
+                move |this: &mut MetisView,
+                      _event: &ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<MetisView>| {
+                    this.set_access_mode(mode, cx);
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                },
+            );
+            div()
+                .id(if mode.is_full_access() {
+                    "access-menu-full"
+                } else {
+                    "access-menu-restricted"
+                })
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(6.0))
+                .w_full()
+                .px(px(8.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .when(selected, |el| el.bg(surface_hover()))
+                .hover(|style| style.bg(surface_hover()))
+                .cursor_pointer()
+                .on_click(listener)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(14.0))
+                        .text_size(px(12.0))
+                        .font_family(UI_FONT)
+                        .text_color(if selected { accent() } else { text_muted() })
+                        .child(if selected { "✓" } else { "" }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_family(UI_FONT)
+                                .text_color(text_primary())
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_family(UI_FONT)
+                                .text_color(text_muted())
+                                .child(description),
+                        ),
+                )
+                .into_any_element()
+        };
+        div()
+            .id("access-mode-menu")
+            .absolute()
+            .left(px(OUTER_PADDING + 14.0 + 28.0 + 8.0))
+            .bottom(px(composer_height + 14.0 + 8.0))
+            .w(px(ACCESS_MENU_WIDTH))
+            .rounded(px(12.0))
+            .bg(popup_bg())
+            .border_1()
+            .border_color(popup_border())
+            .p(px(5.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .occlude()
+            .shadow(vec![gpui::BoxShadow {
+                color: rgba(0x00000080).into(),
+                blur_radius: px(18.0),
+                spread_radius: px(0.0),
+                offset: point(px(0.0), px(6.0)),
+            }])
+            .child(item(
+                AccessMode::Restricted,
+                "限制访问",
+                "工作区内与常规查询直接执行，越界操作再询问",
+                cx,
+            ))
+            .child(item(
+                AccessMode::FullAccess,
+                "完全访问",
+                "本机文件与命令直接放行，免确认弹窗",
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -5713,48 +5860,87 @@ impl MetisView {
                 cx.notify();
             },
         );
+        let full_access_listener = cx.listener(
+            |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                this.access_mode_toggle.switch_to_full_access();
+                this.set_access_mode(AccessMode::FullAccess, cx);
+                if this.demo_mode
+                    && let Some(current) = this.snapshot.current.as_mut()
+                {
+                    current.pending_approval = None;
+                }
+                cx.notify();
+            },
+        );
         let summary_lines: Vec<AnyElement> = approval
             .summary
             .lines()
             .filter(|line| !line.trim().is_empty())
-            .map(|line| {
+            .enumerate()
+            .map(|(index, line)| {
+                let trimmed = line.trim();
+                let is_meta = trimmed.starts_with("工作目录")
+                    || trimmed.starts_with("工具：")
+                    || trimmed.starts_with("目标：");
+                let is_command = !is_meta && index > 0;
                 div()
                     .text_size(px(12.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_primary())
+                    .font_family(if is_command { MONO_FONT } else { UI_FONT })
+                    .text_color(if index == 0 {
+                        text_secondary()
+                    } else {
+                        text_primary()
+                    })
                     .child(line.to_string())
                     .into_any_element()
             })
             .collect();
+        let tool_label = if approval.tool_name.trim().is_empty() {
+            approval.display_name()
+        } else {
+            approval.tool_name.clone()
+        };
         let card = div()
             .id("approval-bar")
             .flex()
             .flex_col()
             .gap(px(8.0))
             .w_full()
-            .px(px(12.0))
-            .py(px(10.0))
-            .rounded(px(10.0))
-            .bg(warning_bg())
+            .px(px(14.0))
+            .py(px(12.0))
+            .rounded(px(14.0))
+            .bg(popup_bg())
             .border_1()
-            .border_color(warning().opacity(0.55))
+            .border_color(access_full_border().opacity(0.85))
             .child(
-                div().flex().flex_row().items_center().gap(px(8.0)).child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font_family(UI_FONT)
-                        .text_color(warning())
-                        .child(format!("需要你的确认 · {}", approval.display_name())),
-                ),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(7.0))
+                            .rounded_full()
+                            .bg(access_full_text()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(13.0))
+                            .font_family(UI_FONT)
+                            .text_color(access_full_text())
+                            .child(format!("越界操作确认 · {tool_label}")),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(4.0))
                     .w_full()
                     .children(summary_lines),
             )
@@ -5771,7 +5957,7 @@ impl MetisView {
                             .flex_none()
                             .px(px(12.0))
                             .py(px(6.0))
-                            .rounded(px(7.0))
+                            .rounded(px(8.0))
                             .bg(surface_raised())
                             .border_1()
                             .border_color(divider())
@@ -5789,15 +5975,33 @@ impl MetisView {
                             .flex_none()
                             .px(px(12.0))
                             .py(px(6.0))
-                            .rounded(px(7.0))
+                            .rounded(px(8.0))
                             .bg(accent())
                             .text_size(px(12.0))
                             .font_family(UI_FONT)
-                            .text_color(bg_top())
+                            .text_color(rgb(0xFFFFFF))
                             .hover(|style| style.opacity(0.85))
                             .cursor_pointer()
                             .on_click(allow_listener)
-                            .child("允许执行"),
+                            .child("允许本次"),
+                    )
+                    .child(
+                        div()
+                            .id("approval-full-access")
+                            .flex_none()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(access_full_bg())
+                            .border_1()
+                            .border_color(access_full_border())
+                            .text_size(px(12.0))
+                            .font_family(UI_FONT)
+                            .text_color(access_full_text())
+                            .hover(|style| style.opacity(0.88))
+                            .cursor_pointer()
+                            .on_click(full_access_listener)
+                            .child("切到完全访问"),
                     ),
             );
         Some(
@@ -6094,8 +6298,10 @@ impl MetisView {
             );
             return overlays;
         }
-        let any_overlay =
-            self.more_menu_open || self.plus_menu_open || self.temporary_card.is_some();
+        let any_overlay = self.more_menu_open
+            || self.plus_menu_open
+            || self.access_mode_toggle.menu_open()
+            || self.temporary_card.is_some();
         if any_overlay {
             let backdrop = div()
                 .id("overlay-backdrop")
@@ -6110,12 +6316,16 @@ impl MetisView {
                     cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
                         this.more_menu_open = false;
                         this.plus_menu_open = false;
+                        this.access_mode_toggle.close_menu();
                         this.close_temporary_card();
                         cx.notify();
                     }),
                 )
                 .into_any_element();
             overlays.push(backdrop);
+        }
+        if self.access_mode_toggle.menu_open() {
+            overlays.push(self.render_access_menu(composer_height, cx));
         }
         if self.plus_menu_open {
             overlays.push(self.render_plus_menu(composer_height, cx));
@@ -6385,7 +6595,7 @@ impl Render for MetisView {
         let show_welcome = should_show_welcome(&self.messages, self.is_new_session);
         let is_conversation = !self.messages.is_empty();
         let background = self.render_background(window_height, is_conversation);
-        let top_bar = self.render_top_bar(cx);
+        let top_bar = self.render_top_bar(window, cx);
         let main_content: AnyElement = if show_welcome {
             self.render_welcome(cx)
         } else {
@@ -6400,9 +6610,9 @@ impl Render for MetisView {
         let show_jump = self.reading.show_jump_to_bottom();
         let composer = self.render_composer(window, cx);
 
-        // Composer block height (top padding + capsule padding + input + bottom
-        // padding) for anchoring the "+" popup.
-        let composer_height = input_height + 12.0 + 16.0 + 2.0;
+        // Composer capsule height (top padding 12 + input + gap 8 + controls
+        // row 30 + bottom padding 10) for anchoring the upward popups.
+        let composer_height = input_height + 12.0 + 8.0 + 30.0 + 10.0;
 
         let focus_handle = self.focus_handle.clone();
         let jump_listener = cx.listener(|this, _event: &ClickEvent, _window, cx| {

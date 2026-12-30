@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use metis_core::{MessageRole, SourceLink};
+use metis_core::{AccessMode, MessageRole, SourceLink};
 
 /// How long after an IME composition commit the same physical key press is
 /// still considered "owned by the IME" and must not trigger app shortcuts.
@@ -45,6 +45,100 @@ pub fn resolve_esc(ctx: EscContext) -> EscOutcome {
         EscOutcome::CloseTemporaryCard
     } else {
         EscOutcome::HideWindow
+    }
+}
+
+/// Maximum character width of the composer model short-name label.
+pub const MODEL_LABEL_MAX_CHARS: usize = 22;
+
+/// Short composer label for a configured model name: prefer the part after
+/// the last `/` (for example `opencode-go/deepseek-v4.1-flash` ->
+/// `deepseek-v4.1-flash`), then truncate to `max_chars` with a trailing `…`.
+pub fn model_short_name(model_name: &str, max_chars: usize) -> String {
+    let trimmed = model_name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let tail = if tail.trim().is_empty() {
+        trimmed
+    } else {
+        tail.trim()
+    };
+    let max_chars = max_chars.max(1);
+    if tail.chars().count() <= max_chars {
+        return tail.to_string();
+    }
+    let mut short: String = tail.chars().take(max_chars.saturating_sub(1)).collect();
+    short.push('…');
+    short
+}
+
+/// Tooltip showing the full endpoint and model name for the composer chip.
+pub fn model_tooltip(base_url: &str, model_name: &str) -> String {
+    let endpoint = base_url.trim();
+    let model = model_name.trim();
+    match (endpoint.is_empty(), model.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => model.to_string(),
+        (false, true) => endpoint.to_string(),
+        (false, false) => format!("{endpoint}\n{model}"),
+    }
+}
+
+/// Pure state machine for the composer access-mode capsule and its menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessModeToggle {
+    mode: AccessMode,
+    menu_open: bool,
+}
+
+impl AccessModeToggle {
+    pub fn new(mode: AccessMode) -> Self {
+        Self {
+            mode,
+            menu_open: false,
+        }
+    }
+
+    pub fn mode(&self) -> AccessMode {
+        self.mode
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.menu_open
+    }
+
+    pub fn toggle_menu(&mut self) {
+        self.menu_open = !self.menu_open;
+    }
+
+    pub fn open_menu(&mut self) {
+        self.menu_open = true;
+    }
+
+    pub fn close_menu(&mut self) {
+        self.menu_open = false;
+    }
+
+    /// Select an item from the menu: updates the mode and closes the menu.
+    pub fn select(&mut self, mode: AccessMode) {
+        self.mode = mode;
+        self.menu_open = false;
+    }
+
+    /// Sync with an authoritative backend snapshot without disturbing an open
+    /// menu.
+    pub fn sync_from_backend(&mut self, mode: AccessMode) {
+        self.mode = mode;
+    }
+
+    /// Approval card action "切到完全访问": switch to `FullAccess` and close
+    /// the menu.
+    pub fn switch_to_full_access(&mut self) -> AccessMode {
+        self.mode = AccessMode::FullAccess;
+        self.menu_open = false;
+        self.mode
     }
 }
 
@@ -871,6 +965,62 @@ mod tests {
         queue.cancel_edit(&c);
         assert!(!queue.items()[0].editing);
         assert_eq!(queue.items()[0].content, "第三条");
+    }
+
+    #[test]
+    fn model_short_name_extracts_tail_and_truncates_with_ellipsis() {
+        assert_eq!(
+            model_short_name("opencode-go/deepseek-v4.1-flash", MODEL_LABEL_MAX_CHARS),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(model_short_name("plain-model", 22), "plain-model");
+        assert_eq!(model_short_name("vendor/a/b", 22), "b");
+        assert_eq!(model_short_name("  ", 22), "");
+
+        let long = "provider/this-model-name-is-definitely-too-long-for-the-chip";
+        let short = model_short_name(long, 16);
+        assert!(short.ends_with('…'), "short={short}");
+        assert_eq!(short.chars().count(), 16);
+        assert_eq!(short, "this-model-name…");
+
+        assert_eq!(
+            model_tooltip(
+                "https://api.example.com/v1",
+                "opencode-go/deepseek-v4.1-flash"
+            ),
+            "https://api.example.com/v1\nopencode-go/deepseek-v4.1-flash"
+        );
+        assert_eq!(model_tooltip("", "m"), "m");
+    }
+
+    #[test]
+    fn access_mode_toggle_state_machine() {
+        let mut toggle = AccessModeToggle::new(AccessMode::Restricted);
+        assert_eq!(toggle.mode(), AccessMode::Restricted);
+        assert!(!toggle.menu_open());
+
+        toggle.toggle_menu();
+        assert!(toggle.menu_open());
+        toggle.toggle_menu();
+        assert!(!toggle.menu_open());
+
+        toggle.open_menu();
+        toggle.select(AccessMode::FullAccess);
+        assert_eq!(toggle.mode(), AccessMode::FullAccess);
+        assert!(!toggle.menu_open());
+
+        toggle.open_menu();
+        toggle.close_menu();
+        assert!(!toggle.menu_open());
+        assert_eq!(toggle.mode(), AccessMode::FullAccess);
+
+        toggle.sync_from_backend(AccessMode::Restricted);
+        assert_eq!(toggle.mode(), AccessMode::Restricted);
+
+        toggle.open_menu();
+        assert_eq!(toggle.switch_to_full_access(), AccessMode::FullAccess);
+        assert_eq!(toggle.mode(), AccessMode::FullAccess);
+        assert!(!toggle.menu_open());
     }
 
     #[test]

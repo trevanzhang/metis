@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::contracts::AppPaths;
+use crate::contracts::{AccessMode, AppPaths};
 
 pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_HOTKEY: &str = "Alt+Shift+X";
@@ -99,6 +99,10 @@ pub struct AppConfig {
     pub model: ModelConfig,
     pub hotkey: HotkeyConfig,
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Default access mode for builtin file/shell tools. Missing in legacy
+    /// config files, which deserialize as `Restricted`.
+    #[serde(default)]
+    pub access_mode: AccessMode,
 }
 
 impl Default for AppConfig {
@@ -108,6 +112,7 @@ impl Default for AppConfig {
             model: ModelConfig::default(),
             hotkey: HotkeyConfig::default(),
             mcp_servers: Vec::new(),
+            access_mode: AccessMode::default(),
         }
     }
 }
@@ -506,5 +511,42 @@ api_key = "sk-plaintext-should-not-live-here"
         };
         config.validate().unwrap();
         assert!(!config.is_tool_allowed("magpie", "web_search"));
+    }
+
+    #[test]
+    fn access_mode_defaults_to_restricted_and_serializes_as_snake_case() {
+        assert_eq!(AccessMode::default(), AccessMode::Restricted);
+        assert_eq!(AppConfig::default().access_mode, AccessMode::Restricted);
+
+        let full = AppConfig {
+            access_mode: AccessMode::FullAccess,
+            ..AppConfig::default()
+        };
+        let serialized = toml::to_string_pretty(&full).unwrap();
+        assert!(serialized.contains("access_mode = \"full_access\""));
+        let parsed: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed.access_mode, AccessMode::FullAccess);
+
+        let restricted: AppConfig = toml::from_str("access_mode = \"restricted\"").unwrap();
+        assert_eq!(restricted.access_mode, AccessMode::Restricted);
+    }
+
+    #[test]
+    fn legacy_config_without_access_mode_parses_restricted() {
+        let legacy = r#"
+schema_version = 1
+
+[model]
+endpoint = "https://example.invalid/v1"
+model_name = "example-model"
+
+[hotkey]
+primary = "Alt+Shift+X"
+alternatives = ["Ctrl+Alt+Space"]
+"#;
+        assert!(!legacy.contains("access_mode"));
+        let parsed: AppConfig = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.access_mode, AccessMode::Restricted);
+        parsed.validate().unwrap();
     }
 }

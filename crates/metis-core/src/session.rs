@@ -315,6 +315,68 @@ impl SessionCoordinator {
             .clone())
     }
 
+    /// Register a session loaded from durable storage. Existing sessions keep
+    /// their in-memory queue and metadata untouched.
+    pub fn register_session(&self, session: SessionInfo) {
+        let mut inner = self.lock();
+        let id = session.id.clone();
+        inner
+            .queues
+            .entry(id.clone())
+            .or_insert_with(|| MessageQueue::new(id));
+        inner.sessions.insert(session.id.clone(), session);
+    }
+
+    /// Restore a persisted queue for a known session without changing its
+    /// active/paused state beyond the supplied snapshot.
+    pub fn restore_queue(
+        &self,
+        session_id: &str,
+        state: QueueState,
+        items: Vec<QueuedMessage>,
+    ) -> Result<(), CoordinatorError> {
+        let mut inner = self.lock();
+        inner.ensure_session(session_id)?;
+        inner.queues.insert(
+            session_id.to_string(),
+            MessageQueue::restore(session_id, state, items),
+        );
+        Ok(())
+    }
+
+    /// Set (or clear) the active session pointer without creating sessions.
+    pub fn set_active_session(&self, session_id: Option<&str>) -> Result<(), CoordinatorError> {
+        let mut inner = self.lock();
+        if let Some(session_id) = session_id {
+            inner.ensure_session(session_id)?;
+            inner.active_session = Some(session_id.to_string());
+        } else {
+            inner.active_session = None;
+        }
+        Ok(())
+    }
+
+    /// Update the display title of a registered session.
+    pub fn set_session_title(&self, session_id: &str, title: impl Into<String>) {
+        let mut inner = self.lock();
+        if let Some(session) = inner.sessions.get_mut(session_id) {
+            session.title = title.into();
+        }
+    }
+
+    /// Drop all in-memory sessions, runs, queues and tool records. Used after
+    /// a physical history clear.
+    pub fn reset(&self) {
+        let mut inner = self.lock();
+        inner.sessions.clear();
+        inner.active_runs.clear();
+        inner.runs.clear();
+        inner.queues.clear();
+        inner.tool_calls.clear();
+        inner.active_session = None;
+        inner.gate = EventGate::new();
+    }
+
     // ---- runs and queue dispatch -------------------------------------------
 
     /// Submit a normal message. While the session is busy, its queue is

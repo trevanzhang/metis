@@ -95,37 +95,14 @@ impl DesktopSettings {
     }
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().and_then(|value| {
-        let trimmed = value.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    })
-}
-
-/// Resolve the three-tier layout from environment variables:
-/// - `METIS_HOME` overrides `~/.metis/`
-/// - `%LOCALAPPDATA%\metis\` for data (falls back to `<home>/data`)
+/// Resolve the three-tier layout from environment variables via
+/// [`AppPaths::resolve`]:
+/// - `METIS_HOME` overrides `~/.metis/` (and isolates data under
+///   `<METIS_HOME>/data` unless `METIS_DATA_DIR` is set)
+/// - `METIS_DATA_DIR` overrides the SQLite data directory
+/// - otherwise Windows data lives in `%LOCALAPPDATA%\metis\`
 pub fn resolve_app_paths_from_env() -> AppPaths {
-    let home_dir = if let Some(override_home) = non_empty_env("METIS_HOME") {
-        PathBuf::from(override_home)
-    } else {
-        let profile = non_empty_env("USERPROFILE")
-            .or_else(|| non_empty_env("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        profile.join(".metis")
-    };
-    let workspace_dir = home_dir.join("workspace");
-    let data_dir = if let Some(local) = non_empty_env("LOCALAPPDATA") {
-        PathBuf::from(local).join("metis")
-    } else {
-        home_dir.join("data")
-    };
-    AppPaths {
-        home_dir,
-        workspace_dir,
-        data_dir,
-    }
+    AppPaths::resolve()
 }
 
 /// Load settings from either an already resolved home path or the env layout.

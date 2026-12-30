@@ -30,22 +30,20 @@ use metis_desktop::settings::{DesktopSettings, resolve_app_paths_from_env};
 use metis_desktop::state::DemoState;
 use metis_desktop::ui::{MetisView, ViewDeps, theme};
 
-fn parse_demo_state(args: &[String]) -> DemoState {
+fn parse_demo_state(args: &[String]) -> Option<DemoState> {
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
         if arg == "--demo" {
-            if let Some(value) = iter.next()
-                && let Some(state) = DemoState::from_cli_arg(value)
-            {
-                return state;
-            }
-        } else if let Some(value) = arg.strip_prefix("--demo=")
-            && let Some(state) = DemoState::from_cli_arg(value)
-        {
-            return state;
+            let state = iter
+                .next()
+                .and_then(|value| DemoState::from_cli_arg(value))
+                .unwrap_or(DemoState::Empty);
+            return Some(state);
+        } else if let Some(value) = arg.strip_prefix("--demo=") {
+            return Some(DemoState::from_cli_arg(value).unwrap_or(DemoState::Empty));
         }
     }
-    DemoState::Empty
+    None
 }
 
 fn main() {
@@ -71,10 +69,14 @@ fn main() {
     let paths = resolve_app_paths_from_env();
     let settings = DesktopSettings::load(&paths).sanitized();
     let runtime = RuntimeBridge::start(event_tx.clone());
+    if let Some(error) = runtime.startup_error() {
+        eprintln!("[metis] 后端启动失败：{error}");
+    }
+    let initial_hotkey = runtime.snapshot().hotkey.primary.clone();
 
     Application::new().run(move |cx: &mut App| {
         init_com();
-        let hotkey = Rc::new(RefCell::new(HotkeyController::new(&settings.hotkey)));
+        let hotkey = Rc::new(RefCell::new(HotkeyController::new(&initial_hotkey)));
         spawn_hotkey_pump(event_tx.clone());
 
         let tray = match TrayController::new("Metis") {

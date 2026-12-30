@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use metis_core::AppEvent;
+use crate::backend::BackendEvent;
 
 pub mod windows;
 
@@ -28,9 +28,7 @@ pub enum PlatformEvent {
     Tray(TrayAction),
     /// A second launch of the app woke this primary instance.
     SecondInstanceWake,
-    /// Phase 2 `AppEvent` forwarded from the Tokio runtime bridge (Phase 1A
-    /// emits local-echo equivalents with the same contract shape).
-    Runtime(AppEvent),
-    /// Bridge-level failure that is not an `AppEvent`.
-    RuntimeError { run_id: String, message: String },
+    /// Backend events (snapshots, streaming `AppEvent`s, translation deltas,
+    /// connection test results) forwarded from the Tokio runtime bridge.
+    Backend(BackendEvent),
 }

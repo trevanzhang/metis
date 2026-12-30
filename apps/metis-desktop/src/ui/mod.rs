@@ -5,17 +5,20 @@
 //! also implements `EntityInputHandler` so the native Windows IME (Microsoft
 //! Pinyin, etc.) composes directly into the composer.
 
+pub mod fields;
 pub mod input;
 pub mod markdown_view;
 pub mod text_layout;
 pub mod theme;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, EntityInputHandler, FocusHandle,
     Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
@@ -23,9 +26,21 @@ use gpui::{
     UTF16Selection, Window, WindowControlArea, div, linear_color_stop, linear_gradient, point,
     prelude::*, px, rgba,
 };
-use metis_core::{AppEvent, AppEventKind, AppPaths, MessageRole, RunStatus, ToolPhase};
+use metis_agent::ConnectionErrorKind;
+use metis_agent::connection::ConnectionTestResult;
+use metis_core::{
+    AppEvent, AppEventKind, AppPaths, ChatMessage, MessageRole, RunStatus, SourceLink, ToolPhase,
+};
+
+use crate::backend::{
+    BackendEvent, McpSettingsInput, McpStateView, McpTestReport, ModelSettingsInput, Notice,
+    NoticeAction, NoticeLevel, SessionSummary, SessionView, StateSnapshot, SubmitError,
+    TranslationEvent,
+};
+use crate::platform::PlatformEvent;
 
 use crate::metrics::{BenchRecorder, WakeTrace};
+use crate::platform::TrayAction;
 use crate::platform::windows::display::resolve_window_rect;
 use crate::platform::windows::hotkey::{
     HOTKEY_PRESETS, HotkeyConfig, HotkeyController, HotkeyDebouncer, HotkeyStatus,
@@ -36,9 +51,8 @@ use crate::platform::windows::window::{
     hide_window, hwnd_from_raw, open_external_url, place_show_focus, restore_foreground,
     should_hide_now, show_and_focus, snapshot_placement,
 };
-use crate::platform::{PlatformEvent, TrayAction};
 use crate::runtime::RuntimeBridge;
-use crate::settings::{DesktopSettings, PLACEHOLDER_MODEL_NAME};
+use crate::settings::DesktopSettings;
 use crate::state::{
     CommandEntry, DemoState, DisplayMessage, EnterAction, EscContext, EscOutcome,
     FICTIONAL_LONG_DRAFT, QueueModel, ReadingState, ResumeSession, TextSelection,
@@ -47,9 +61,12 @@ use crate::state::{
     resolve_esc, should_show_welcome,
 };
 
+use fields::{
+    FieldId, content_byte_for_display, display_byte_for_content, display_text, empty_form_fields,
+};
 use input::{
-    InputElement, InputLayout, InputState, build_input_layout, byte_offset_for_mouse,
-    input_text_width, utf8_from_utf16, utf16_from_utf8,
+    InputElement, InputLayout, InputState, build_field_layout, build_input_layout,
+    byte_offset_for_mouse, input_text_width, utf8_from_utf16, utf16_from_utf8,
 };
 use markdown_view::{markdown_plain_blocks, render_markdown_blocks};
 use theme::{
@@ -70,6 +87,44 @@ pub enum TemporaryCard {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Model,
+    Mcp,
+    Hotkey,
+}
+
+impl SettingsTab {
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Model => "模型",
+            SettingsTab::Mcp => "MCP",
+            SettingsTab::Hotkey => "快捷键",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct TranslationUi {
+    id: Option<u64>,
+    source: String,
+    output: String,
+    running: bool,
+    error: Option<String>,
+    committed: bool,
+}
+
+impl TranslationUi {
+    fn reset(&mut self) {
+        self.id = None;
+        self.source.clear();
+        self.output.clear();
+        self.running = false;
+        self.error = None;
+        self.committed = false;
+    }
+}
+
 /// Dependencies handed to the view by `main` once the platform services and
 /// Tokio bridge are running.
 pub struct ViewDeps {
@@ -79,7 +134,7 @@ pub struct ViewDeps {
     pub bench: Arc<BenchRecorder>,
     pub hotkey: Rc<RefCell<HotkeyController>>,
     pub tray: Option<Rc<RefCell<TrayController>>>,
-    pub initial_demo: DemoState,
+    pub initial_demo: Option<DemoState>,
     pub bench_mode: bool,
 }
 
@@ -102,24 +157,47 @@ pub struct MetisView {
     input: InputState,
     input_layout: Option<InputLayout>,
     input_bounds: Option<Bounds<Pixels>>,
+    fields: HashMap<FieldId, InputState>,
+    field_layouts: HashMap<FieldId, InputLayout>,
+    field_bounds: HashMap<FieldId, Bounds<Pixels>>,
+    active_field: FieldId,
     composer_before_edit: Option<String>,
+
+    snapshot: StateSnapshot,
+    demo_mode: bool,
+    loaded_session_id: Option<String>,
+    last_loaded_draft: String,
+    pending_scroll_restore: Option<f32>,
 
     messages: Vec<DisplayMessage>,
     fictional_sessions: Vec<ResumeSession>,
+    resume_sessions: Vec<ResumeSession>,
     demo_state: DemoState,
     session_id: String,
     session_title: Option<String>,
     is_new_session: bool,
     session_counter: u64,
     message_counter: u64,
-    run_counter: u64,
-    commit_counter: u64,
     busy: bool,
     active_run_id: Option<String>,
     active_assistant_id: Option<String>,
     tool_status: Option<String>,
     queue: QueueModel,
     editing_queue_id: Option<String>,
+
+    settings_tab: SettingsTab,
+    settings_dirty: bool,
+    settings_error: Option<String>,
+    settings_info: Option<String>,
+    mcp_enabled_input: bool,
+    model_test_result: Option<ConnectionTestResult>,
+    model_test_running: bool,
+    mcp_test_result: Option<McpTestReport>,
+    mcp_test_running: bool,
+    translation: TranslationUi,
+    notice: Option<Notice>,
+    confirm_clear_history: bool,
+    tool_steps_expanded: bool,
 
     selection: Option<TextSelection>,
     copied_code_key: Option<String>,
@@ -148,6 +226,8 @@ impl MetisView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, deps: ViewDeps) -> Self {
         let hotkey_debouncer = HotkeyDebouncer::default();
         let fictional_sessions = fictional_resume_sessions();
+        let demo_mode = deps.initial_demo.is_some();
+        let initial_demo = deps.initial_demo.unwrap_or(DemoState::Empty);
         let mut view = Self {
             paths: deps.paths,
             settings: deps.settings,
@@ -164,23 +244,44 @@ impl MetisView {
             input: InputState::new(),
             input_layout: None,
             input_bounds: None,
+            fields: empty_form_fields().into_iter().collect(),
+            field_layouts: HashMap::new(),
+            field_bounds: HashMap::new(),
+            active_field: FieldId::Composer,
             composer_before_edit: None,
+            snapshot: StateSnapshot::empty(),
+            demo_mode,
+            loaded_session_id: Some("__uninitialized__".into()),
+            last_loaded_draft: String::new(),
+            pending_scroll_restore: None,
             messages: Vec::new(),
             fictional_sessions,
-            demo_state: deps.initial_demo,
+            resume_sessions: Vec::new(),
+            demo_state: initial_demo,
             session_id: "session-local-1".into(),
             session_title: None,
             is_new_session: true,
             session_counter: 1,
             message_counter: 0,
-            run_counter: 0,
-            commit_counter: 0,
             busy: false,
             active_run_id: None,
             active_assistant_id: None,
             tool_status: None,
             queue: QueueModel::new(),
             editing_queue_id: None,
+            settings_tab: SettingsTab::Model,
+            settings_dirty: false,
+            settings_error: None,
+            settings_info: None,
+            mcp_enabled_input: true,
+            model_test_result: None,
+            model_test_running: false,
+            mcp_test_result: None,
+            mcp_test_running: false,
+            translation: TranslationUi::default(),
+            notice: None,
+            confirm_clear_history: false,
+            tool_steps_expanded: false,
             selection: None,
             copied_code_key: None,
             reading: ReadingState::default(),
@@ -201,10 +302,27 @@ impl MetisView {
             _subscriptions: Vec::new(),
         };
         let _ = window;
-        // Apply the initial demo state after construction (spawning tasks needs
-        // a live context).
-        if deps.initial_demo != DemoState::Empty {
-            view.apply_demo_state(deps.initial_demo, cx);
+        if demo_mode {
+            // Development-only `--demo` entry keeps the Phase 1A fictional
+            // visual states available without touching the real backend.
+            view.apply_demo_state(initial_demo, cx);
+        } else {
+            let snapshot = view.runtime.snapshot().clone();
+            view.apply_snapshot(snapshot, cx);
+            if let Some(notice) = view
+                .runtime
+                .backend()
+                .and_then(|backend| backend.take_startup_notice())
+            {
+                view.notice = Some(notice);
+            }
+            if let Some(error) = view.runtime.startup_error().map(str::to_string) {
+                view.notice = Some(Notice {
+                    level: NoticeLevel::Error,
+                    message: format!("后端启动失败：{error}"),
+                    action: None,
+                });
+            }
         }
         view
     }
@@ -289,6 +407,7 @@ impl MetisView {
         if let Some(ms) = self.bench.cold_trace().input_focused_ms() {
             self.bench.record_cold_sample(ms);
         }
+        self.schedule_pending_scroll(window, cx);
         let weak = cx.entity().downgrade();
         window.on_next_frame(move |_window, cx| {
             let _ = weak.update(cx, |view, _cx| {
@@ -392,6 +511,8 @@ impl MetisView {
         if !self.window_visible {
             return;
         }
+        self.save_current_scroll_anchor();
+        self.save_composer_draft();
         self.persist_settings();
         if self.hwnd != 0 {
             hide_window(hwnd_from_raw(self.hwnd));
@@ -422,6 +543,8 @@ impl MetisView {
         self.quit_requested = true;
         self.sim_generation += 1;
         self.simulate_task = None;
+        self.save_current_scroll_anchor();
+        self.save_composer_draft();
         self.persist_settings();
         self.runtime.shutdown();
         self.hotkey.borrow_mut().shutdown();
@@ -471,7 +594,7 @@ impl MetisView {
                 TrayAction::OpenHotkeySettings => {
                     self.more_menu_open = false;
                     self.plus_menu_open = false;
-                    self.temporary_card = Some(TemporaryCard::Settings);
+                    self.open_settings_tab(SettingsTab::Hotkey);
                     self.show_window("tray", window, cx);
                     cx.notify();
                 }
@@ -480,19 +603,7 @@ impl MetisView {
             PlatformEvent::SecondInstanceWake => {
                 self.show_window("second-instance", window, cx);
             }
-            PlatformEvent::Runtime(event) => self.handle_app_event(event, cx),
-            PlatformEvent::RuntimeError { run_id, message } => {
-                if self.active_run_id.as_deref() == Some(run_id.as_str()) {
-                    self.finish_active_run();
-                    let notice_id = format!("notice-{}", self.next_message_id());
-                    self.messages.push(DisplayMessage::notice(
-                        notice_id,
-                        format!("本地回显失败：{message}"),
-                    ));
-                    self.tool_status = Some(format!("本地回显失败：{message}"));
-                }
-                cx.notify();
-            }
+            PlatformEvent::Backend(event) => self.handle_backend_event(event, window, cx),
         }
     }
 
@@ -501,171 +612,736 @@ impl MetisView {
         self.message_counter
     }
 
-    fn finish_active_run(&mut self) {
-        if let Some(id) = self.active_assistant_id.take()
-            && let Some(message) = self.messages.iter_mut().find(|m| m.id == id)
+    fn current_session(&self) -> Option<&SessionView> {
+        self.snapshot.current.as_ref()
+    }
+
+    fn model_ready(&self) -> bool {
+        self.snapshot.model.configured && self.snapshot.model.has_api_key
+    }
+
+    fn mcp_connected(&self) -> bool {
+        self.snapshot.mcp.status.is_connected()
+    }
+
+    fn set_notice(
+        &mut self,
+        level: NoticeLevel,
+        message: impl Into<String>,
+        action: Option<NoticeAction>,
+    ) {
+        self.notice = Some(Notice {
+            level,
+            message: message.into(),
+            action,
+        });
+    }
+
+    fn open_settings_tab(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+        self.settings_error = None;
+        self.settings_info = None;
+        self.settings_dirty = false;
+        self.temporary_card = Some(TemporaryCard::Settings);
+        self.more_menu_open = false;
+        self.plus_menu_open = false;
+        self.sync_settings_fields_from_snapshot();
+        self.active_field = match tab {
+            SettingsTab::Model => FieldId::ModelBaseUrl,
+            SettingsTab::Mcp => FieldId::McpEndpoint,
+            SettingsTab::Hotkey => FieldId::Composer,
+        };
+    }
+
+    fn open_translate_card(&mut self) {
+        self.more_menu_open = false;
+        self.plus_menu_open = false;
+        self.temporary_card = Some(TemporaryCard::Translate);
+        self.active_field = FieldId::TranslateInput;
+        if let Some(state) = self.fields.get_mut(&FieldId::TranslateInput)
+            && state.content.is_empty()
         {
-            message.streaming = false;
+            state.set_content("");
         }
-        self.active_run_id = None;
-        self.busy = false;
+    }
+
+    fn set_field_text(&mut self, field: FieldId, text: &str) {
+        if let Some(state) = self.fields.get_mut(&field)
+            && state.content != text
+        {
+            state.set_content(text);
+        }
+    }
+
+    fn sync_settings_fields_from_snapshot(&mut self) {
+        if self.settings_dirty {
+            return;
+        }
+        let model = self.snapshot.model.clone();
+        let mcp = self.snapshot.mcp.clone();
+        self.set_field_text(FieldId::ModelBaseUrl, &model.base_url);
+        self.set_field_text(FieldId::ModelName, &model.model_name);
+        self.set_field_text(FieldId::ModelApiKey, "");
+        self.set_field_text(FieldId::McpServerName, &mcp.server_name);
+        self.set_field_text(FieldId::McpEndpoint, &mcp.endpoint);
+        self.set_field_text(FieldId::McpToken, "");
+        self.set_field_text(FieldId::McpAllowedTools, &mcp.allowed_tools.join(", "));
+        self.mcp_enabled_input = mcp.enabled;
+    }
+
+    fn apply_snapshot(&mut self, snapshot: StateSnapshot, cx: &mut Context<Self>) {
+        self.resume_sessions = snapshot.sessions.iter().map(summary_to_resume).collect();
+        let active = snapshot.active_session_id.clone();
+        let previous = self.loaded_session_id.clone();
+        let session_changed = previous.as_deref() != active.as_deref()
+            || previous.as_deref() == Some("__uninitialized__");
+        if let Some(current) = snapshot.current.clone() {
+            self.session_id = current.id.clone();
+            self.session_title = if current.messages.is_empty() && current.title == "新会话" {
+                None
+            } else {
+                Some(current.title.clone())
+            };
+            self.is_new_session = current.messages.is_empty();
+            let active_assistant = current
+                .active_run
+                .as_ref()
+                .map(|run| format!("assistant-{}", run.id));
+            self.messages = current
+                .messages
+                .iter()
+                .map(|message| chat_message_to_display(message, active_assistant.as_deref()))
+                .collect();
+            self.busy = current.active_run.is_some();
+            self.active_run_id = current.active_run.as_ref().map(|run| run.id.clone());
+            self.active_assistant_id = active_assistant;
+            let server_items: Vec<(String, String)> = current
+                .queue
+                .iter()
+                .map(|item| (item.id.clone(), item.content.clone()))
+                .collect();
+            self.queue.sync_from_server(&server_items);
+            if let Some(editing) = self.editing_queue_id.clone()
+                && !server_items.iter().any(|(id, _)| id == &editing)
+            {
+                self.editing_queue_id = None;
+                if let Some(restored) = self.composer_before_edit.take() {
+                    self.input.set_content(restored);
+                    self.last_loaded_draft = self.input.content.clone();
+                }
+            }
+            if session_changed {
+                self.selection = None;
+                self.command_dismissed = false;
+                self.command_selected = 0;
+                self.tool_steps_expanded = false;
+                if let Some(anchor) = current
+                    .scroll_anchor
+                    .as_deref()
+                    .and_then(|value| value.parse::<f32>().ok())
+                {
+                    self.pending_scroll_restore = Some(anchor);
+                    self.reading = ReadingState {
+                        at_bottom: false,
+                        user_reading_history: true,
+                    };
+                } else {
+                    self.pending_scroll_restore = Some(-1.0);
+                    self.reading = ReadingState::default();
+                }
+                self.input.set_content(current.draft.clone());
+                self.last_loaded_draft = current.draft.clone();
+                self.loaded_session_id = active.clone();
+                if self.temporary_card.is_none() {
+                    self.active_field = FieldId::Composer;
+                }
+            } else {
+                if self.input.content == self.last_loaded_draft
+                    && current.draft != self.last_loaded_draft
+                {
+                    self.input.set_content(current.draft.clone());
+                    self.last_loaded_draft = current.draft.clone();
+                }
+                if self.reading.should_auto_scroll() && !current.messages.is_empty() {
+                    self.scroll_handle.scroll_to_bottom();
+                }
+            }
+        } else if session_changed {
+            self.loaded_session_id = None;
+            self.session_id.clear();
+            self.session_title = None;
+            self.is_new_session = true;
+            self.messages.clear();
+            self.selection = None;
+            self.busy = false;
+            self.active_run_id = None;
+            self.active_assistant_id = None;
+            self.queue = QueueModel::new();
+            self.editing_queue_id = None;
+            self.composer_before_edit = None;
+            self.input.set_content("");
+            self.last_loaded_draft.clear();
+            self.pending_scroll_restore = Some(0.0);
+            self.reading = ReadingState::default();
+            if self.temporary_card.is_none() {
+                self.active_field = FieldId::Composer;
+            }
+        }
+        self.snapshot = snapshot;
+        self.sync_settings_fields_from_snapshot();
+        cx.notify();
+    }
+
+    fn schedule_pending_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.pending_scroll_restore.take() else {
+            return;
+        };
+        cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(35))
+                .await;
+            let _ = weak.update_in(cx, |view, _window, cx| {
+                if target < 0.0 {
+                    if view.reading.should_auto_scroll() {
+                        view.scroll_handle.scroll_to_bottom();
+                    }
+                } else {
+                    view.scroll_handle.set_offset(point(px(0.0), px(target)));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_backend_event(
+        &mut self,
+        event: BackendEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            return;
+        }
+        match event {
+            BackendEvent::Snapshot(snapshot) => {
+                self.apply_snapshot(*snapshot, cx);
+                self.schedule_pending_scroll(window, cx);
+            }
+            BackendEvent::App(event) => self.handle_app_event(event, cx),
+            BackendEvent::Translation(event) => self.handle_translation_event(event, cx),
+            BackendEvent::ModelTest(result) => {
+                self.model_test_running = false;
+                self.model_test_result = Some(result);
+                cx.notify();
+            }
+            BackendEvent::McpTest(report) => {
+                self.mcp_test_running = false;
+                self.mcp_test_result = Some(report);
+                cx.notify();
+            }
+            BackendEvent::Notice(notice) => {
+                self.notice = Some(notice);
+                cx.notify();
+            }
+        }
     }
 
     fn handle_app_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {
-        let Some(active_run_id) = self.active_run_id.clone() else {
+        if self.demo_mode || event.session_id != self.session_id {
+            return;
+        }
+        if let AppEventKind::TextDelta { delta } = event.kind
+            && let Some(id) = self.active_assistant_id.clone()
+        {
+            let selection = self.selection.clone();
+            apply_stream_delta(&mut self.messages, &selection, &id, &delta);
+            if let Some(message) = self.messages.iter_mut().find(|m| m.id == id) {
+                message.streaming = true;
+            }
+            if self.reading.should_auto_scroll() {
+                self.scroll_handle.scroll_to_bottom();
+            }
+            cx.notify();
+        }
+    }
+
+    fn handle_translation_event(&mut self, event: TranslationEvent, cx: &mut Context<Self>) {
+        match event {
+            TranslationEvent::Started { id } => {
+                self.translation = TranslationUi {
+                    id: Some(id),
+                    source: self.state(FieldId::TranslateInput).content.clone(),
+                    output: String::new(),
+                    running: true,
+                    error: None,
+                    committed: false,
+                };
+            }
+            TranslationEvent::Delta { id, delta } => {
+                if self.translation.id == Some(id) {
+                    self.translation.output.push_str(&delta);
+                }
+            }
+            TranslationEvent::Finished {
+                id,
+                ok,
+                cancelled,
+                message,
+                translated,
+            } => {
+                if self.translation.id == Some(id) {
+                    self.translation.running = false;
+                    if !translated.trim().is_empty() {
+                        self.translation.output = translated;
+                    }
+                    if ok {
+                        self.translation.error = None;
+                    } else {
+                        self.translation.error = Some(message.unwrap_or_else(|| {
+                            if cancelled {
+                                "翻译已取消".to_string()
+                            } else {
+                                "翻译失败".to_string()
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // ----- Field state helpers --------------------------------------------
+
+    fn state(&self, field: FieldId) -> &InputState {
+        match field {
+            FieldId::Composer => &self.input,
+            _ => self
+                .fields
+                .get(&field)
+                .expect("form field state initialized"),
+        }
+    }
+
+    fn state_mut(&mut self, field: FieldId) -> &mut InputState {
+        match field {
+            FieldId::Composer => &mut self.input,
+            _ => self
+                .fields
+                .get_mut(&field)
+                .expect("form field state initialized"),
+        }
+    }
+
+    fn field_accepts_input(&self, field: FieldId) -> bool {
+        if self.hotkey_capture {
+            return false;
+        }
+        match field {
+            FieldId::Composer => self.temporary_card.is_none(),
+            FieldId::ModelBaseUrl
+            | FieldId::ModelName
+            | FieldId::ModelApiKey
+            | FieldId::McpServerName
+            | FieldId::McpEndpoint
+            | FieldId::McpToken
+            | FieldId::McpAllowedTools => self.temporary_card == Some(TemporaryCard::Settings),
+            FieldId::TranslateInput => self.temporary_card == Some(TemporaryCard::Translate),
+        }
+    }
+
+    fn layout_for(&self, field: FieldId) -> Option<InputLayout> {
+        match field {
+            FieldId::Composer => self.input_layout.clone(),
+            _ => self.field_layouts.get(&field).cloned(),
+        }
+    }
+
+    pub(crate) fn record_field_bounds(&mut self, field: FieldId, bounds: Bounds<Pixels>) {
+        if field == FieldId::Composer {
+            self.input_bounds = Some(bounds);
+        }
+        self.field_bounds.insert(field, bounds);
+    }
+
+    fn composer_text_width(&self, window_width: Pixels) -> Pixels {
+        let extra = if self.busy { 54.0 } else { 0.0 };
+        (f32::from(input_text_width(window_width)) - extra)
+            .max(60.0)
+            .into()
+    }
+
+    fn prepare_layouts(&mut self, window: &Window) {
+        let viewport = window.viewport_size();
+        self.input.clamp_state();
+        let width = self.composer_text_width(viewport.width);
+        let layout = build_input_layout(window, &self.input, INPUT_PLACEHOLDER, width);
+        self.input.ensure_cursor_visible(&layout);
+        self.input_layout = Some(layout);
+        let form_width = form_field_text_width(f32::from(viewport.width));
+        for field in FieldId::FORM_FIELDS {
+            let masked = field.is_masked();
+            let Some(state) = self.fields.get_mut(&field) else {
+                continue;
+            };
+            state.clamp_state();
+            let layout = build_field_layout(
+                window,
+                state,
+                field.placeholder(),
+                masked,
+                field.max_lines(),
+                form_width,
+            );
+            let cursor = display_byte_for_content(&state.content, state.cursor_offset(), masked);
+            state.ensure_cursor_visible_at(&layout, cursor);
+            self.field_layouts.insert(field, layout);
+        }
+    }
+
+    fn save_composer_draft(&mut self) {
+        if self.demo_mode || self.editing_queue_id.is_some() {
+            return;
+        }
+        self.last_loaded_draft = self.input.content.clone();
+        let session_id = self
+            .snapshot
+            .active_session_id
+            .clone()
+            .or_else(|| (!self.session_id.is_empty()).then(|| self.session_id.clone()));
+        if let Some(session_id) = session_id
+            && let Some(backend) = self.runtime.backend()
+        {
+            let _ = backend.save_draft(&session_id, &self.input.content);
+        }
+    }
+
+    fn after_field_changed(&mut self, field: FieldId, window: &Window, cx: &mut Context<Self>) {
+        let masked = field.is_masked();
+        let composer_width = self.composer_text_width(window.viewport_size().width);
+        let form_width = form_field_text_width(f32::from(window.viewport_size().width));
+        let layout = {
+            let state = self.state_mut(field);
+            state.clamp_state();
+            let layout = if field == FieldId::Composer {
+                build_input_layout(window, state, INPUT_PLACEHOLDER, composer_width)
+            } else {
+                build_field_layout(
+                    window,
+                    state,
+                    field.placeholder(),
+                    masked,
+                    field.max_lines(),
+                    form_width,
+                )
+            };
+            let cursor = display_byte_for_content(&state.content, state.cursor_offset(), masked);
+            state.ensure_cursor_visible_at(&layout, cursor);
+            layout
+        };
+        if field == FieldId::Composer {
+            self.input_layout = Some(layout);
+            self.command_selected = 0;
+            self.save_composer_draft();
+        } else {
+            self.field_layouts.insert(field, layout);
+            if field != FieldId::TranslateInput {
+                self.settings_dirty = true;
+                self.settings_error = None;
+                self.settings_info = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn input_element_for(
+        &self,
+        field: FieldId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> InputElement {
+        let viewport = window.viewport_size();
+        let layout = self.layout_for(field).unwrap_or_else(|| {
+            let state = self.state(field);
+            if field == FieldId::Composer {
+                build_input_layout(
+                    window,
+                    state,
+                    INPUT_PLACEHOLDER,
+                    self.composer_text_width(viewport.width),
+                )
+            } else {
+                build_field_layout(
+                    window,
+                    state,
+                    field.placeholder(),
+                    field.is_masked(),
+                    field.max_lines(),
+                    form_field_text_width(f32::from(viewport.width)),
+                )
+            }
+        });
+        let state = self.state(field);
+        let masked = layout.masked;
+        let display = display_text(&state.content, masked);
+        let start = display_byte_for_content(&state.content, state.selected_range.start, masked);
+        let end = display_byte_for_content(&state.content, state.selected_range.end, masked);
+        let cursor = display_byte_for_content(&state.content, state.cursor_offset(), masked);
+        let editable = self.active_field == field && self.field_accepts_input(field);
+        InputElement {
+            view: cx.entity(),
+            focus_handle: self.focus_handle.clone(),
+            field,
+            active: editable,
+            layout,
+            content: display.into(),
+            selected_range: start..end,
+            cursor,
+            scroll_offset: state.scroll_offset,
+            is_placeholder: state.content.is_empty(),
+            focused: editable && self.focus_handle.is_focused(window),
+        }
+    }
+
+    fn render_field(
+        &mut self,
+        field: FieldId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let element = self.input_element_for(field, window, cx);
+        let focused = self.active_field == field && self.field_accepts_input(field);
+        div()
+            .id(field.element_id())
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(px(8.0))
+            .bg(surface_raised())
+            .border_1()
+            .border_color(if focused { accent_border() } else { divider() })
+            .px(px(10.0))
+            .py(px(6.0))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event, window, cx| {
+                    this.on_field_mouse_down(field, event, window, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event, window, cx| {
+                this.on_field_mouse_move(field, event, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, event, window, cx| {
+                    this.on_field_mouse_up(field, event, window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, event, window, cx| {
+                    this.on_field_mouse_up(field, event, window, cx);
+                }),
+            )
+            .on_scroll_wheel(cx.listener(move |this, event, _window, cx| {
+                this.on_field_scroll(field, event, cx);
+            }))
+            .child(element)
+            .into_any_element()
+    }
+
+    fn on_field_mouse_down(
+        &mut self,
+        field: FieldId,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left || !self.field_accepts_input(field) {
+            return;
+        }
+        if field == FieldId::Composer {
+            self.more_menu_open = false;
+            self.plus_menu_open = false;
+        }
+        self.active_field = field;
+        window.focus(&self.focus_handle);
+        let Some(layout) = self.layout_for(field) else {
             return;
         };
-        if event.run_id != active_run_id {
+        let Some(bounds) = self.field_bounds.get(&field).copied() else {
+            return;
+        };
+        let (display, scroll, content) = {
+            let state = self.state(field);
+            (
+                display_text(&state.content, layout.masked),
+                state.scroll_offset,
+                state.content.clone(),
+            )
+        };
+        let display_byte =
+            byte_offset_for_mouse(&display, &layout, Some(bounds), scroll, event.position);
+        let byte = content_byte_for_display(&content, display_byte, layout.masked);
+        let shift = event.modifiers.shift;
+        let state = self.state_mut(field);
+        if shift {
+            state.select_to(byte);
+        } else {
+            state.move_to(byte);
+            state.is_selecting = true;
+        }
+        cx.notify();
+    }
+
+    fn on_field_mouse_move(
+        &mut self,
+        field: FieldId,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_field != field || !event.dragging() || !self.field_accepts_input(field) {
             return;
         }
-        let assistant_id = self.active_assistant_id.clone();
-        match event.kind {
-            AppEventKind::RunStarted => {
-                self.tool_status = Some("本地回显 · 已开始".into());
-            }
-            AppEventKind::TextDelta { delta } => {
-                if let Some(id) = &assistant_id {
-                    let selection = self.selection.clone();
-                    apply_stream_delta(&mut self.messages, &selection, id, &delta);
-                    if let Some(message) = self.messages.iter_mut().find(|m| &m.id == id) {
-                        message.streaming = true;
-                    }
-                    self.tool_status = Some("本地回显 · 正在生成回复…".into());
-                    if self.reading.should_auto_scroll() {
-                        self.scroll_handle.scroll_to_bottom();
-                    }
-                }
-            }
-            AppEventKind::ToolRequested {
-                server_name,
-                tool_name,
-                ..
-            } => {
-                self.tool_status = Some(format!("本地回显 · 调用 {server_name}/{tool_name}"));
-            }
-            AppEventKind::ToolFinished { receipt } => {
-                let label = if receipt.phase == ToolPhase::Completed {
-                    "工具完成"
-                } else {
-                    "工具状态更新"
-                };
-                let summary = receipt
-                    .summary
-                    .unwrap_or_else(|| "本地回显无网络副作用".to_string());
-                self.tool_status = Some(format!("本地回显 · {label}：{summary}"));
-            }
-            AppEventKind::SourcesAttached { sources } => {
-                if let Some(id) = &assistant_id
-                    && let Some(message) = self.messages.iter_mut().find(|m| &m.id == id)
-                {
-                    message.sources = sources;
-                }
-            }
-            AppEventKind::RunTruncated { reason } => {
-                self.tool_status = Some(format!("本地回显已截断：{reason}"));
-            }
-            AppEventKind::RunFinished { status, message } => {
-                if let Some(id) = &assistant_id
-                    && let Some(entry) = self.messages.iter_mut().find(|m| &m.id == id)
-                {
-                    entry.streaming = false;
-                }
-                self.active_assistant_id = None;
-                self.active_run_id = None;
-                self.busy = false;
-                let status_label = match status {
-                    RunStatus::Running => "运行中",
-                    RunStatus::WaitingApproval => "等待确认",
-                    RunStatus::Succeeded => "已完成",
-                    RunStatus::Failed => "失败",
-                    RunStatus::Cancelled => "已取消",
-                    RunStatus::Unverified => "未验证",
-                };
-                self.tool_status = Some(match message {
-                    Some(detail) if !detail.trim().is_empty() => {
-                        format!("本地回显 · {status_label}：{detail}")
-                    }
-                    _ => format!("本地回显 · {status_label}"),
-                });
-                if let Some(next) = self.queue.pop_front() {
-                    self.start_user_submission(next.content, cx);
-                }
-            }
+        let selecting = self.state(field).is_selecting;
+        if !selecting {
+            return;
         }
+        let Some(layout) = self.layout_for(field) else {
+            return;
+        };
+        let Some(bounds) = self.field_bounds.get(&field).copied() else {
+            return;
+        };
+        let (display, scroll, content) = {
+            let state = self.state(field);
+            (
+                display_text(&state.content, layout.masked),
+                state.scroll_offset,
+                state.content.clone(),
+            )
+        };
+        let display_byte =
+            byte_offset_for_mouse(&display, &layout, Some(bounds), scroll, event.position);
+        let byte = content_byte_for_display(&content, display_byte, layout.masked);
+        self.state_mut(field).select_to(byte);
         cx.notify();
     }
 
-    fn start_user_submission(&mut self, content: String, cx: &mut Context<Self>) {
-        self.is_new_session = false;
-        self.sim_generation += 1;
-        self.simulate_task = None;
-        let user_id = format!("user-{}", self.next_message_id());
-        self.messages
-            .push(DisplayMessage::user(user_id, content.clone()));
-        let run_id = format!("local-run-{}", self.run_counter + 1);
-        self.run_counter += 1;
-        let assistant_id = format!("assistant-{}", self.next_message_id());
-        self.messages.push(DisplayMessage {
-            id: assistant_id.clone(),
-            role: MessageRole::Assistant,
-            content: String::new(),
-            sources: Vec::new(),
-            streaming: true,
-        });
-        self.active_run_id = Some(run_id.clone());
-        self.active_assistant_id = Some(assistant_id);
-        self.busy = true;
-        self.tool_status = Some("本地回显 · 正在准备…".into());
-        self.commit_counter += 1;
-        let accepted = self.runtime.submit(
-            self.session_id.clone(),
-            run_id.clone(),
-            content,
-            self.commit_counter,
-        );
-        if !accepted {
-            self.finish_active_run();
-            let notice_id = format!("notice-{}", self.next_message_id());
-            self.messages.push(DisplayMessage::notice(
-                notice_id,
-                "后台运行时未启动，无法生成回显。",
-            ));
-            self.tool_status = Some("本地回显不可用".into());
+    fn on_field_mouse_up(
+        &mut self,
+        field: FieldId,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_field == field && self.state(field).is_selecting {
+            self.state_mut(field).is_selecting = false;
+            cx.notify();
         }
-        self.reading.jump_to_bottom();
-        self.scroll_handle.scroll_to_bottom();
+    }
+
+    fn on_field_scroll(
+        &mut self,
+        field: FieldId,
+        event: &ScrollWheelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(layout) = self.layout_for(field) else {
+            return;
+        };
+        let delta_y = match event.delta {
+            ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
+            ScrollDelta::Lines(lines) => lines.y * 22.0,
+        };
+        self.state_mut(field).scroll_by(-delta_y, &layout);
         cx.notify();
     }
 
-    fn handle_steer(&mut self, cx: &mut Context<Self>) {
+    fn handle_steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.content.trim().to_string();
         if text.is_empty() {
             return;
         }
-        self.input.set_content("");
-        self.command_dismissed = false;
-        self.command_selected = 0;
-        if let Some(run_id) = &self.active_run_id {
-            let session_id = self.session_id.clone();
-            let _ = self.runtime.steer(session_id, run_id.clone(), text.clone());
+        if self.demo_mode {
+            self.input.set_content("");
+            self.command_dismissed = false;
+            self.command_selected = 0;
+            let notice_id = format!("notice-{}", self.next_message_id());
+            self.messages.push(DisplayMessage::notice(
+                notice_id,
+                format!("调整当前任务：{text}"),
+            ));
+            cx.notify();
+            return;
         }
-        let notice_id = format!("notice-{}", self.next_message_id());
-        self.messages.push(DisplayMessage::notice(
-            notice_id,
-            format!("调整当前任务：{text}"),
-        ));
-        if self.reading.should_auto_scroll() {
-            self.scroll_handle.scroll_to_bottom();
+        if self.busy && !self.session_id.is_empty() {
+            let Some(backend) = self.runtime.backend() else {
+                self.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+                cx.notify();
+                return;
+            };
+            match backend.steer(&self.session_id, text) {
+                Ok(()) => {
+                    self.input.set_content("");
+                    self.command_dismissed = false;
+                    self.command_selected = 0;
+                    self.after_field_changed(FieldId::Composer, window, cx);
+                }
+                Err(error) => {
+                    self.set_notice(NoticeLevel::Warning, error, None);
+                    cx.notify();
+                }
+            }
+        } else {
+            self.set_notice(NoticeLevel::Info, "当前没有运行中的任务可以调整", None);
+            cx.notify();
+        }
+    }
+
+    fn stop_active_run(&mut self, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            self.sim_generation += 1;
+            self.simulate_task = None;
+            self.busy = false;
+            self.tool_status = Some("本地演示 · 已停止生成".into());
+            if let Some(id) = self.active_assistant_id.take()
+                && let Some(message) = self.messages.iter_mut().find(|m| m.id == id)
+            {
+                message.streaming = false;
+            }
+            cx.notify();
+            return;
+        }
+        let session_id = if !self.session_id.is_empty() {
+            self.session_id.clone()
+        } else {
+            self.snapshot.active_session_id.clone().unwrap_or_default()
+        };
+        if session_id.is_empty() {
+            return;
+        }
+        let Some(backend) = self.runtime.backend() else {
+            self.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+            cx.notify();
+            return;
+        };
+        if let Err(error) = backend.cancel_active(&session_id) {
+            self.set_notice(NoticeLevel::Warning, error, None);
         }
         cx.notify();
     }
 
-    // ----- Demo states -----------------------------------------------------
+    // ----- Demo states (development-only `--demo`) ------------------------
 
     fn apply_demo_state(&mut self, state: DemoState, cx: &mut Context<Self>) {
         self.sim_generation += 1;
         self.simulate_task = None;
         self.demo_state = state;
+        self.resume_sessions = self.fictional_sessions.clone();
         self.messages.clear();
         self.busy = false;
         self.active_run_id = None;
@@ -772,7 +1448,7 @@ impl MetisView {
                 {
                     if let Some(message) = view.messages.iter_mut().find(|m| m.id == target_id) {
                         message.streaming = false;
-                        message.sources = vec![metis_core::SourceLink {
+                        message.sources = vec![SourceLink {
                             title: "Phase 1A 本地回显说明（示例链接）".into(),
                             url: "https://example.com/metis/phase-1a".into(),
                             snippet: Some("本地演示任务生成，不发起网络请求".into()),
@@ -787,66 +1463,151 @@ impl MetisView {
         }));
     }
 
-    fn new_session(&mut self, cx: &mut Context<Self>) {
-        self.sim_generation += 1;
-        self.simulate_task = None;
-        self.session_counter += 1;
-        self.session_id = format!("session-local-{}", self.session_counter);
-        self.session_title = None;
-        self.is_new_session = true;
-        self.messages.clear();
-        self.busy = false;
-        self.active_run_id = None;
-        self.active_assistant_id = None;
-        self.tool_status = None;
-        self.queue = QueueModel::new();
-        self.editing_queue_id = None;
-        self.composer_before_edit = None;
-        self.selection = None;
-        self.command_dismissed = false;
-        self.command_selected = 0;
-        self.temporary_card = None;
-        self.reading = ReadingState::default();
-        self.input.set_content("");
-        self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
-        self.demo_state = DemoState::Empty;
+    fn save_current_scroll_anchor(&mut self) {
+        if self.demo_mode {
+            return;
+        }
+        let session_id = self.session_id.clone();
+        if session_id.is_empty() {
+            return;
+        }
+        let y = f32::from(self.scroll_handle.offset().y);
+        if let Some(backend) = self.runtime.backend() {
+            let _ = backend.save_scroll_anchor(&session_id, Some(format!("{y:.2}")));
+        }
+    }
+
+    fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            self.sim_generation += 1;
+            self.simulate_task = None;
+            self.session_counter += 1;
+            self.session_id = format!("session-local-{}", self.session_counter);
+            self.session_title = None;
+            self.is_new_session = true;
+            self.messages.clear();
+            self.busy = false;
+            self.active_run_id = None;
+            self.active_assistant_id = None;
+            self.tool_status = None;
+            self.queue = QueueModel::new();
+            self.editing_queue_id = None;
+            self.composer_before_edit = None;
+            self.selection = None;
+            self.command_dismissed = false;
+            self.command_selected = 0;
+            self.temporary_card = None;
+            self.reading = ReadingState::default();
+            self.input.set_content("");
+            self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            self.demo_state = DemoState::Empty;
+            cx.notify();
+            return;
+        }
+        self.save_current_scroll_anchor();
+        self.save_composer_draft();
+        let result = match self.runtime.backend() {
+            Some(backend) => backend.new_session().map(|_| ()),
+            None => Err("后台运行时未启动".to_string()),
+        };
+        match result {
+            Ok(()) => {
+                self.temporary_card = None;
+                self.active_field = FieldId::Composer;
+                window.focus(&self.focus_handle);
+            }
+            Err(error) => self.set_notice(NoticeLevel::Error, error, None),
+        }
         cx.notify();
     }
 
-    fn resume_session(&mut self, session: &ResumeSession, cx: &mut Context<Self>) {
-        self.sim_generation += 1;
-        self.simulate_task = None;
-        self.session_id = session.id.clone();
-        self.session_title = Some(session.title.clone());
-        self.is_new_session = false;
-        self.messages = messages_for_session(&session.id);
-        self.busy = false;
-        self.active_run_id = None;
-        self.active_assistant_id = None;
-        self.tool_status = None;
-        self.queue = QueueModel::new();
-        self.editing_queue_id = None;
-        self.composer_before_edit = None;
-        self.selection = None;
-        self.command_dismissed = false;
-        self.command_selected = 0;
-        self.temporary_card = None;
-        self.input.set_content("");
-        self.reading = ReadingState::default();
-        self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
-        self.scroll_handle.scroll_to_bottom();
-        self.demo_state = DemoState::Resume;
+    fn resume_session(
+        &mut self,
+        session: &ResumeSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo_mode {
+            self.sim_generation += 1;
+            self.simulate_task = None;
+            self.session_id = session.id.clone();
+            self.session_title = Some(session.title.clone());
+            self.is_new_session = false;
+            self.messages = messages_for_session(&session.id);
+            self.busy = false;
+            self.active_run_id = None;
+            self.active_assistant_id = None;
+            self.tool_status = None;
+            self.queue = QueueModel::new();
+            self.editing_queue_id = None;
+            self.composer_before_edit = None;
+            self.selection = None;
+            self.command_dismissed = false;
+            self.command_selected = 0;
+            self.temporary_card = None;
+            self.input.set_content("");
+            self.reading = ReadingState::default();
+            self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            self.scroll_handle.scroll_to_bottom();
+            self.demo_state = DemoState::Resume;
+            cx.notify();
+            return;
+        }
+        self.save_current_scroll_anchor();
+        self.save_composer_draft();
+        let result = match self.runtime.backend() {
+            Some(backend) => backend.switch_session(&session.id),
+            None => Err("后台运行时未启动".to_string()),
+        };
+        match result {
+            Ok(()) => {
+                self.temporary_card = None;
+                self.active_field = FieldId::Composer;
+                window.focus(&self.focus_handle);
+            }
+            Err(error) => self.set_notice(NoticeLevel::Error, error, None),
+        }
         cx.notify();
     }
 
     // ----- Commands and send ----------------------------------------------
+
+    fn command_sessions(&self) -> Vec<ResumeSession> {
+        let Some(cmd) = parse_command_input(&self.input.content) else {
+            return self.resume_sessions.clone();
+        };
+        if cmd.name.eq_ignore_ascii_case("resume") && !cmd.args.is_empty() && !self.demo_mode {
+            if let Some(backend) = self.runtime.backend()
+                && let Ok(hits) = backend.search_sessions(&cmd.args)
+            {
+                return hits.iter().map(summary_to_resume).collect();
+            }
+            return Vec::new();
+        }
+        self.resume_sessions.clone()
+    }
+
+    fn command_entries(&self) -> Vec<CommandEntry> {
+        if !self.demo_mode
+            && let Some(cmd) = parse_command_input(&self.input.content)
+            && cmd.name.eq_ignore_ascii_case("resume")
+            && !cmd.args.is_empty()
+        {
+            return self
+                .command_sessions()
+                .into_iter()
+                .map(CommandEntry::Session)
+                .collect();
+        }
+        command_menu_entries(&self.input.content, &self.command_sessions())
+    }
 
     fn command_menu_visible(&self) -> bool {
         self.temporary_card.is_none()
             && self.editing_queue_id.is_none()
             && !self.hotkey_capture
             && command_menu_open(&self.input.content, self.command_dismissed)
-            && !command_menu_entries(&self.input.content, &self.fictional_sessions).is_empty()
+            && !self.command_entries().is_empty()
     }
 
     fn execute_command_entry(
@@ -858,33 +1619,71 @@ impl MetisView {
         match entry {
             CommandEntry::Command(spec) => match spec.name {
                 "/new" => {
-                    self.new_session(cx);
+                    self.new_session(window, cx);
                 }
                 "/resume" => {
                     self.input.set_content("/resume ");
                     self.command_dismissed = false;
                     self.command_selected = 0;
+                    self.after_field_changed(FieldId::Composer, window, cx);
                     window.focus(&self.focus_handle);
-                }
-                "/demo" => {
-                    let args = parse_command_input(&self.input.content)
-                        .map(|cmd| cmd.args)
-                        .unwrap_or_default();
-                    let next = if args.trim().is_empty() {
-                        self.demo_state.next()
-                    } else {
-                        DemoState::from_cli_arg(&args).unwrap_or_else(|| self.demo_state.next())
-                    };
-                    self.apply_demo_state(next, cx);
                 }
                 _ => {}
             },
             CommandEntry::Session(session) => {
-                self.resume_session(&session, cx);
+                self.resume_session(&session, window, cx);
                 window.focus(&self.focus_handle);
             }
         }
         cx.notify();
+    }
+
+    fn start_demo_echo(&mut self, content: String, cx: &mut Context<Self>) {
+        self.is_new_session = false;
+        let user_id = format!("user-{}", self.next_message_id());
+        self.messages
+            .push(DisplayMessage::user(user_id, content.clone()));
+        let assistant_id = format!("assistant-{}", self.next_message_id());
+        self.messages.push(DisplayMessage {
+            id: assistant_id.clone(),
+            role: MessageRole::Assistant,
+            content: String::new(),
+            sources: Vec::new(),
+            streaming: true,
+        });
+        let generation = self.sim_generation;
+        cx.spawn(async move |weak, cx| {
+            let chunks = vec![
+                "（--demo 开发模式）收到：".to_string(),
+                content.chars().take(80).collect::<String>(),
+                "\n\n这不是真实模型回复；默认启动不启用本地回显。".to_string(),
+            ];
+            for chunk in chunks {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let updated = weak.update(cx, |view, cx| {
+                    if view.sim_generation != generation {
+                        return false;
+                    }
+                    if let Some(message) = view.messages.iter_mut().find(|m| m.id == assistant_id) {
+                        message.content.push_str(&chunk);
+                    }
+                    cx.notify();
+                    true
+                });
+                if !updated.unwrap_or(false) {
+                    return;
+                }
+            }
+            let _ = weak.update(cx, |view, cx| {
+                if let Some(message) = view.messages.iter_mut().find(|m| m.id == assistant_id) {
+                    message.streaming = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn activate_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -893,7 +1692,7 @@ impl MetisView {
             return;
         }
         if self.command_menu_visible() {
-            let entries = command_menu_entries(&self.input.content, &self.fictional_sessions);
+            let entries = self.command_entries();
             if let Some(entry) = entries.get(self.command_selected).cloned() {
                 self.execute_command_entry(entry, window, cx);
                 return;
@@ -903,28 +1702,81 @@ impl MetisView {
         if text.is_empty() {
             return;
         }
-        self.input.set_content("");
-        self.command_dismissed = false;
-        self.command_selected = 0;
-        self.mark_first_char();
-        if self.busy {
-            self.queue.enqueue(text);
+        if self.demo_mode {
+            self.input.set_content("");
+            self.command_dismissed = false;
+            self.command_selected = 0;
+            self.mark_first_char();
+            self.start_demo_echo(text, cx);
             cx.notify();
             return;
         }
-        self.start_user_submission(text, cx);
+        if crate::backend::looks_like_search_request(&text)
+            && !self.mcp_connected()
+            && self.model_ready()
+        {
+            self.set_notice(
+                NoticeLevel::Warning,
+                "联网搜索需要先配置并连接 Magpie MCP（白名单 web_search / web_fetch）。普通聊天仍可直接发送。",
+                Some(NoticeAction::OpenMcpSettings),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(backend) = self.runtime.backend() else {
+            self.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+            cx.notify();
+            return;
+        };
+        match backend.submit_message(text) {
+            Ok(outcome) => {
+                self.input.set_content("");
+                self.command_dismissed = false;
+                self.command_selected = 0;
+                self.selection = None;
+                self.last_loaded_draft.clear();
+                self.mark_first_char();
+                if matches!(outcome, crate::backend::SubmitOutcomeView::Started { .. }) {
+                    self.reading.jump_to_bottom();
+                    self.scroll_handle.scroll_to_bottom();
+                }
+                cx.notify();
+            }
+            Err(SubmitError::Empty) => {}
+            Err(SubmitError::ModelNotConfigured(message)) => {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    message,
+                    Some(NoticeAction::OpenModelSettings),
+                );
+                cx.notify();
+            }
+            Err(SubmitError::Internal(message)) => {
+                self.set_notice(NoticeLevel::Error, message, None);
+                cx.notify();
+            }
+        }
     }
 
     fn commit_queue_edit(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.editing_queue_id.take() {
             let text = self.input.content.trim().to_string();
             if !text.is_empty() {
+                if !self.demo_mode
+                    && !self.session_id.is_empty()
+                    && let Some(backend) = self.runtime.backend()
+                    && let Err(error) = backend.edit_queued(&self.session_id, &id, text.clone())
+                {
+                    self.set_notice(NoticeLevel::Error, error, None);
+                }
                 self.queue.update_edit(&id, &text);
             }
             self.queue.commit_edit(&id);
         }
         let restored = self.composer_before_edit.take().unwrap_or_default();
         self.input.set_content(restored);
+        self.last_loaded_draft = self.input.content.clone();
+        self.save_composer_draft();
         cx.notify();
     }
 
@@ -934,6 +1786,7 @@ impl MetisView {
         }
         let restored = self.composer_before_edit.take().unwrap_or_default();
         self.input.set_content(restored);
+        self.last_loaded_draft = self.input.content.clone();
         cx.notify();
     }
 
@@ -951,15 +1804,27 @@ impl MetisView {
         self.composer_before_edit = Some(self.input.content.clone());
         self.editing_queue_id = Some(id.to_string());
         self.input.set_content(draft);
+        self.active_field = FieldId::Composer;
         window.focus(&self.focus_handle);
         cx.notify();
     }
 
-    // ----- Input callbacks -------------------------------------------------
-
-    pub(crate) fn record_input_bounds(&mut self, bounds: Bounds<Pixels>) {
-        self.input_bounds = Some(bounds);
+    fn delete_queue_item(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.editing_queue_id.as_deref() == Some(id) {
+            self.cancel_queue_edit(cx);
+        }
+        if !self.demo_mode
+            && !self.session_id.is_empty()
+            && let Some(backend) = self.runtime.backend()
+            && let Err(error) = backend.delete_queued(&self.session_id, id)
+        {
+            self.set_notice(NoticeLevel::Error, error, None);
+        }
+        self.queue.remove(id);
+        cx.notify();
     }
+
+    // ----- Input callbacks -------------------------------------------------
 
     fn mark_first_char(&mut self) {
         self.bench.mark_first_char();
@@ -969,97 +1834,42 @@ impl MetisView {
         }
     }
 
-    fn after_input_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.input.clamp_state();
-        let width = input_text_width(window.viewport_size().width);
-        let layout = build_input_layout(window, &self.input, INPUT_PLACEHOLDER, width);
-        self.input.ensure_cursor_visible(&layout);
-        self.input_layout = Some(layout);
-        self.command_selected = 0;
-        cx.notify();
-    }
-
-    fn on_input_mouse_down(
+    fn paste_into_field(
         &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
+        field: FieldId,
+        text: &str,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if event.button != MouseButton::Left {
+        if !self.field_accepts_input(field) {
             return;
         }
-        self.more_menu_open = false;
-        self.plus_menu_open = false;
-        window.focus(&self.focus_handle);
-        let Some(layout) = self.input_layout.clone() else {
-            return;
-        };
-        let byte = byte_offset_for_mouse(
-            &self.input.content,
-            &layout,
-            self.input_bounds,
-            self.input.scroll_offset,
-            event.position,
-        );
-        if event.modifiers.shift {
-            self.input.select_to(byte);
+        let normalized = if field.is_single_line() {
+            text.replace("\r\n", " ").replace(['\r', '\n'], " ")
         } else {
-            self.input.move_to(byte);
-            self.input.is_selecting = true;
-        }
-        cx.notify();
-    }
-
-    fn on_input_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.input.is_selecting || !event.dragging() {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        };
+        if normalized.is_empty() {
             return;
         }
-        let Some(layout) = self.input_layout.clone() else {
-            return;
-        };
-        let byte = byte_offset_for_mouse(
-            &self.input.content,
-            &layout,
-            self.input_bounds,
-            self.input.scroll_offset,
-            event.position,
-        );
-        self.input.select_to(byte);
-        cx.notify();
-    }
-
-    fn on_input_mouse_up(
-        &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.input.is_selecting {
-            self.input.is_selecting = false;
-            cx.notify();
+        {
+            let state = self.state_mut(field);
+            if state.is_composing() {
+                state.marked_range = None;
+            }
+            state.replace_selection(&normalized);
         }
+        if field == FieldId::Composer {
+            self.command_dismissed = false;
+            self.mark_first_char();
+        }
+        self.after_field_changed(field, window, cx);
     }
 
-    fn on_input_scroll(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(layout) = self.input_layout.clone() else {
-            return;
-        };
-        let delta_y = match event.delta {
-            ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
-            ScrollDelta::Lines(lines) => lines.y * 22.0,
-        };
-        self.input.scroll_by(-delta_y, &layout);
-        cx.notify();
+    fn delete_field_selection(&mut self, field: FieldId) -> Option<String> {
+        let text = self.state(field).selected_text().map(|s| s.to_string())?;
+        self.state_mut(field).replace_selection("");
+        Some(text)
     }
 
     fn on_conversation_scroll(
@@ -1076,6 +1886,7 @@ impl MetisView {
                 let distance = f32::from(max.height + offset.y).max(0.0);
                 let before = view.reading;
                 view.reading.on_user_scroll(distance);
+                view.save_current_scroll_anchor();
                 if view.reading != before {
                     cx.notify();
                 }
@@ -1190,130 +2001,130 @@ impl MetisView {
     }
 
     fn copy_current_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.selected_message_text() {
+        let field = self.active_field;
+        if self.field_accepts_input(field)
+            && let Some(text) = self.state(field).selected_text().map(|s| s.to_string())
+        {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             return;
         }
-        if let Some(text) = self.input.selected_text().map(|s| s.to_string()) {
+        if self.temporary_card.is_none()
+            && let Some(text) = self.selected_message_text()
+        {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
     fn cut_input_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.input.selected_text().map(|s| s.to_string()) {
+        let field = self.active_field;
+        if !self.field_accepts_input(field) {
+            return;
+        }
+        if let Some(text) = self.delete_field_selection(field) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.input.replace_selection("");
-            self.after_input_changed(window, cx);
+            if field == FieldId::Composer {
+                self.command_dismissed = false;
+            }
+            self.after_field_changed(field, window, cx);
         }
     }
 
     fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hotkey_capture || self.temporary_card.is_some() {
+        let field = self.active_field;
+        if !self.field_accepts_input(field) {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        if normalized.is_empty() {
-            return;
-        }
-        if self.input.is_composing() {
-            self.input.marked_range = None;
-        }
-        self.input.replace_selection(&normalized);
-        self.command_dismissed = false;
-        self.mark_first_char();
-        self.after_input_changed(window, cx);
+        self.paste_into_field(field, &text, window, cx);
     }
 
     fn handle_navigation_key(
         &mut self,
+        field: FieldId,
         key: &str,
         shift: bool,
         ctrl: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let content = self.input.content.clone();
-        let cursor = self.input.cursor_offset();
-        let target = match key {
-            "left" => {
-                if !shift && !self.input.selected_range.is_empty() {
-                    let start = self.input.selected_range.start;
-                    self.input.move_to(start);
-                    self.after_input_changed(window, cx);
-                    return;
-                }
-                if ctrl {
-                    let before = &content[..cursor];
-                    before
-                        .split_whitespace()
-                        .next_back()
-                        .map(|_| {
-                            let trimmed = before.trim_end();
-                            trimmed
-                                .rfind(char::is_whitespace)
-                                .map(|index| index + 1)
-                                .unwrap_or(0)
-                        })
-                        .unwrap_or(0)
-                } else {
-                    self.input.previous_boundary(cursor)
-                }
-            }
-            "right" => {
-                if !shift && !self.input.selected_range.is_empty() {
-                    let end = self.input.selected_range.end;
-                    self.input.move_to(end);
-                    self.after_input_changed(window, cx);
-                    return;
-                }
-                if ctrl {
-                    let after = &content[cursor..];
-                    let trimmed = after.trim_start();
-                    let skip = after.len() - trimmed.len();
-                    match trimmed.find(char::is_whitespace) {
-                        Some(index) => cursor + skip + index,
-                        None => content.len(),
+        let target = {
+            let state = self.state(field);
+            let content = state.content.clone();
+            let cursor = state.cursor_offset();
+            match key {
+                "left" => {
+                    if !shift && !state.selected_range.is_empty() {
+                        state.selected_range.start
+                    } else if ctrl {
+                        let before = &content[..cursor];
+                        before
+                            .trim_end()
+                            .rfind(char::is_whitespace)
+                            .map(|index| index + 1)
+                            .unwrap_or(0)
+                    } else {
+                        state.previous_boundary(cursor)
                     }
-                } else {
-                    self.input.next_boundary(cursor)
                 }
-            }
-            "home" => {
-                if ctrl {
-                    0
-                } else {
-                    self.input.line_bounds(cursor).0
+                "right" => {
+                    if !shift && !state.selected_range.is_empty() {
+                        state.selected_range.end
+                    } else if ctrl {
+                        let after = &content[cursor..];
+                        let trimmed = after.trim_start();
+                        let skip = after.len() - trimmed.len();
+                        match trimmed.find(char::is_whitespace) {
+                            Some(index) => cursor + skip + index,
+                            None => content.len(),
+                        }
+                    } else {
+                        state.next_boundary(cursor)
+                    }
                 }
-            }
-            "end" => {
-                if ctrl {
-                    content.len()
-                } else {
-                    self.input.line_bounds(cursor).1
+                "home" => {
+                    if ctrl {
+                        0
+                    } else {
+                        state.line_bounds(cursor).0
+                    }
                 }
+                "end" => {
+                    if ctrl {
+                        content.len()
+                    } else {
+                        state.line_bounds(cursor).1
+                    }
+                }
+                "up" | "down" => {
+                    let down = key == "down";
+                    if field.is_single_line() {
+                        if down { content.len() } else { 0 }
+                    } else {
+                        let Some(layout) = self.layout_for(field) else {
+                            return;
+                        };
+                        let cursor_display =
+                            display_byte_for_content(&state.content, cursor, layout.masked);
+                        let target_display = layout
+                            .layout
+                            .byte_on_adjacent_line(cursor_display, down)
+                            .unwrap_or(cursor_display);
+                        content_byte_for_display(&state.content, target_display, layout.masked)
+                    }
+                }
+                _ => return,
             }
-            "up" | "down" => {
-                let Some(layout) = self.input_layout.clone() else {
-                    return;
-                };
-                let down = key == "down";
-                layout
-                    .layout
-                    .byte_on_adjacent_line(cursor, down)
-                    .unwrap_or(cursor)
-            }
-            _ => return,
         };
+        let state = self.state_mut(field);
         if shift {
-            self.input.select_to(target);
+            state.select_to(target);
         } else {
-            self.input.move_to(target);
+            state.move_to(target);
         }
-        self.input.is_selecting = false;
-        self.after_input_changed(window, cx);
+        state.is_selecting = false;
+        self.after_field_changed(field, window, cx);
     }
 
     fn try_capture_hotkey(
@@ -1364,8 +2175,31 @@ impl MetisView {
                 .set_tooltip(&format!("Metis · 快捷键 {}", self.settings.hotkey));
         }
         let _ = self.settings.save(&self.paths);
+        if !self.demo_mode
+            && let Some(backend) = self.runtime.backend()
+            && let Err(error) = backend.save_hotkey_config(&self.settings.hotkey, Vec::new())
+        {
+            self.settings_error = Some(format!("保存快捷键到统一配置失败：{error}"));
+        }
         cx.notify();
         status
+    }
+
+    fn close_temporary_card(&mut self) {
+        if self.temporary_card == Some(TemporaryCard::Translate) && self.translation.running {
+            if let Some(backend) = self.runtime.backend() {
+                backend.cancel_translation();
+            }
+            self.translation.running = false;
+        }
+        self.temporary_card = None;
+        self.hotkey_capture = false;
+        self.hotkey_capture_error = None;
+        self.settings_error = None;
+        self.settings_info = None;
+        if !self.demo_mode {
+            self.active_field = FieldId::Composer;
+        }
     }
 
     fn cycle_demo_state(&mut self, cx: &mut Context<Self>) {
@@ -1400,13 +2234,21 @@ impl MetisView {
         let shift = modifiers.shift;
         let alt = modifiers.alt;
         let platform = modifiers.platform;
+        let field = self.active_field;
+        let editable = self.field_accepts_input(field);
         let now = Instant::now();
-        let composing = self.input.is_composing();
-        let guard = self.input.commit_guard.is_active(now);
+        let (composing, guard) = if editable {
+            let state = self.state(field);
+            (state.is_composing(), state.commit_guard.is_active(now))
+        } else {
+            (false, false)
+        };
 
-        if ctrl && shift && !alt && !platform && key.eq_ignore_ascii_case("d") {
+        if self.demo_mode && ctrl && shift && !alt && !platform && key.eq_ignore_ascii_case("d") {
             cx.stop_propagation();
-            self.cycle_demo_state(cx);
+            if self.temporary_card.is_none() {
+                self.cycle_demo_state(cx);
+            }
             return;
         }
 
@@ -1415,12 +2257,17 @@ impl MetisView {
             if event.is_held {
                 return;
             }
+            if self.confirm_clear_history {
+                self.confirm_clear_history = false;
+                cx.notify();
+                return;
+            }
             let outcome = resolve_esc(EscContext {
-                ime_composing: composing,
+                ime_composing: self.state(self.active_field).is_composing(),
                 command_menu_open: self.command_menu_visible(),
                 temporary_card_open: self.temporary_card.is_some()
                     || self.editing_queue_id.is_some(),
-                ime_commit_guard: guard,
+                ime_commit_guard: editable && guard,
             });
             match outcome {
                 EscOutcome::ImeConsumed => {}
@@ -1432,7 +2279,7 @@ impl MetisView {
                     if self.editing_queue_id.is_some() {
                         self.cancel_queue_edit(cx);
                     } else {
-                        self.temporary_card = None;
+                        self.close_temporary_card();
                     }
                     cx.notify();
                 }
@@ -1443,8 +2290,8 @@ impl MetisView {
             return;
         }
 
-        if self.temporary_card.is_some() {
-            if key == "enter" {
+        if !editable {
+            if self.temporary_card.is_some() && key == "enter" {
                 cx.stop_propagation();
             }
             return;
@@ -1470,8 +2317,8 @@ impl MetisView {
                 "a" => {
                     cx.stop_propagation();
                     if !composing {
-                        self.input.select_all();
-                        self.after_input_changed(window, cx);
+                        self.state_mut(field).select_all();
+                        self.after_field_changed(field, window, cx);
                     }
                     return;
                 }
@@ -1484,6 +2331,16 @@ impl MetisView {
             if event.is_held {
                 return;
             }
+            if field != FieldId::Composer {
+                if composing || guard {
+                    return;
+                }
+                if field.multiline() {
+                    self.state_mut(field).replace_selection("\n");
+                    self.after_field_changed(field, window, cx);
+                }
+                return;
+            }
             let action = resolve_enter(composing, guard, shift, ctrl, self.busy);
             match action {
                 EnterAction::ImeConsumed => {}
@@ -1492,9 +2349,9 @@ impl MetisView {
                     if self.editing_queue_id.is_none() {
                         self.command_dismissed = false;
                     }
-                    self.after_input_changed(window, cx);
+                    self.after_field_changed(FieldId::Composer, window, cx);
                 }
-                EnterAction::Steer => self.handle_steer(cx),
+                EnterAction::Steer => self.handle_steer(window, cx),
                 EnterAction::Send | EnterAction::Queue => self.activate_send(window, cx),
             }
             return;
@@ -1504,9 +2361,12 @@ impl MetisView {
             return;
         }
 
-        if self.command_menu_visible() && (key == "up" || key == "down") {
+        if field == FieldId::Composer
+            && self.command_menu_visible()
+            && (key == "up" || key == "down")
+        {
             cx.stop_propagation();
-            let len = command_menu_entries(&self.input.content, &self.fictional_sessions).len();
+            let len = self.command_entries().len();
             if len > 0 {
                 self.command_selected = if key == "down" {
                     (self.command_selected + 1) % len
@@ -1521,19 +2381,23 @@ impl MetisView {
         match key {
             "backspace" => {
                 cx.stop_propagation();
-                self.input.backspace();
-                self.command_dismissed = false;
-                self.after_input_changed(window, cx);
+                self.state_mut(field).backspace();
+                if field == FieldId::Composer {
+                    self.command_dismissed = false;
+                }
+                self.after_field_changed(field, window, cx);
             }
             "delete" => {
                 cx.stop_propagation();
-                self.input.delete_forward();
-                self.command_dismissed = false;
-                self.after_input_changed(window, cx);
+                self.state_mut(field).delete_forward();
+                if field == FieldId::Composer {
+                    self.command_dismissed = false;
+                }
+                self.after_field_changed(field, window, cx);
             }
             "left" | "right" | "home" | "end" | "up" | "down" => {
                 cx.stop_propagation();
-                self.handle_navigation_key(key, shift, ctrl, window, cx);
+                self.handle_navigation_key(field, key, shift, ctrl, window, cx);
             }
             "tab" => {
                 cx.stop_propagation();
@@ -1762,12 +2626,34 @@ impl MetisView {
                       _event: &ClickEvent,
                       window: &mut Window,
                       cx: &mut Context<MetisView>| {
-                    // Never overwrite an existing draft; suggestions only fill
-                    // an empty composer and never auto-send.
-                    if this.input.content.is_empty() {
-                        this.input.set_content(suggestion);
-                        this.command_dismissed = false;
-                        this.command_selected = 0;
+                    match suggestion {
+                        "翻译文本" => {
+                            this.open_translate_card();
+                        }
+                        "联网搜索" => {
+                            if this.mcp_connected() {
+                                if this.input.content.is_empty() {
+                                    this.input.set_content("请联网搜索：");
+                                    this.command_dismissed = false;
+                                    this.command_selected = 0;
+                                }
+                            } else {
+                                this.set_notice(
+                                    NoticeLevel::Warning,
+                                    "联网搜索工具未连接：请先在设置 → MCP 中配置 Magpie Endpoint（白名单 web_search, web_fetch）并保存。",
+                                    Some(NoticeAction::OpenMcpSettings),
+                                );
+                            }
+                        }
+                        _ => {
+                            // Never overwrite an existing draft; suggestions only fill
+                            // an empty composer and never auto-send.
+                            if this.input.content.is_empty() {
+                                this.input.set_content(suggestion);
+                                this.command_dismissed = false;
+                                this.command_selected = 0;
+                            }
+                        }
                     }
                     window.focus(&this.focus_handle);
                     cx.notify();
@@ -2012,7 +2898,7 @@ impl MetisView {
                     .text_size(px(11.0))
                     .font_family(UI_FONT)
                     .text_color(text_muted())
-                    .child("来源（Phase 1A 本地示例，点击用默认浏览器打开）"),
+                    .child("来源（点击用默认浏览器打开）"),
             )
             .children(rows)
             .into_any_element()
@@ -2022,6 +2908,10 @@ impl MetisView {
         if self.queue.is_empty() {
             return None;
         }
+        let queue_paused = self
+            .current_session()
+            .map(|session| session.queue_paused)
+            .unwrap_or(false);
         let mut rows: Vec<AnyElement> = Vec::new();
         for item in self.queue.items() {
             let id = item.id.clone();
@@ -2040,11 +2930,7 @@ impl MetisView {
                       _event: &ClickEvent,
                       _window: &mut Window,
                       cx: &mut Context<MetisView>| {
-                    if this.editing_queue_id.as_deref() == Some(delete_id.as_str()) {
-                        this.cancel_queue_edit(cx);
-                    }
-                    this.queue.remove(&delete_id);
-                    cx.notify();
+                    this.delete_queue_item(&delete_id, cx);
                 },
             );
             let editing = item.editing;
@@ -2116,6 +3002,68 @@ impl MetisView {
                     .into_any_element(),
             );
         }
+        let resume_listener = cx.listener(
+            |this: &mut MetisView,
+             _event: &ClickEvent,
+             _window: &mut Window,
+             cx: &mut Context<MetisView>| {
+                let result = if this.demo_mode {
+                    Ok(())
+                } else if !this.session_id.is_empty()
+                    && let Some(backend) = this.runtime.backend()
+                {
+                    backend.resume_queue(&this.session_id)
+                } else {
+                    Err("后台运行时未启动".to_string())
+                };
+                if let Err(error) = result {
+                    this.set_notice(NoticeLevel::Error, error, None);
+                }
+                cx.notify();
+            },
+        );
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(if queue_paused {
+                        warning()
+                    } else {
+                        text_muted()
+                    })
+                    .child(format!(
+                        "待发送（{}）{}",
+                        self.queue.items().len(),
+                        if queue_paused {
+                            " · 队列已暂停"
+                        } else {
+                            ""
+                        }
+                    )),
+            );
+        if queue_paused {
+            header = header.child(
+                div()
+                    .id("queue-resume")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(accent_soft())
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(accent())
+                    .hover(|style| style.bg(surface_hover()))
+                    .cursor_pointer()
+                    .on_click(resume_listener)
+                    .child("继续队列"),
+            );
+        }
         Some(
             div()
                 .flex()
@@ -2124,13 +3072,7 @@ impl MetisView {
                 .w_full()
                 .px(px(OUTER_PADDING))
                 .pb(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_muted())
-                        .child(format!("待发送（{}）", self.queue.items().len())),
-                )
+                .child(header)
                 .children(rows)
                 .into_any_element(),
         )
@@ -2140,7 +3082,7 @@ impl MetisView {
         if !self.command_menu_visible() {
             return None;
         }
-        let entries = command_menu_entries(&self.input.content, &self.fictional_sessions);
+        let entries = self.command_entries();
         if entries.is_empty() {
             return None;
         }
@@ -2153,11 +3095,7 @@ impl MetisView {
                       _event: &ClickEvent,
                       window: &mut Window,
                       cx: &mut Context<MetisView>| {
-                    if let Some(entry) =
-                        command_menu_entries(&this.input.content, &this.fictional_sessions)
-                            .into_iter()
-                            .nth(index)
-                    {
+                    if let Some(entry) = this.command_entries().into_iter().nth(index) {
                         this.execute_command_entry(entry, window, cx);
                     }
                 },
@@ -2274,41 +3212,70 @@ impl MetisView {
     }
 
     fn render_composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let composer_width = self.composer_text_width(window.viewport_size().width);
         let layout = self.input_layout.clone().unwrap_or_else(|| {
-            build_input_layout(
-                window,
-                &self.input,
-                INPUT_PLACEHOLDER,
-                input_text_width(window.viewport_size().width),
-            )
+            build_input_layout(window, &self.input, INPUT_PLACEHOLDER, composer_width)
         });
         let visible_height = layout.visible_height;
-        let focused = self.focus_handle.is_focused(window);
+        let focused =
+            self.active_field == FieldId::Composer && self.focus_handle.is_focused(window);
         let multi_line = f32::from(visible_height) > 28.0;
-        let input_element = InputElement {
-            view: cx.entity(),
-            focus_handle: self.focus_handle.clone(),
-            layout,
-            content: self.input.content.clone().into(),
-            selected_range: self.input.selected_range.clone(),
-            cursor: self.input.cursor_offset(),
-            scroll_offset: self.input.scroll_offset,
-            is_placeholder: self.input.content.is_empty(),
-            focused,
-        };
+        let input_element = self.input_element_for(FieldId::Composer, window, cx);
 
         let input_wrap = div()
             .id("composer-input")
             .flex_none()
-            .w(px(f32::from(input_text_width(
-                window.viewport_size().width,
-            ))))
+            .w(composer_width)
             .cursor_text()
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_input_mouse_down))
-            .on_mouse_move(cx.listener(Self::on_input_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_input_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_input_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::on_input_scroll))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(
+                    |this: &mut MetisView,
+                     event: &MouseDownEvent,
+                     window: &mut Window,
+                     cx: &mut Context<MetisView>| {
+                        this.on_field_mouse_down(FieldId::Composer, event, window, cx);
+                    },
+                ),
+            )
+            .on_mouse_move(cx.listener(
+                |this: &mut MetisView,
+                 event: &MouseMoveEvent,
+                 window: &mut Window,
+                 cx: &mut Context<MetisView>| {
+                    this.on_field_mouse_move(FieldId::Composer, event, window, cx);
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(
+                    |this: &mut MetisView,
+                     event: &MouseUpEvent,
+                     window: &mut Window,
+                     cx: &mut Context<MetisView>| {
+                        this.on_field_mouse_up(FieldId::Composer, event, window, cx);
+                    },
+                ),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(
+                    |this: &mut MetisView,
+                     event: &MouseUpEvent,
+                     window: &mut Window,
+                     cx: &mut Context<MetisView>| {
+                        this.on_field_mouse_up(FieldId::Composer, event, window, cx);
+                    },
+                ),
+            )
+            .on_scroll_wheel(cx.listener(
+                |this: &mut MetisView,
+                 event: &ScrollWheelEvent,
+                 _window: &mut Window,
+                 cx: &mut Context<MetisView>| {
+                    this.on_field_scroll(FieldId::Composer, event, cx);
+                },
+            ))
             .child(input_element);
 
         let plus_button = div()
@@ -2327,7 +3294,7 @@ impl MetisView {
             .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
             .active(|style| style.opacity(0.8))
             .cursor_pointer()
-            .tooltip(tooltip("更多输入方式（独立翻译占位）"))
+            .tooltip(tooltip("更多输入方式（独立翻译）"))
             .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
                 this.more_menu_open = false;
                 this.plus_menu_open = !this.plus_menu_open;
@@ -2335,10 +3302,12 @@ impl MetisView {
             }))
             .child("+");
 
-        let model_name = if self.settings.model_name.trim().is_empty() {
-            PLACEHOLDER_MODEL_NAME.to_string()
+        let model = self.snapshot.model.clone();
+        let model_ready = self.model_ready();
+        let model_label = if model_ready && !model.model_name.trim().is_empty() {
+            model.model_name.clone()
         } else {
-            self.settings.model_name.clone()
+            "配置模型".to_string()
         };
         let model_button = div()
             .id("composer-model")
@@ -2352,17 +3321,23 @@ impl MetisView {
             .justify_center()
             .text_size(px(11.0))
             .font_family(UI_FONT)
-            .text_color(text_secondary())
+            .when(model_ready, |el| el.text_color(text_secondary()))
+            .when(!model_ready, |el| el.bg(accent_soft()).text_color(accent()))
             .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
             .cursor_pointer()
-            .tooltip(tooltip("模型设置（Phase 1A 为本地回显占位）"))
-            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                this.more_menu_open = false;
-                this.plus_menu_open = false;
-                this.temporary_card = Some(TemporaryCard::Settings);
-                cx.notify();
+            .tooltip(tooltip(if model_ready {
+                "模型设置"
+            } else {
+                "尚未配置模型：点击配置 Base URL、模型名称与 API Key"
             }))
-            .child(div().min_w(px(0.0)).truncate().child(model_name));
+            .on_click(cx.listener(
+                |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                    this.open_settings_tab(SettingsTab::Model);
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                },
+            ))
+            .child(div().min_w(px(0.0)).truncate().child(model_label));
 
         let has_text = !self.input.content.trim().is_empty();
         let editing_queue = self.editing_queue_id.is_some();
@@ -2392,15 +3367,51 @@ impl MetisView {
                     "发送（Enter）"
                 }))
             })
-            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
-                if this.editing_queue_id.is_some()
-                    || !this.input.content.trim().is_empty()
-                    || this.command_menu_visible()
-                {
-                    this.activate_send(window, cx);
-                }
-            }))
+            .on_click(cx.listener(
+                |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                    if this.editing_queue_id.is_some()
+                        || !this.input.content.trim().is_empty()
+                        || this.command_menu_visible()
+                    {
+                        this.activate_send(window, cx);
+                    }
+                },
+            ))
             .child(if editing_queue { "✓" } else { "↑" });
+
+        let stop_button = if self.busy {
+            Some(
+                div()
+                    .id("composer-stop")
+                    .flex_none()
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(danger().opacity(0.16))
+                    .border_1()
+                    .border_color(danger().opacity(0.45))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(danger())
+                    .hover(|style| style.bg(danger().opacity(0.28)))
+                    .cursor_pointer()
+                    .tooltip(tooltip("停止当前生成（已生成内容会保留）"))
+                    .on_click(cx.listener(
+                        |this,
+                         _event: &ClickEvent,
+                         _window: &mut Window,
+                         cx: &mut Context<MetisView>| {
+                            this.stop_active_run(cx);
+                        },
+                    ))
+                    .child("停止"),
+            )
+        } else {
+            None
+        };
 
         let capsule = div()
             .flex()
@@ -2418,6 +3429,7 @@ impl MetisView {
             .child(plus_button)
             .child(input_wrap)
             .child(model_button)
+            .children(stop_button)
             .child(send_button);
 
         let edit_hint = if self.editing_queue_id.is_some() {
@@ -2447,34 +3459,170 @@ impl MetisView {
             .into_any_element()
     }
 
-    fn render_tool_status(&self) -> Option<AnyElement> {
-        let status = self.tool_status.as_ref()?;
+    fn render_tool_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tool_calls = self
+            .current_session()
+            .map(|session| session.tool_calls.clone())
+            .unwrap_or_default();
+        if tool_calls.is_empty() && !self.busy {
+            return None;
+        }
+        let mut children: Vec<AnyElement> = Vec::new();
+        if tool_calls.is_empty() {
+            let text = if self.demo_mode {
+                self.tool_status
+                    .clone()
+                    .unwrap_or_else(|| "正在生成…".to_string())
+            } else {
+                "正在等待模型 / 工具…".to_string()
+            };
+            children.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(accent()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_secondary())
+                            .child(text),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            let total = tool_calls.len();
+            let completed = tool_calls
+                .iter()
+                .filter(|call| call.phase == ToolPhase::Completed)
+                .count();
+            let latest = tool_calls.last();
+            let expanded = self.tool_steps_expanded;
+            let header_listener = cx.listener(
+                |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                    this.tool_steps_expanded = !this.tool_steps_expanded;
+                    cx.notify();
+                },
+            );
+            let latest_summary = latest
+                .map(|call| {
+                    format!(
+                        "{} {} · {}",
+                        call.server_name,
+                        call.tool_name,
+                        tool_phase_label(call.phase)
+                    )
+                })
+                .unwrap_or_default();
+            children.push(
+                div()
+                    .id("tool-steps-toggle")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .w_full()
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .on_click(header_listener)
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(if self.busy { accent() } else { text_muted() }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_secondary())
+                            .child(format!(
+                                "工具步骤 · {completed}/{total} 完成 · {latest_summary}"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_muted())
+                            .child(if expanded { "收起 ▾" } else { "展开 ▸" }),
+                    )
+                    .into_any_element(),
+            );
+            if expanded {
+                let mut rows: Vec<AnyElement> = Vec::new();
+                for call in tool_calls.iter().rev().take(8) {
+                    let elapsed_ms = (call.updated_at - call.created_at)
+                        .num_milliseconds()
+                        .max(0);
+                    let mut detail = format!(
+                        "{} / {} · {} · 耗时 {} ms · {}",
+                        call.server_name,
+                        call.tool_name,
+                        tool_phase_label(call.phase),
+                        elapsed_ms,
+                        if call.verifiable {
+                            "可核验"
+                        } else {
+                            "不可核验"
+                        }
+                    );
+                    if let Some(summary) = call.summary.as_deref() {
+                        detail.push_str(" · ");
+                        detail.push_str(summary);
+                    }
+                    if let Some(error) = call.error.as_deref() {
+                        detail.push_str(" · 错误：");
+                        detail.push_str(error);
+                    }
+                    let failed = matches!(
+                        call.phase,
+                        ToolPhase::Failed | ToolPhase::Denied | ToolPhase::Unknown
+                    );
+                    rows.push(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(surface())
+                            .text_size(px(11.0))
+                            .font_family(MONO_FONT)
+                            .text_color(if failed { danger() } else { text_secondary() })
+                            .child(detail)
+                            .into_any_element(),
+                    );
+                }
+                children.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .w_full()
+                        .children(rows)
+                        .into_any_element(),
+                );
+            }
+        }
         Some(
             div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
+                .flex_col()
+                .gap(px(4.0))
                 .w_full()
                 .px(px(OUTER_PADDING))
                 .pb(px(6.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(if self.busy { accent() } else { text_muted() }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_secondary())
-                        .child(status.clone()),
-                )
+                .children(children)
                 .into_any_element(),
         )
     }
@@ -2522,14 +3670,14 @@ impl MetisView {
         };
 
         let next_demo = self.demo_state.next();
-        let rows = vec![
+        let mut rows = vec![
             item(
                 "new",
                 "新建".to_string(),
                 Some("/new"),
-                Box::new(|this, _window, cx| {
+                Box::new(|this, window, cx| {
                     this.more_menu_open = false;
-                    this.new_session(cx);
+                    this.new_session(window, cx);
                 }),
             ),
             item(
@@ -2553,16 +3701,36 @@ impl MetisView {
                 }),
             ),
             item(
-                "hotkey",
-                "快捷键设置".to_string(),
+                "settings",
+                "设置…".to_string(),
                 None,
                 Box::new(|this, _window, cx| {
-                    this.more_menu_open = false;
-                    this.temporary_card = Some(TemporaryCard::Settings);
+                    this.open_settings_tab(SettingsTab::Model);
                     cx.notify();
                 }),
             ),
             item(
+                "hotkey",
+                "快捷键设置".to_string(),
+                None,
+                Box::new(|this, _window, cx| {
+                    this.open_settings_tab(SettingsTab::Hotkey);
+                    cx.notify();
+                }),
+            ),
+            item(
+                "clear-history",
+                "清除本地历史".to_string(),
+                None,
+                Box::new(|this, _window, cx| {
+                    this.more_menu_open = false;
+                    this.confirm_clear_history = true;
+                    cx.notify();
+                }),
+            ),
+        ];
+        if self.demo_mode {
+            rows.push(item(
                 "demo",
                 format!("四态演示切换（{}）", self.demo_state.label()),
                 Some("Ctrl+Shift+D"),
@@ -2570,8 +3738,8 @@ impl MetisView {
                     this.more_menu_open = false;
                     this.apply_demo_state(next_demo, cx);
                 }),
-            ),
-        ];
+            ));
+        }
 
         let quit_listener = cx.listener(|this, _event: &ClickEvent, window, cx| {
             this.more_menu_open = false;
@@ -2622,11 +3790,13 @@ impl MetisView {
     }
 
     fn render_plus_menu(&self, composer_height: f32, cx: &mut Context<Self>) -> AnyElement {
-        let listener = cx.listener(|this, _event: &ClickEvent, _window, cx| {
-            this.plus_menu_open = false;
-            this.temporary_card = Some(TemporaryCard::Translate);
-            cx.notify();
-        });
+        let listener = cx.listener(
+            |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                this.open_translate_card();
+                window.focus(&this.focus_handle);
+                cx.notify();
+            },
+        );
         div()
             .id("plus-menu")
             .absolute()
@@ -2670,26 +3840,143 @@ impl MetisView {
                             .text_size(px(11.0))
                             .font_family(UI_FONT)
                             .text_color(text_muted())
-                            .child("占位入口，后续阶段接入翻译能力"),
+                            .child("不使用主会话历史与 MCP，结果需手动加入对话"),
                     ),
             )
             .into_any_element()
     }
 
-    fn render_temporary_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let card = self.temporary_card?;
-        let close_listener = cx.listener(|this, _event: &ClickEvent, _window, cx| {
-            this.temporary_card = None;
-            this.hotkey_capture = false;
-            this.hotkey_capture_error = None;
-            cx.notify();
-        });
+    fn model_settings_input(&self, clear_api_key: bool) -> ModelSettingsInput {
+        ModelSettingsInput {
+            endpoint: self.state(FieldId::ModelBaseUrl).content.trim().to_string(),
+            model_name: self.state(FieldId::ModelName).content.trim().to_string(),
+            api_key: self.state(FieldId::ModelApiKey).content.trim().to_string(),
+            clear_api_key,
+        }
+    }
 
-        let body: AnyElement = match card {
-            TemporaryCard::Translate => div()
+    fn mcp_settings_input(&self, clear_token: bool) -> McpSettingsInput {
+        McpSettingsInput {
+            enabled: self.mcp_enabled_input,
+            server_name: self
+                .state(FieldId::McpServerName)
+                .content
+                .trim()
+                .to_string(),
+            endpoint: self.state(FieldId::McpEndpoint).content.trim().to_string(),
+            bearer_token: self.state(FieldId::McpToken).content.trim().to_string(),
+            clear_token,
+            allowed_tools: self.state(FieldId::McpAllowedTools).content.clone(),
+        }
+    }
+
+    fn settings_field(
+        &mut self,
+        field: FieldId,
+        label: &str,
+        hint: Option<&str>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut column = div().flex().flex_col().gap(px(4.0)).w_full().child(
+            div()
+                .text_size(px(11.0))
+                .font_family(UI_FONT)
+                .text_color(text_secondary())
+                .child(label.to_string()),
+        );
+        if let Some(hint) = hint {
+            column = column.child(
+                div()
+                    .text_size(px(10.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_muted())
+                    .child(hint.to_string()),
+            );
+        }
+        column
+            .child(self.render_field(field, window, cx))
+            .into_any_element()
+    }
+
+    fn action_button(
+        id: &'static str,
+        label: &str,
+        enabled: bool,
+        primary: bool,
+        cx: &mut Context<Self>,
+        action: impl Fn(&mut MetisView, &mut Window, &mut Context<MetisView>) + 'static,
+    ) -> AnyElement {
+        let mut button = div()
+            .id(id)
+            .flex_none()
+            .px(px(11.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(if primary && enabled {
+                accent_border()
+            } else {
+                divider()
+            })
+            .bg(if primary && enabled {
+                accent()
+            } else {
+                surface_raised()
+            })
+            .text_size(px(12.0))
+            .font_family(UI_FONT)
+            .text_color(if primary && enabled {
+                bg_top()
+            } else if enabled {
+                text_primary()
+            } else {
+                text_muted()
+            })
+            .when(enabled, |el| {
+                el.hover(|style| style.opacity(0.85)).cursor_pointer()
+            });
+        if enabled {
+            button = button.on_click(cx.listener(
+                move |this,
+                      _event: &ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<MetisView>| {
+                    action(this, window, cx);
+                },
+            ));
+        }
+        button.child(label.to_string()).into_any_element()
+    }
+
+    fn format_elapsed(ms: u64) -> String {
+        if ms >= 1000 {
+            format!("{:.2} s", ms as f64 / 1000.0)
+        } else {
+            format!("{ms} ms")
+        }
+    }
+
+    // ----- Independent translation card -----------------------------------
+
+    fn render_translate_card_body(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let running = self.translation.running;
+        let output = self.translation.output.clone();
+        let error = self.translation.error.clone();
+        let committed = self.translation.committed;
+        let has_output = !output.trim().is_empty();
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            div()
                 .flex()
-                .flex_col()
-                .gap(px(10.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
                 .child(
                     div()
                         .text_size(px(15.0))
@@ -2697,332 +3984,1456 @@ impl MetisView {
                         .text_color(text_primary())
                         .child("独立翻译"),
                 )
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .text_size(px(11.0))
+                .font_family(UI_FONT)
+                .text_color(text_muted())
+                .child("不携带主会话历史、不调用 MCP 工具、不写入本地历史；只有点击“加入当前对话”才会写入当前会话。")
+                .into_any_element(),
+        );
+        children.push(self.settings_field(
+            FieldId::TranslateInput,
+            "待翻译文本",
+            Some("Ctrl+Enter 开始翻译 · Esc 关闭"),
+            window,
+            cx,
+        ));
+
+        let translate_button = if running {
+            Self::action_button(
+                "translate-stop",
+                "停止",
+                true,
+                false,
+                cx,
+                |this, _window, cx| {
+                    if let Some(backend) = this.runtime.backend() {
+                        backend.cancel_translation();
+                    }
+                    this.translation.running = false;
+                    cx.notify();
+                },
+            )
+        } else {
+            Self::action_button(
+                "translate-start",
+                "翻译",
+                true,
+                true,
+                cx,
+                |this, _window, cx| {
+                    let source = this
+                        .state(FieldId::TranslateInput)
+                        .content
+                        .trim()
+                        .to_string();
+                    if source.is_empty() {
+                        this.translation.error = Some("请输入要翻译的文本".to_string());
+                        cx.notify();
+                        return;
+                    }
+                    let result = match this.runtime.backend() {
+                        Some(backend) => backend.start_translation(source.clone()),
+                        None => Err("后台运行时未启动".to_string()),
+                    };
+                    match result {
+                        Ok(()) => {
+                            this.translation = TranslationUi {
+                                id: None,
+                                source,
+                                output: String::new(),
+                                running: true,
+                                error: None,
+                                committed: false,
+                            };
+                        }
+                        Err(error) => {
+                            this.translation.error = Some(error);
+                            this.translation.running = false;
+                        }
+                    }
+                    cx.notify();
+                },
+            )
+        };
+        let copy_button = Self::action_button(
+            "translate-copy",
+            "复制译文",
+            has_output && !running,
+            false,
+            cx,
+            |this, _window, cx| {
+                let output = this.translation.output.clone();
+                cx.write_to_clipboard(ClipboardItem::new_string(output));
+                this.settings_info = Some("译文已复制".to_string());
+                cx.notify();
+            },
+        );
+        let clear_button = Self::action_button(
+            "translate-clear",
+            "清空",
+            true,
+            false,
+            cx,
+            |this, window, cx| {
+                if this.translation.running
+                    && let Some(backend) = this.runtime.backend()
+                {
+                    backend.cancel_translation();
+                }
+                this.translation.reset();
+                this.set_field_text(FieldId::TranslateInput, "");
+                this.after_field_changed(FieldId::TranslateInput, window, cx);
+            },
+        );
+        let commit_enabled = has_output && !running && !committed;
+        let commit_button = Self::action_button(
+            "translate-commit",
+            "加入当前对话",
+            commit_enabled,
+            true,
+            cx,
+            |this, _window, cx| {
+                let source = this.translation.source.clone();
+                let output = this.translation.output.clone();
+                let result = match this.runtime.backend() {
+                    Some(backend) => backend.commit_translation(source, output),
+                    None => Err("后台运行时未启动".to_string()),
+                };
+                match result {
+                    Ok(_) => {
+                        this.translation.committed = true;
+                        this.translation.error = None;
+                        this.set_notice(NoticeLevel::Info, "译文已加入当前对话", None);
+                        this.close_temporary_card();
+                    }
+                    Err(error) => {
+                        this.translation.error = Some(error);
+                    }
+                }
+                cx.notify();
+            },
+        );
+        children.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(translate_button)
+                .child(copy_button)
+                .child(clear_button)
+                .child(div().flex_1())
+                .child(commit_button)
+                .into_any_element(),
+        );
+
+        if running && output.is_empty() {
+            children.push(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(surface())
+                    .text_size(px(12.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_secondary())
+                    .child("翻译中…")
+                    .into_any_element(),
+            );
+        } else if has_output || error.is_some() {
+            let mut output_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(surface())
+                .border_1()
+                .border_color(divider());
+            if has_output {
+                output_box = output_box.child(
+                    div()
+                        .w_full()
+                        .text_size(px(13.0))
+                        .font_family(UI_FONT)
+                        .text_color(text_primary())
+                        .child(output),
+                );
+            }
+            if let Some(error) = error {
+                output_box = output_box.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.0))
+                        .font_family(UI_FONT)
+                        .text_color(danger())
+                        .child(error),
+                );
+            }
+            children.push(output_box.into_any_element());
+        }
+        if committed {
+            children.push(
+                div()
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(accent())
+                    .child("译文已加入当前对话")
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .children(children)
+            .into_any_element()
+    }
+
+    // ----- Unified settings card ------------------------------------------
+
+    fn render_settings_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut tabs: Vec<AnyElement> = Vec::new();
+        for tab in [SettingsTab::Model, SettingsTab::Mcp, SettingsTab::Hotkey] {
+            let selected = self.settings_tab == tab;
+            let listener = cx.listener(
+                move |this: &mut MetisView,
+                      _event: &ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<MetisView>| {
+                    this.settings_tab = tab;
+                    this.settings_error = None;
+                    this.settings_info = None;
+                    this.active_field = match tab {
+                        SettingsTab::Model => FieldId::ModelBaseUrl,
+                        SettingsTab::Mcp => FieldId::McpEndpoint,
+                        SettingsTab::Hotkey => FieldId::Composer,
+                    };
+                    if !this.settings_dirty {
+                        this.sync_settings_fields_from_snapshot();
+                    }
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                },
+            );
+            tabs.push(
+                div()
+                    .id(SharedString::from(format!("settings-tab-{}", tab.label())))
+                    .flex_none()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(if selected { accent_soft() } else { surface() })
+                    .border_1()
+                    .border_color(if selected { accent_border() } else { divider() })
+                    .text_size(px(12.0))
+                    .font_family(UI_FONT)
+                    .text_color(if selected { accent() } else { text_secondary() })
+                    .hover(|style| style.bg(surface_hover()))
+                    .cursor_pointer()
+                    .on_click(listener)
+                    .child(tab.label())
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_primary())
+                    .child("设置"),
+            )
+            .child(div().flex().flex_row().gap(px(4.0)).children(tabs))
+            .into_any_element()
+    }
+
+    fn render_model_settings(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut children: Vec<AnyElement> = Vec::new();
+        let model = self.snapshot.model.clone();
+        if self.model_ready() {
+            children.push(
+                div()
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(accent())
+                    .child(format!(
+                        "当前生效：{} @ {}",
+                        model.model_name, model.base_url
+                    ))
+                    .into_any_element(),
+            );
+        } else {
+            children.push(
+                div()
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(warning())
+                    .child("尚未完成模型配置：请填写 Base URL、模型名称与 API Key 后保存。")
+                    .into_any_element(),
+            );
+        }
+        children.push(self.settings_field(
+            FieldId::ModelBaseUrl,
+            "Base URL",
+            Some("OpenAI 兼容接口地址，例如 https://api.openai.com/v1"),
+            window,
+            cx,
+        ));
+        children.push(self.settings_field(
+            FieldId::ModelName,
+            "模型名称",
+            Some("自由填写模型 ID，例如 gpt-4o-mini"),
+            window,
+            cx,
+        ));
+        children.push(self.settings_field(
+            FieldId::ModelApiKey,
+            "API Key",
+            Some("掩码显示（••••）；已保存时留空保持不变"),
+            window,
+            cx,
+        ));
+        if model.has_api_key {
+            let clear_button = Self::action_button(
+                "model-clear-key",
+                "清除密钥",
+                true,
+                false,
+                cx,
+                |this, _window, cx| {
+                    let result = this
+                        .runtime
+                        .backend()
+                        .map(|backend| backend.clear_model_key());
+                    match result {
+                        Some(Ok(())) => {
+                            this.set_field_text(FieldId::ModelApiKey, "");
+                            this.model_test_result = None;
+                            this.settings_error = None;
+                            this.settings_info = Some("模型 API Key 已清除".to_string());
+                        }
+                        Some(Err(error)) => {
+                            this.settings_error = Some(error);
+                            this.settings_info = None;
+                        }
+                        None => {
+                            this.settings_error = Some("后台运行时未启动".to_string());
+                        }
+                    }
+                    cx.notify();
+                },
+            );
+            children.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family(UI_FONT)
+                            .text_color(accent())
+                            .child("已保存（留空保持不变）"),
+                    )
+                    .child(clear_button)
+                    .into_any_element(),
+            );
+        }
+
+        let test_running = self.model_test_running;
+        let test_button = Self::action_button(
+            "model-test",
+            if test_running {
+                "测试中…"
+            } else {
+                "测试连接"
+            },
+            !test_running,
+            false,
+            cx,
+            |this, _window, cx| {
+                let input = this.model_settings_input(false);
+                this.model_test_result = None;
+                this.settings_error = None;
+                this.model_test_running = true;
+                match this.runtime.backend() {
+                    Some(backend) => backend.test_model_settings(input),
+                    None => {
+                        this.model_test_running = false;
+                        this.settings_error = Some("后台运行时未启动".to_string());
+                    }
+                }
+                cx.notify();
+            },
+        );
+        let save_button = Self::action_button(
+            "model-save",
+            "保存",
+            true,
+            true,
+            cx,
+            |this, _window, cx| {
+                let input = this.model_settings_input(false);
+                let result = this
+                    .runtime
+                    .backend()
+                    .map(|backend| backend.save_model_settings(input));
+                match result {
+                    Some(Ok(())) => {
+                        this.settings_dirty = false;
+                        this.set_field_text(FieldId::ModelApiKey, "");
+                        this.settings_error = None;
+                        this.settings_info = Some("模型配置已保存".to_string());
+                    }
+                    Some(Err(error)) => {
+                        this.settings_error = Some(error);
+                        this.settings_info = None;
+                    }
+                    None => {
+                        this.settings_error = Some("后台运行时未启动".to_string());
+                    }
+                }
+                cx.notify();
+            },
+        );
+        children.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(test_button)
+                .child(div().flex_1())
+                .child(save_button)
+                .into_any_element(),
+        );
+
+        if self.model_test_running {
+            children.push(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(surface())
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_secondary())
+                    .child("正在测试模型连接…")
+                    .into_any_element(),
+            );
+        }
+        if let Some(result) = self.model_test_result.clone() {
+            let (bg_color, text_color, text) = if result.ok {
+                (
+                    accent_soft(),
+                    accent(),
+                    format!(
+                        "连接成功 · 耗时 {}",
+                        Self::format_elapsed(result.elapsed_ms)
+                    ),
+                )
+            } else {
+                let kind = result.kind.map(connection_kind_label).unwrap_or("连接失败");
+                let status = result
+                    .http_status
+                    .map(|code| format!(" HTTP {code}"))
+                    .unwrap_or_default();
+                (
+                    warning_bg(),
+                    danger(),
+                    format!(
+                        "连接失败（{kind}{status}） · 耗时 {}：{}",
+                        Self::format_elapsed(result.elapsed_ms),
+                        result.message
+                    ),
+                )
+            };
+            children.push(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(bg_color)
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_color)
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .children(children)
+            .into_any_element()
+    }
+
+    fn render_mcp_settings(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut children: Vec<AnyElement> = Vec::new();
+        let mcp = self.snapshot.mcp.clone();
+        let enabled = self.mcp_enabled_input;
+        let toggle_listener = cx.listener(
+            |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                this.mcp_enabled_input = !this.mcp_enabled_input;
+                this.settings_dirty = true;
+                this.settings_error = None;
+                this.settings_info = None;
+                cx.notify();
+            },
+        );
+        children.push(
+            div()
+                .id("mcp-enabled-toggle")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(surface())
+                .border_1()
+                .border_color(divider())
+                .hover(|style| style.bg(surface_hover()))
+                .cursor_pointer()
+                .on_click(toggle_listener)
                 .child(
                     div()
                         .text_size(px(12.0))
                         .font_family(UI_FONT)
-                        .text_color(text_secondary())
-                        .child("Phase 1A 仅提供独立翻译入口占位；选中文本后的独立翻译会在后续阶段接入。"),
+                        .text_color(text_primary())
+                        .child("启用 MCP 服务"),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(if enabled {
+                            accent_soft()
+                        } else {
+                            surface_raised()
+                        })
+                        .text_size(px(11.0))
+                        .font_family(UI_FONT)
+                        .text_color(if enabled { accent() } else { text_muted() })
+                        .child(if enabled { "已启用" } else { "已禁用" }),
                 )
                 .into_any_element(),
-            TemporaryCard::Tasks => div()
+        );
+
+        children.push(self.settings_field(
+            FieldId::McpServerName,
+            "服务器名",
+            Some("默认 magpie；凭据目标为 metis/mcp/<服务器名>/token"),
+            window,
+            cx,
+        ));
+        children.push(self.settings_field(
+            FieldId::McpEndpoint,
+            "HTTP Endpoint URL",
+            Some("例如 http://127.0.0.1:8787/mcp 或远程 Streamable HTTP MCP 地址"),
+            window,
+            cx,
+        ));
+        children.push(self.settings_field(
+            FieldId::McpToken,
+            "Bearer Token（可选）",
+            Some("掩码显示（••••）；已保存时留空保持不变"),
+            window,
+            cx,
+        ));
+        if mcp.has_token {
+            let clear_button = Self::action_button(
+                "mcp-clear-token",
+                "清除密钥",
+                true,
+                false,
+                cx,
+                |this, _window, cx| {
+                    let result = this
+                        .runtime
+                        .backend()
+                        .map(|backend| backend.clear_mcp_token());
+                    match result {
+                        Some(Ok(())) => {
+                            this.set_field_text(FieldId::McpToken, "");
+                            this.mcp_test_result = None;
+                            this.settings_error = None;
+                            this.settings_info = Some("MCP Bearer Token 已清除".to_string());
+                        }
+                        Some(Err(error)) => {
+                            this.settings_error = Some(error);
+                            this.settings_info = None;
+                        }
+                        None => {
+                            this.settings_error = Some("后台运行时未启动".to_string());
+                        }
+                    }
+                    cx.notify();
+                },
+            );
+            children.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family(UI_FONT)
+                            .text_color(accent())
+                            .child("已保存（留空保持不变）"),
+                    )
+                    .child(clear_button)
+                    .into_any_element(),
+            );
+        }
+        children.push(self.settings_field(
+            FieldId::McpAllowedTools,
+            "白名单工具",
+            Some("默认 web_search, web_fetch；以逗号或换行分隔"),
+            window,
+            cx,
+        ));
+
+        let status = mcp.status.clone();
+        let mut status_lines = vec![format!("当前状态：{}", status.label())];
+        match &status {
+            McpStateView::Connected {
+                allowed_tools,
+                advertised_count,
+                missing_whitelist,
+                ..
+            } => {
+                status_lines.push(format!(
+                    "可用工具（{}/{}）：{}",
+                    allowed_tools.len(),
+                    advertised_count,
+                    if allowed_tools.is_empty() {
+                        "无".to_string()
+                    } else {
+                        allowed_tools.join(", ")
+                    }
+                ));
+                if !missing_whitelist.is_empty() {
+                    status_lines.push(format!("白名单缺失：{}", missing_whitelist.join(", ")));
+                }
+            }
+            McpStateView::Degraded {
+                reason,
+                allowed_tools,
+                missing_whitelist,
+            } => {
+                status_lines.push(format!("降级原因：{reason}"));
+                if !allowed_tools.is_empty() {
+                    status_lines.push(format!("仍可用工具：{}", allowed_tools.join(", ")));
+                }
+                if !missing_whitelist.is_empty() {
+                    status_lines.push(format!("白名单缺失：{}", missing_whitelist.join(", ")));
+                }
+            }
+            McpStateView::NotConfigured => {
+                status_lines.push("未配置 MCP 不影响普通聊天与独立翻译。".to_string());
+            }
+            McpStateView::Disconnected | McpStateView::Connecting => {
+                status_lines.push(
+                    "MCP 未连接时普通聊天与独立翻译仍可用；联网搜索会提示先完成配置。".to_string(),
+                );
+            }
+        }
+        children.push(
+            div()
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(2.0))
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(surface())
+                .border_1()
+                .border_color(divider())
+                .children(status_lines.into_iter().map(|line| {
+                    div()
+                        .text_size(px(11.0))
+                        .font_family(UI_FONT)
+                        .text_color(text_secondary())
+                        .child(line)
+                        .into_any_element()
+                }))
+                .into_any_element(),
+        );
+
+        let test_running = self.mcp_test_running;
+        let test_button = Self::action_button(
+            "mcp-test",
+            if test_running {
+                "连接中…"
+            } else {
+                "测试连接 / 刷新工具"
+            },
+            !test_running,
+            false,
+            cx,
+            |this, _window, cx| {
+                let input = this.mcp_settings_input(false);
+                this.mcp_test_result = None;
+                this.settings_error = None;
+                this.mcp_test_running = true;
+                match this.runtime.backend() {
+                    Some(backend) => backend.test_mcp_settings(input),
+                    None => {
+                        this.mcp_test_running = false;
+                        this.settings_error = Some("后台运行时未启动".to_string());
+                    }
+                }
+                cx.notify();
+            },
+        );
+        let save_button =
+            Self::action_button("mcp-save", "保存", true, true, cx, |this, _window, cx| {
+                let input = this.mcp_settings_input(false);
+                let result = this
+                    .runtime
+                    .backend()
+                    .map(|backend| backend.save_mcp_settings(input));
+                match result {
+                    Some(Ok(())) => {
+                        this.settings_dirty = false;
+                        this.set_field_text(FieldId::McpToken, "");
+                        this.mcp_test_result = None;
+                        this.settings_error = None;
+                        this.settings_info = Some("MCP 配置已保存".to_string());
+                    }
+                    Some(Err(error)) => {
+                        this.settings_error = Some(error);
+                        this.settings_info = None;
+                    }
+                    None => {
+                        this.settings_error = Some("后台运行时未启动".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        children.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(test_button)
+                .child(div().flex_1())
+                .child(save_button)
+                .into_any_element(),
+        );
+
+        if self.mcp_test_running {
+            children.push(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(surface())
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_secondary())
+                    .child("正在连接 MCP 并刷新工具目录…")
+                    .into_any_element(),
+            );
+        }
+        if let Some(report) = self.mcp_test_result.clone() {
+            let (bg_color, text_color) = if report.ok {
+                (accent_soft(), accent())
+            } else {
+                (warning_bg(), danger())
+            };
+            let text = format!(
+                "{} · {} · 耗时 {} · {}",
+                report.message,
+                report.state.label(),
+                Self::format_elapsed(report.elapsed_ms),
+                report.server_name
+            );
+            children.push(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(bg_color)
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_color)
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .children(children)
+            .into_any_element()
+    }
+
+    fn render_hotkey_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let status = self.hotkey.borrow().status().clone();
+        let active_label = status
+            .active()
+            .map(|config| config.as_string())
+            .unwrap_or_else(|| "未注册".to_string());
+        let warning_text = status.warning();
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
                 .child(
                     div()
-                        .text_size(px(15.0))
+                        .text_size(px(11.0))
                         .font_family(UI_FONT)
-                        .text_color(text_primary())
-                        .child("任务"),
+                        .text_color(text_muted())
+                        .child("全局唤起快捷键（写入统一配置 config.toml）"),
                 )
                 .child(
                     div()
+                        .text_size(px(11.0))
+                        .font_family(MONO_FONT)
+                        .text_color(accent())
+                        .child(format!("当前生效：{active_label}")),
+                )
+                .into_any_element(),
+        );
+        if let Some(warning_text) = warning_text.or_else(|| self.hotkey_capture_error.clone()) {
+            children.push(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(warning_bg())
+                    .border_1()
+                    .border_color(warning().opacity(0.5))
+                    .text_size(px(12.0))
+                    .font_family(UI_FONT)
+                    .text_color(warning())
+                    .child(warning_text)
+                    .into_any_element(),
+            );
+        }
+        children.push(
+            div()
+                .text_size(px(11.0))
+                .font_family(UI_FONT)
+                .text_color(text_muted())
+                .child("预设组合")
+                .into_any_element(),
+        );
+        for (label, combo) in HOTKEY_PRESETS {
+            let parsed = HotkeyConfig::parse(combo).ok();
+            let is_active = parsed == status.active();
+            let config = parsed;
+            let listener = cx.listener(
+                move |this: &mut MetisView,
+                      _event: &ClickEvent,
+                      _window: &mut Window,
+                      cx: &mut Context<MetisView>| {
+                    if let Some(config) = config {
+                        let result = this.apply_hotkey_config(config, cx);
+                        this.hotkey_capture_error = result.warning();
+                        if this.hotkey_capture_error.is_none() {
+                            this.settings_error = None;
+                            this.settings_info = Some("快捷键已保存".to_string());
+                        } else {
+                            this.settings_info = None;
+                        }
+                        cx.notify();
+                    }
+                },
+            );
+            children.push(
+                div()
+                    .id(SharedString::from(format!("hotkey-preset-{combo}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(if is_active { accent_soft() } else { surface() })
+                    .border_1()
+                    .border_color(if is_active {
+                        accent_border()
+                    } else {
+                        divider()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_family(UI_FONT)
+                                    .text_color(text_secondary())
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_family(MONO_FONT)
+                                    .text_color(text_primary())
+                                    .child(combo),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(if is_active {
+                                accent_soft()
+                            } else {
+                                surface_raised()
+                            })
+                            .text_size(px(12.0))
+                            .font_family(UI_FONT)
+                            .text_color(if is_active { accent() } else { text_primary() })
+                            .hover(|style| style.bg(surface_hover()))
+                            .cursor_pointer()
+                            .id(SharedString::from(format!("hotkey-use-{combo}")))
+                            .on_click(listener)
+                            .child(if is_active { "使用中" } else { "使用" }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let capture_button_listener = cx.listener(
+            |this: &mut MetisView,
+             _event: &ClickEvent,
+             window: &mut Window,
+             cx: &mut Context<MetisView>| {
+                this.hotkey_capture = !this.hotkey_capture;
+                this.hotkey_capture_error = None;
+                window.focus(&this.focus_handle);
+                cx.notify();
+            },
+        );
+        children.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .pt(px(2.0))
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_family(UI_FONT)
+                        .text_color(text_muted())
+                        .child("自定义组合"),
+                )
+                .child(
+                    div()
+                        .id("hotkey-capture")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
                         .px(px(10.0))
                         .py(px(8.0))
                         .rounded(px(8.0))
-                        .bg(surface())
-                        .text_size(px(12.0))
+                        .bg(if self.hotkey_capture { accent_soft() } else { surface_raised() })
+                        .border_1()
+                        .border_color(if self.hotkey_capture { accent_border() } else { divider() })
+                        .text_size(px(13.0))
                         .font_family(UI_FONT)
-                        .text_color(text_secondary())
-                        .child(
-                            self.tool_status
-                                .clone()
-                                .unwrap_or_else(|| "当前没有运行中的任务。".to_string()),
-                        ),
+                        .text_color(if self.hotkey_capture { accent() } else { text_primary() })
+                        .hover(|style| style.bg(surface_hover()))
+                        .cursor_pointer()
+                        .on_click(capture_button_listener)
+                        .child(if self.hotkey_capture {
+                            "请按下新的组合键（至少一个修饰键，Esc 取消）"
+                        } else {
+                            "录制自定义快捷键"
+                        }),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(10.0))
                         .font_family(UI_FONT)
                         .text_color(text_muted())
-                        .child("Phase 2 将在此接入真实任务列表与取消/重试；Phase 1A 只展示本地回显状态。"),
+                        .child("支持 Ctrl / Alt / Shift / Win + 字母、数字、空格或 F1–F12。若组合键已被占用，会保留当前生效的快捷键并在此提示冲突。"),
                 )
                 .into_any_element(),
-            TemporaryCard::Resume => {
-                let mut rows: Vec<AnyElement> = Vec::new();
-                for session in &self.fictional_sessions {
-                    let owned = session.clone();
-                    let listener = cx.listener(
-                        move |this: &mut MetisView,
-                              _event: &ClickEvent,
-                              window: &mut Window,
-                              cx: &mut Context<MetisView>| {
-                            this.resume_session(&owned, cx);
-                            window.focus(&this.focus_handle);
-                        },
-                    );
-                    rows.push(
-                        div()
-                            .id(SharedString::from(format!("resume-{}", session.id)))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .hover(|style| style.bg(surface_hover()))
-                            .cursor_pointer()
-                            .on_click(listener)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_family(UI_FONT)
-                                            .text_color(text_primary())
-                                            .child(session.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(11.0))
-                                            .font_family(UI_FONT)
-                                            .text_color(text_muted())
-                                            .child(format!(
-                                                "{} · {}",
-                                                session.updated_label, session.status
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_family(UI_FONT)
-                                    .text_color(text_secondary())
-                                    .child(session.summary.clone()),
-                            )
-                            .into_any_element(),
-                    );
-                }
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .children(children)
+            .into_any_element()
+    }
+
+    fn render_settings_card_body(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(self.render_settings_tabs(cx));
+        if let Some(error) = self.settings_error.clone() {
+            children.push(
                 div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(warning_bg())
+                    .border_1()
+                    .border_color(danger().opacity(0.4))
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(danger())
+                    .child(error)
+                    .into_any_element(),
+            );
+        }
+        if let Some(info) = self.settings_info.clone() {
+            children.push(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(accent_soft())
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(accent())
+                    .child(info)
+                    .into_any_element(),
+            );
+        }
+        let content = match self.settings_tab {
+            SettingsTab::Model => self.render_model_settings(window, cx),
+            SettingsTab::Mcp => self.render_mcp_settings(window, cx),
+            SettingsTab::Hotkey => self.render_hotkey_settings(cx),
+        };
+        children.push(content);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .children(children)
+            .into_any_element()
+    }
+
+    fn render_resume_card_body(&mut self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let sessions = self.resume_sessions.clone();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if sessions.is_empty() {
+            rows.push(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(surface())
+                    .text_size(px(12.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_muted())
+                    .child("暂无历史会话；发送第一条消息后会自动创建并保存。")
+                    .into_any_element(),
+            );
+        }
+        for session in &sessions {
+            let owned = session.clone();
+            let listener = cx.listener(
+                move |this: &mut MetisView,
+                      _event: &ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<MetisView>| {
+                    this.resume_session(&owned, window, cx);
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                },
+            );
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("resume-{}", session.id)))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_primary())
-                            .child("恢复会话"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_muted())
-                            .child("Phase 1A 展示本地虚构会话；也可以在输入框键入 /resume 搜索。"),
-                    )
+                    .gap(px(2.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .hover(|style| style.bg(surface_hover()))
+                    .cursor_pointer()
+                    .on_click(listener)
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .children(rows),
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_family(UI_FONT)
+                                    .text_color(text_primary())
+                                    .child(session.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.0))
+                                    .font_family(UI_FONT)
+                                    .text_color(text_muted())
+                                    .child(format!(
+                                        "{} · {}",
+                                        session.updated_label, session.status
+                                    )),
+                            ),
                     )
-                    .into_any_element()
-            }
-            TemporaryCard::Settings => {
-                let status = self.hotkey.borrow().status().clone();
-                let active_label = status
-                    .active()
-                    .map(|config| config.as_string())
-                    .unwrap_or_else(|| "未注册".to_string());
-                let warning_text = status.warning();
-                let mut children: Vec<AnyElement> = Vec::new();
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_secondary())
+                            .child(session.summary.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_primary())
+                    .child("恢复会话"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_muted())
+                    .child("来自本地 SQLite 的真实会话；也可在输入框键入 /resume 关键词 搜索。"),
+            )
+            .child(div().flex().flex_col().gap(px(2.0)).w_full().children(rows))
+            .into_any_element()
+    }
+
+    fn render_tasks_card_body(&mut self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            div()
+                .text_size(px(15.0))
+                .font_family(UI_FONT)
+                .text_color(text_primary())
+                .child("任务")
+                .into_any_element(),
+        );
+        if let Some(current) = self.snapshot.current.clone() {
+            if let Some(run) = current.active_run.clone() {
+                let stop = Self::action_button(
+                    "tasks-stop",
+                    "停止",
+                    true,
+                    false,
+                    cx,
+                    |this, _window, cx| {
+                        this.stop_active_run(cx);
+                    },
+                );
                 children.push(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(accent_soft())
+                        .border_1()
+                        .border_color(accent_border())
                         .child(
                             div()
-                                .text_size(px(15.0))
-                                .font_family(UI_FONT)
-                                .text_color(text_primary())
-                                .child("快捷键设置"),
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_family(UI_FONT)
+                                        .text_color(accent())
+                                        .child(format!(
+                                            "当前会话运行中 · {}",
+                                            status_label(Some(run.status))
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_family(MONO_FONT)
+                                        .text_color(text_muted())
+                                        .truncate()
+                                        .child(run.id.clone()),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_family(MONO_FONT)
-                                .text_color(accent())
-                                .child(format!("当前生效：{active_label}")),
-                        )
+                        .child(stop)
                         .into_any_element(),
                 );
-                if let Some(warning_text) = warning_text.or_else(|| self.hotkey_capture_error.clone()) {
-                    children.push(
+            }
+            if !current.queue.is_empty() {
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(surface())
+                    .border_1()
+                    .border_color(divider())
+                    .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(warning_bg())
-                            .border_1()
-                            .border_color(warning().opacity(0.5))
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_size(px(12.0))
                             .font_family(UI_FONT)
-                            .text_color(warning())
-                            .child(warning_text)
-                            .into_any_element(),
+                            .text_color(text_secondary())
+                            .child(format!(
+                                "待发送队列：{} 条{}",
+                                current.queue.len(),
+                                if current.queue_paused {
+                                    " · 已暂停"
+                                } else {
+                                    ""
+                                }
+                            )),
                     );
-                }
-                children.push(
-                    div()
-                        .text_size(px(12.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_muted())
-                        .child("预设组合")
-                        .into_any_element(),
-                );
-                for (label, combo) in HOTKEY_PRESETS {
-                    let parsed = HotkeyConfig::parse(combo).ok();
-                    let is_active = parsed == status.active();
-                    let config = parsed;
-                    let listener = cx.listener(
-                        move |this: &mut MetisView,
-                              _event: &ClickEvent,
-                              _window: &mut Window,
-                              cx: &mut Context<MetisView>| {
-                            if let Some(config) = config {
-                                let result = this.apply_hotkey_config(config, cx);
-                                this.hotkey_capture_error = result.warning();
+                if current.queue_paused {
+                    let resume = Self::action_button(
+                        "tasks-resume-queue",
+                        "继续队列",
+                        true,
+                        false,
+                        cx,
+                        |this, _window, cx| {
+                            let session_id = this.session_id.clone();
+                            let result = this
+                                .runtime
+                                .backend()
+                                .map(|backend| backend.resume_queue(&session_id));
+                            match result {
+                                Some(Ok(())) => this.notice = None,
+                                Some(Err(error)) => {
+                                    this.set_notice(NoticeLevel::Error, error, None);
+                                }
+                                None => {
+                                    this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+                                }
                             }
+                            cx.notify();
                         },
                     );
-                    children.push(
-                        div()
-                            .id(SharedString::from(format!("hotkey-preset-{combo}")))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(8.0))
-                            .bg(if is_active { accent_soft() } else { surface() })
-                            .border_1()
-                            .border_color(if is_active { accent_border() } else { divider() })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .font_family(UI_FONT)
-                                            .text_color(text_secondary())
-                                            .child(label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_family(MONO_FONT)
-                                            .text_color(text_primary())
-                                            .child(combo),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(if is_active { accent_soft() } else { surface_raised() })
-                                    .text_size(px(12.0))
-                                    .font_family(UI_FONT)
-                                    .text_color(if is_active { accent() } else { text_primary() })
-                                    .hover(|style| style.bg(surface_hover()))
-                                    .cursor_pointer()
-                                    .id(SharedString::from(format!("hotkey-use-{combo}")))
-                                    .on_click(listener)
-                                    .child(if is_active { "使用中" } else { "使用" }),
-                            )
-                            .into_any_element(),
-                    );
+                    row = row.child(resume);
                 }
-                let capture_button_listener = cx.listener(
-                    |this: &mut MetisView,
-                     _event: &ClickEvent,
-                     window: &mut Window,
-                     cx: &mut Context<MetisView>| {
-                        this.hotkey_capture = !this.hotkey_capture;
-                        this.hotkey_capture_error = None;
+                children.push(row.into_any_element());
+            }
+        }
+        let sessions = self.snapshot.sessions.clone();
+        let relevant: Vec<SessionSummary> = sessions
+            .into_iter()
+            .filter(|summary| {
+                summary.queue_len > 0
+                    || matches!(
+                        summary.status,
+                        Some(
+                            RunStatus::Running | RunStatus::WaitingApproval | RunStatus::Unverified
+                        )
+                    )
+            })
+            .collect();
+        if relevant.is_empty() {
+            children.push(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(surface())
+                    .text_size(px(12.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_secondary())
+                    .child("当前没有运行中的任务。")
+                    .into_any_element(),
+            );
+        } else {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for summary in relevant {
+                let resume = summary_to_resume(&summary);
+                let owned = resume.clone();
+                let listener = cx.listener(
+                    move |this: &mut MetisView,
+                          _event: &ClickEvent,
+                          window: &mut Window,
+                          cx: &mut Context<MetisView>| {
+                        this.resume_session(&owned, window, cx);
                         window.focus(&this.focus_handle);
                         cx.notify();
                     },
                 );
-                children.push(
+                rows.push(
                     div()
+                        .id(SharedString::from(format!("task-{}", summary.id)))
                         .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .pt(px(2.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .hover(|style| style.bg(surface_hover()))
+                        .cursor_pointer()
+                        .on_click(listener)
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .font_family(UI_FONT)
-                                .text_color(text_muted())
-                                .child("自定义组合"),
-                        )
-                        .child(
-                            div()
-                                .id("hotkey-capture")
                                 .flex()
-                                .items_center()
-                                .justify_center()
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .rounded(px(8.0))
-                                .bg(if self.hotkey_capture { accent_soft() } else { surface_raised() })
-                                .border_1()
-                                .border_color(if self.hotkey_capture {
-                                    accent_border()
-                                } else {
-                                    divider()
-                                })
-                                .text_size(px(13.0))
-                                .font_family(UI_FONT)
-                                .text_color(if self.hotkey_capture { accent() } else { text_primary() })
-                                .hover(|style| style.bg(surface_hover()))
-                                .cursor_pointer()
-                                .on_click(capture_button_listener)
-                                .child(if self.hotkey_capture {
-                                    "请按下新的组合键（至少一个修饰键，Esc 取消）"
-                                } else {
-                                    "录制自定义快捷键"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_family(UI_FONT)
-                                .text_color(text_muted())
-                                .child("支持 Ctrl / Alt / Shift / Win + 字母、数字、空格或 F1–F12。若组合键已被占用，会保留当前生效的快捷键并在此提示冲突。"),
+                                .flex_col()
+                                .gap(px(1.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_family(UI_FONT)
+                                        .text_color(text_primary())
+                                        .child(summary.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_family(UI_FONT)
+                                        .text_color(text_muted())
+                                        .child(format!(
+                                            "{} · {} · 队列 {}",
+                                            resume.updated_label, resume.status, summary.queue_len
+                                        )),
+                                ),
                         )
                         .into_any_element(),
                 );
+            }
+            children.push(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .children(children)
-                    .into_any_element()
-            }
-        };
+                    .gap(px(2.0))
+                    .w_full()
+                    .children(rows)
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .children(children)
+            .into_any_element()
+    }
 
+    fn render_temporary_card(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let card = self.temporary_card?;
+        let body: AnyElement = match card {
+            TemporaryCard::Translate => self.render_translate_card_body(window, cx),
+            TemporaryCard::Settings => self.render_settings_card_body(window, cx),
+            TemporaryCard::Resume => self.render_resume_card_body(window, cx),
+            TemporaryCard::Tasks => self.render_tasks_card_body(window, cx),
+        };
+        let close_listener = cx.listener(
+            |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                this.close_temporary_card();
+                window.focus(&this.focus_handle);
+                cx.notify();
+            },
+        );
+        let card_width = (f32::from(window.viewport_size().width) - 48.0).clamp(280.0, 420.0);
         let card_box = div()
-            .w(px(340.0))
-            .max_w(px(320.0))
+            .id("temporary-card-box")
+            .w(px(card_width))
+            .max_h(px(
+                (f32::from(window.viewport_size().height) - 96.0).max(240.0)
+            ))
+            .overflow_hidden()
             .rounded(px(12.0))
             .bg(popup_bg())
             .border_1()
@@ -3036,7 +5447,7 @@ impl MetisView {
             }])
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
@@ -3078,8 +5489,430 @@ impl MetisView {
         )
     }
 
-    fn render_overlays(&self, composer_height: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let notice = self.notice.clone()?;
+        let (bg_color, border_color, text_color) = match notice.level {
+            NoticeLevel::Info => (surface_raised(), divider(), text_secondary()),
+            NoticeLevel::Warning => (warning_bg(), warning().opacity(0.5), warning()),
+            NoticeLevel::Error => (danger().opacity(0.16), danger().opacity(0.5), danger()),
+        };
+        let mut row = div()
+            .id("notice-bar")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(bg_color)
+            .border_1()
+            .border_color(border_color)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(12.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_color)
+                    .child(notice.message.clone()),
+            );
+        if let Some(action) = notice.action.clone() {
+            let label = match action {
+                NoticeAction::OpenModelSettings => "配置模型",
+                NoticeAction::OpenMcpSettings => "配置 MCP",
+                NoticeAction::RetryLast => "重试",
+                NoticeAction::ContinueQueue => "继续队列",
+            };
+            let listener = cx.listener(
+                move |this,
+                      _event: &ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<MetisView>| {
+                    match action {
+                        NoticeAction::OpenModelSettings => {
+                            this.open_settings_tab(SettingsTab::Model);
+                            window.focus(&this.focus_handle);
+                        }
+                        NoticeAction::OpenMcpSettings => {
+                            this.open_settings_tab(SettingsTab::Mcp);
+                            window.focus(&this.focus_handle);
+                        }
+                        NoticeAction::RetryLast => {
+                            let session_id = this.session_id.clone();
+                            let result = this
+                                .runtime
+                                .backend()
+                                .map(|backend| backend.retry_last(&session_id));
+                            match result {
+                                Some(Ok(())) => {
+                                    this.notice = None;
+                                }
+                                Some(Err(error)) => {
+                                    this.set_notice(NoticeLevel::Error, error, None);
+                                }
+                                None => {
+                                    this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+                                }
+                            }
+                        }
+                        NoticeAction::ContinueQueue => {
+                            let session_id = this.session_id.clone();
+                            let result = this
+                                .runtime
+                                .backend()
+                                .map(|backend| backend.resume_queue(&session_id));
+                            match result {
+                                Some(Ok(())) => {
+                                    this.notice = None;
+                                }
+                                Some(Err(error)) => {
+                                    this.set_notice(NoticeLevel::Error, error, None);
+                                }
+                                None => {
+                                    this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                },
+            );
+            row = row.child(
+                div()
+                    .id("notice-action")
+                    .flex_none()
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(bg_color)
+                    .border_1()
+                    .border_color(border_color)
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_color)
+                    .hover(|style| style.opacity(0.85))
+                    .cursor_pointer()
+                    .on_click(listener)
+                    .child(label),
+            );
+        }
+        let dismiss_listener = cx.listener(
+            |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                this.notice = None;
+                cx.notify();
+            },
+        );
+        row = row.child(
+            div()
+                .id("notice-dismiss")
+                .flex_none()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .text_size(px(11.0))
+                .font_family(UI_FONT)
+                .text_color(text_color)
+                .hover(|style| style.opacity(0.7))
+                .cursor_pointer()
+                .on_click(dismiss_listener)
+                .child("关闭"),
+        );
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .w_full()
+                .px(px(OUTER_PADDING))
+                .pb(px(6.0))
+                .child(row)
+                .into_any_element(),
+        )
+    }
+
+    fn render_failure_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.demo_mode {
+            return None;
+        }
+        let current = self.current_session()?;
+        let step = current.failure_step.clone();
+        let reason = current.failure_reason.clone();
+        let has_queue = !current.queue.is_empty();
+        let paused_with_queue = current.queue_paused && has_queue;
+        if step.is_none() && reason.is_none() && !paused_with_queue {
+            return None;
+        }
+        let retryable = current.retryable;
+        let mut text = match (step.as_deref(), reason.as_deref()) {
+            (Some(step), Some(reason)) => format!("上次运行未完成（{step}）：{reason}"),
+            (None, Some(reason)) => format!("上次运行未完成：{reason}"),
+            _ => "会话队列已暂停".to_string(),
+        };
+        if paused_with_queue {
+            text.push_str(&format!(" · 队列已暂停（{} 条）", current.queue.len()));
+        }
+        let mut row = div()
+            .id("failure-bar")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(warning_bg())
+            .border_1()
+            .border_color(warning().opacity(0.5))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(12.0))
+                    .font_family(UI_FONT)
+                    .text_color(warning())
+                    .child(text),
+            );
+        if retryable {
+            let listener = cx.listener(
+                |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                    let session_id = this.session_id.clone();
+                    let result = this
+                        .runtime
+                        .backend()
+                        .map(|backend| backend.retry_last(&session_id));
+                    match result {
+                        Some(Ok(())) => this.notice = None,
+                        Some(Err(error)) => this.set_notice(NoticeLevel::Error, error, None),
+                        None => this.set_notice(NoticeLevel::Error, "后台运行时未启动", None),
+                    }
+                    cx.notify();
+                },
+            );
+            row = row.child(
+                div()
+                    .id("failure-retry")
+                    .flex_none()
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(surface_raised())
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_primary())
+                    .hover(|style| style.bg(surface_hover()))
+                    .cursor_pointer()
+                    .on_click(listener)
+                    .child("重试"),
+            );
+        }
+        if paused_with_queue {
+            let listener = cx.listener(
+                |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                    let session_id = this.session_id.clone();
+                    let result = this
+                        .runtime
+                        .backend()
+                        .map(|backend| backend.resume_queue(&session_id));
+                    match result {
+                        Some(Ok(())) => this.notice = None,
+                        Some(Err(error)) => this.set_notice(NoticeLevel::Error, error, None),
+                        None => this.set_notice(NoticeLevel::Error, "后台运行时未启动", None),
+                    }
+                    cx.notify();
+                },
+            );
+            row = row.child(
+                div()
+                    .id("failure-resume-queue")
+                    .flex_none()
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(surface_raised())
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_primary())
+                    .hover(|style| style.bg(surface_hover()))
+                    .cursor_pointer()
+                    .on_click(listener)
+                    .child("继续队列"),
+            );
+        }
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .w_full()
+                .px(px(OUTER_PADDING))
+                .pb(px(6.0))
+                .child(row)
+                .into_any_element(),
+        )
+    }
+
+    fn active_input(&self) -> Option<(FieldId, &InputState)> {
+        let field = self.active_field;
+        if !self.field_accepts_input(field) {
+            return None;
+        }
+        Some((field, self.state(field)))
+    }
+
+    fn active_input_mut(&mut self) -> Option<(FieldId, &mut InputState)> {
+        let field = self.active_field;
+        if !self.field_accepts_input(field) {
+            return None;
+        }
+        Some((field, self.state_mut(field)))
+    }
+
+    fn render_overlays(
+        &mut self,
+        window: &Window,
+        composer_height: f32,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let mut overlays: Vec<AnyElement> = Vec::new();
+        if self.confirm_clear_history {
+            let cancel_listener = cx.listener(
+                |this,
+                 _event: &MouseDownEvent,
+                 _window: &mut Window,
+                 cx: &mut Context<MetisView>| {
+                    this.confirm_clear_history = false;
+                    cx.notify();
+                },
+            );
+            overlays.push(
+                div()
+                    .id("confirm-clear-backdrop")
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .bg(rgba(0x00000099))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, cancel_listener)
+                    .into_any_element(),
+            );
+            let cancel_button = Self::action_button(
+                "clear-history-cancel",
+                "取消",
+                true,
+                false,
+                cx,
+                |this, _window, cx| {
+                    this.confirm_clear_history = false;
+                    cx.notify();
+                },
+            );
+            let confirm_button = Self::action_button(
+                "clear-history-confirm",
+                "确认清除",
+                true,
+                true,
+                cx,
+                |this, _window, cx| {
+                    if this.demo_mode {
+                        this.messages.clear();
+                        this.queue = QueueModel::new();
+                        this.session_title = None;
+                        this.is_new_session = true;
+                        this.confirm_clear_history = false;
+                        this.set_notice(NoticeLevel::Info, "已清除本地历史", None);
+                    } else {
+                        let result = this
+                            .runtime
+                            .backend()
+                            .map(|backend| backend.clear_history());
+                        match result {
+                            Some(Ok(_)) => {
+                                this.messages.clear();
+                                this.queue = QueueModel::new();
+                                this.session_title = None;
+                                this.is_new_session = true;
+                                this.busy = false;
+                                this.active_run_id = None;
+                                this.active_assistant_id = None;
+                                this.editing_queue_id = None;
+                                this.composer_before_edit = None;
+                                this.translation.reset();
+                                this.confirm_clear_history = false;
+                                this.set_notice(NoticeLevel::Info, "已清除本地历史", None);
+                            }
+                            Some(Err(error)) => {
+                                this.confirm_clear_history = false;
+                                this.set_notice(NoticeLevel::Error, error, None);
+                            }
+                            None => {
+                                this.confirm_clear_history = false;
+                                this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+                            }
+                        }
+                    }
+                    cx.notify();
+                },
+            );
+            overlays.push(
+                div()
+                    .id("confirm-clear-dialog")
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(360.0))
+                            .rounded(px(12.0))
+                            .bg(popup_bg())
+                            .border_1()
+                            .border_color(popup_border())
+                            .p(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .occlude()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                |_event: &MouseDownEvent, _window: &mut Window, _cx: &mut App| {},
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_family(UI_FONT)
+                                    .text_color(text_primary())
+                                    .child("清除本地历史"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_family(UI_FONT)
+                                    .text_color(text_secondary())
+                                    .child("将物理删除所有本地会话、消息、排队消息、工具记录与草稿（secure_delete + VACUUM），操作不可恢复。"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(cancel_button)
+                                    .child(confirm_button),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+            return overlays;
+        }
         let any_overlay =
             self.more_menu_open || self.plus_menu_open || self.temporary_card.is_some();
         if any_overlay {
@@ -3096,9 +5929,7 @@ impl MetisView {
                     cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
                         this.more_menu_open = false;
                         this.plus_menu_open = false;
-                        this.temporary_card = None;
-                        this.hotkey_capture = false;
-                        this.hotkey_capture_error = None;
+                        this.close_temporary_card();
                         cx.notify();
                     }),
                 )
@@ -3111,7 +5942,7 @@ impl MetisView {
         if self.more_menu_open {
             overlays.push(self.render_more_menu(cx));
         }
-        if let Some(card) = self.render_temporary_card(cx) {
+        if let Some(card) = self.render_temporary_card(window, cx) {
             overlays.push(card);
         }
         overlays
@@ -3132,17 +5963,14 @@ impl EntityInputHandler for MetisView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        if self.hotkey_capture || self.temporary_card.is_some() {
-            return None;
-        }
-        let start = utf8_from_utf16(&self.input.content, range_utf16.start);
-        let end = utf8_from_utf16(&self.input.content, range_utf16.end).max(start);
+        let (_, state) = self.active_input()?;
+        let content = state.content.as_str();
+        let start = utf8_from_utf16(content, range_utf16.start);
+        let end = utf8_from_utf16(content, range_utf16.end).max(start);
         let range = start..end;
-        *adjusted_range = Some(
-            utf16_from_utf8(&self.input.content, range.start)
-                ..utf16_from_utf8(&self.input.content, range.end),
-        );
-        Some(self.input.content[range].to_string())
+        *adjusted_range =
+            Some(utf16_from_utf8(content, range.start)..utf16_from_utf8(content, range.end));
+        Some(content[range].to_string())
     }
 
     fn selected_text_range(
@@ -3151,13 +5979,11 @@ impl EntityInputHandler for MetisView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if self.hotkey_capture || self.temporary_card.is_some() {
-            return None;
-        }
+        let (_, state) = self.active_input()?;
         Some(UTF16Selection {
-            range: utf16_from_utf8(&self.input.content, self.input.selected_range.start)
-                ..utf16_from_utf8(&self.input.content, self.input.selected_range.end),
-            reversed: self.input.selection_reversed,
+            range: utf16_from_utf8(&state.content, state.selected_range.start)
+                ..utf16_from_utf8(&state.content, state.selected_range.end),
+            reversed: state.selection_reversed,
         })
     }
 
@@ -3166,15 +5992,17 @@ impl EntityInputHandler for MetisView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.input.marked_range.as_ref().map(|range| {
-            utf16_from_utf8(&self.input.content, range.start)
-                ..utf16_from_utf8(&self.input.content, range.end)
+        let (_, state) = self.active_input()?;
+        state.marked_range.as_ref().map(|range| {
+            utf16_from_utf8(&state.content, range.start)..utf16_from_utf8(&state.content, range.end)
         })
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.input.marked_range = None;
-        cx.notify();
+        if let Some((_, state)) = self.active_input_mut() {
+            state.marked_range = None;
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -3184,31 +6012,45 @@ impl EntityInputHandler for MetisView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.hotkey_capture || self.temporary_card.is_some() {
+        let Some((field, _)) = self.active_input() else {
             return;
-        }
-        let was_composing = self.input.marked_range.is_some();
+        };
+        let normalized = if field.is_single_line() {
+            new_text.replace(['\r', '\n'], " ")
+        } else {
+            new_text.to_string()
+        };
+        let (content, marked_range, selected_range, was_composing) = {
+            let state = self.state(field);
+            (
+                state.content.clone(),
+                state.marked_range.clone(),
+                state.selected_range.clone(),
+                state.marked_range.is_some(),
+            )
+        };
         let range = match range_utf16 {
             Some(range) => {
-                let start = utf8_from_utf16(&self.input.content, range.start);
-                let end = utf8_from_utf16(&self.input.content, range.end).max(start);
+                let start = utf8_from_utf16(&content, range.start);
+                let end = utf8_from_utf16(&content, range.end).max(start);
                 start..end
             }
-            None => self
-                .input
-                .marked_range
-                .clone()
-                .unwrap_or_else(|| self.input.selected_range.clone()),
+            None => marked_range.unwrap_or(selected_range),
         };
-        self.input.replace_range(range, new_text);
-        if !new_text.is_empty() {
-            if was_composing {
-                self.input.commit_guard.mark_committed(Instant::now());
+        let start = crate::ui::text_layout::clamp_to_char_boundary(&content, range.start);
+        let end = crate::ui::text_layout::clamp_to_char_boundary(&content, range.end).max(start);
+        {
+            let state = self.state_mut(field);
+            state.replace_range(start..end, &normalized);
+            if !normalized.is_empty() && was_composing {
+                state.commit_guard.mark_committed(Instant::now());
             }
+        }
+        if field == FieldId::Composer && !normalized.is_empty() {
             self.command_dismissed = false;
             self.mark_first_char();
         }
-        self.after_input_changed(window, cx);
+        self.after_field_changed(field, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -3219,49 +6061,61 @@ impl EntityInputHandler for MetisView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.hotkey_capture || self.temporary_card.is_some() {
+        let Some((field, _)) = self.active_input() else {
             return;
-        }
+        };
+        let normalized = if field.is_single_line() {
+            new_text.replace(['\r', '\n'], " ")
+        } else {
+            new_text.to_string()
+        };
+        let (content, marked_range, selected_range) = {
+            let state = self.state(field);
+            (
+                state.content.clone(),
+                state.marked_range.clone(),
+                state.selected_range.clone(),
+            )
+        };
         let range = match range_utf16 {
             Some(range) => {
-                let start = utf8_from_utf16(&self.input.content, range.start);
-                let end = utf8_from_utf16(&self.input.content, range.end).max(start);
+                let start = utf8_from_utf16(&content, range.start);
+                let end = utf8_from_utf16(&content, range.end).max(start);
                 start..end
             }
-            None => self
-                .input
-                .marked_range
-                .clone()
-                .unwrap_or_else(|| self.input.selected_range.clone()),
+            None => marked_range.unwrap_or(selected_range),
         };
-        let start =
-            crate::ui::text_layout::clamp_to_char_boundary(&self.input.content, range.start);
-        let end = crate::ui::text_layout::clamp_to_char_boundary(&self.input.content, range.end)
-            .max(start);
-        self.input.content.replace_range(start..end, new_text);
-        if new_text.is_empty() {
-            self.input.marked_range = None;
-            let cursor = start;
-            self.input.selected_range = cursor..cursor;
-        } else {
-            self.input.marked_range = Some(start..start + new_text.len());
-            self.input.selected_range = match new_selected_range_utf16 {
-                Some(selected) => {
-                    let selected_start =
-                        start + utf8_from_utf16(new_text, selected.start.min(new_text.len()));
-                    let selected_end = start + utf8_from_utf16(new_text, selected.end);
-                    selected_start.min(selected_end)..selected_start.max(selected_end)
-                }
-                None => {
-                    let cursor = start + new_text.len();
-                    cursor..cursor
-                }
-            };
+        let start = crate::ui::text_layout::clamp_to_char_boundary(&content, range.start);
+        let end = crate::ui::text_layout::clamp_to_char_boundary(&content, range.end).max(start);
+        {
+            let state = self.state_mut(field);
+            state.content.replace_range(start..end, &normalized);
+            if normalized.is_empty() {
+                state.marked_range = None;
+                state.selected_range = start..start;
+            } else {
+                state.marked_range = Some(start..start + normalized.len());
+                let new_len = normalized.len();
+                state.selected_range = match new_selected_range_utf16 {
+                    Some(selected) => {
+                        let selected_start =
+                            start + utf8_from_utf16(&normalized, selected.start.min(new_len));
+                        let selected_end = start + utf8_from_utf16(&normalized, selected.end);
+                        selected_start.min(selected_end)..selected_start.max(selected_end)
+                    }
+                    None => {
+                        let cursor = start + new_len;
+                        cursor..cursor
+                    }
+                };
+            }
+            state.selection_reversed = false;
+        }
+        if field == FieldId::Composer && !normalized.is_empty() {
             self.command_dismissed = false;
             self.mark_first_char();
         }
-        self.input.selection_reversed = false;
-        self.after_input_changed(window, cx);
+        self.after_field_changed(field, window, cx);
     }
 
     fn bounds_for_range(
@@ -3271,19 +6125,31 @@ impl EntityInputHandler for MetisView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let layout = self.input_layout.as_ref()?;
-        let bounds = self.input_bounds.unwrap_or(element_bounds);
-        let content = &self.input.content;
+        let field = self.active_field;
+        if !self.field_accepts_input(field) {
+            return None;
+        }
+        let layout = self.layout_for(field)?;
+        let bounds = self
+            .field_bounds
+            .get(&field)
+            .copied()
+            .unwrap_or(element_bounds);
+        let state = self.state(field);
+        let masked = layout.masked;
+        let content = &state.content;
         let start_byte = utf8_from_utf16(content, range_utf16.start);
         let end_byte = utf8_from_utf16(content, range_utf16.end).max(start_byte);
-        let origin = point(bounds.left(), bounds.top() - self.input.scroll_offset);
+        let display_start = display_byte_for_content(content, start_byte, masked);
+        let display_end = display_byte_for_content(content, end_byte, masked);
+        let origin = point(bounds.left(), bounds.top() - state.scroll_offset);
         let start_point = layout
             .layout
-            .point_for_byte(start_byte)
+            .point_for_byte(display_start)
             .unwrap_or_else(|| point(px(0.0), px(0.0)));
         let end_point = layout
             .layout
-            .point_for_byte(end_byte)
+            .point_for_byte(display_end)
             .unwrap_or(start_point);
         Some(Bounds::from_corners(
             point(origin.x + start_point.x, origin.y + start_point.y),
@@ -3300,12 +6166,18 @@ impl EntityInputHandler for MetisView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let layout = self.input_layout.as_ref()?;
-        let bounds = self.input_bounds?;
+        let field = self.active_field;
+        if !self.field_accepts_input(field) {
+            return None;
+        }
+        let layout = self.layout_for(field)?;
+        let bounds = self.field_bounds.get(&field).copied()?;
+        let state = self.state(field);
         let local = bounds.localize(&point)?;
-        let adjusted = gpui::point(local.x, local.y + self.input.scroll_offset);
-        let byte = layout.layout.byte_for_point(adjusted);
-        Some(utf16_from_utf8(&self.input.content, byte))
+        let adjusted = gpui::point(local.x, local.y + state.scroll_offset);
+        let display_byte = layout.layout.byte_for_point(adjusted);
+        let content_byte = content_byte_for_display(&state.content, display_byte, layout.masked);
+        Some(utf16_from_utf8(&state.content, content_byte))
     }
 }
 
@@ -3315,18 +6187,15 @@ impl Render for MetisView {
         let window_width = f32::from(viewport.width).max(1.0);
         let window_height = f32::from(viewport.height).max(1.0);
         let conv_width = (window_width - OUTER_PADDING * 2.0).max(80.0);
-        let text_width = input_text_width(viewport.width);
-        let layout = build_input_layout(window, &self.input, INPUT_PLACEHOLDER, text_width);
-        let input_height = f32::from(layout.visible_height);
-        self.input_layout = Some(layout);
-        self.input.ensure_cursor_visible(
-            self.input_layout
-                .as_ref()
-                .expect("input layout was just stored"),
-        );
+        self.prepare_layouts(window);
+        let input_height = self
+            .input_layout
+            .as_ref()
+            .map(|layout| f32::from(layout.visible_height))
+            .unwrap_or(28.0);
 
         if self.command_menu_visible() {
-            let len = command_menu_entries(&self.input.content, &self.fictional_sessions).len();
+            let len = self.command_entries().len();
             if len > 0 && self.command_selected >= len {
                 self.command_selected = len - 1;
             }
@@ -3343,7 +6212,9 @@ impl Render for MetisView {
         };
         let command_menu = self.render_command_menu(cx);
         let queue_panel = self.render_queue(cx);
-        let tool_status = self.render_tool_status();
+        let tool_status = self.render_tool_status(cx);
+        let notice = self.render_notice(cx);
+        let failure_bar = self.render_failure_bar(cx);
         let show_jump = self.reading.show_jump_to_bottom();
         let composer = self.render_composer(window, cx);
 
@@ -3386,7 +6257,7 @@ impl Render for MetisView {
             None
         };
 
-        let overlays = self.render_overlays(composer_height, cx);
+        let overlays = self.render_overlays(window, composer_height, cx);
 
         div()
             .id("metis-root")
@@ -3416,9 +6287,107 @@ impl Render for MetisView {
                     .children(command_menu)
                     .children(queue_panel)
                     .children(tool_status)
+                    .children(notice)
+                    .children(failure_bar)
                     .child(composer),
             )
             .children(overlays)
+    }
+}
+
+fn form_field_text_width(window_width: f32) -> Pixels {
+    ((window_width - 48.0).clamp(280.0, 420.0) - 52.0)
+        .max(120.0)
+        .into()
+}
+
+fn connection_kind_label(kind: ConnectionErrorKind) -> &'static str {
+    match kind {
+        ConnectionErrorKind::InvalidConfig => "配置无效",
+        ConnectionErrorKind::Network => "网络连接失败",
+        ConnectionErrorKind::Timeout => "请求超时",
+        ConnectionErrorKind::Auth => "鉴权失败（401）",
+        ConnectionErrorKind::Forbidden => "无权限（403）",
+        ConnectionErrorKind::NotFound => "模型或接口不存在（404）",
+        ConnectionErrorKind::RateLimited => "请求受限（429）",
+        ConnectionErrorKind::Server => "服务端错误",
+        ConnectionErrorKind::HttpStatus => "HTTP 错误",
+        ConnectionErrorKind::Cancelled => "已取消",
+    }
+}
+
+fn tool_phase_label(phase: ToolPhase) -> &'static str {
+    match phase {
+        ToolPhase::NotDispatched => "未派发",
+        ToolPhase::WaitingApproval => "等待确认",
+        ToolPhase::Dispatched => "执行中",
+        ToolPhase::Completed => "已完成",
+        ToolPhase::Denied => "已拒绝",
+        ToolPhase::Failed => "失败",
+        ToolPhase::Unknown => "未知",
+    }
+}
+
+fn status_label(status: Option<RunStatus>) -> String {
+    match status {
+        None => "空闲".to_string(),
+        Some(RunStatus::Running) => "运行中".to_string(),
+        Some(RunStatus::WaitingApproval) => "等待确认".to_string(),
+        Some(RunStatus::Succeeded) => "已完成".to_string(),
+        Some(RunStatus::Failed) => "失败".to_string(),
+        Some(RunStatus::Cancelled) => "已取消".to_string(),
+        Some(RunStatus::Unverified) => "未验证".to_string(),
+    }
+}
+
+fn format_updated_label(time: &DateTime<Utc>) -> String {
+    time.with_timezone(&chrono::Local)
+        .format("%m-%d %H:%M")
+        .to_string()
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    let cleaned = text.replace(['\r', '\n'], " ");
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= limit {
+        return trimmed.to_string();
+    }
+    let mut result: String = trimmed.chars().take(limit).collect();
+    result.push('…');
+    result
+}
+
+fn summary_to_resume(summary: &SessionSummary) -> ResumeSession {
+    let summary_text = truncate_chars(&summary.summary, 80);
+    let mut status = status_label(summary.status);
+    if summary.queue_len > 0 {
+        status.push_str(&format!(" · 排队 {}", summary.queue_len));
+    }
+    ResumeSession {
+        id: summary.id.clone(),
+        title: summary.title.clone(),
+        summary: if summary_text.is_empty() {
+            "（暂无消息）".to_string()
+        } else {
+            summary_text
+        },
+        updated_label: format_updated_label(&summary.updated_at),
+        status,
+    }
+}
+
+fn chat_message_to_display(
+    message: &ChatMessage,
+    active_assistant: Option<&str>,
+) -> DisplayMessage {
+    let streaming =
+        message.role == MessageRole::Assistant && active_assistant == Some(message.id.as_str());
+    DisplayMessage {
+        id: message.id.clone(),
+        role: message.role,
+        content: message.content.clone(),
+        sources: message.sources.clone(),
+        streaming,
     }
 }
 

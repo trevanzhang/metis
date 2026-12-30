@@ -126,7 +126,7 @@ pub struct ResumeSession {
     pub status: String,
 }
 
-/// Static local commands available in Phase 1A.
+/// Static local commands available in the real session store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalCommandSpec {
     pub name: &'static str,
@@ -134,7 +134,7 @@ pub struct LocalCommandSpec {
     pub description: &'static str,
 }
 
-pub const LOCAL_COMMANDS: [LocalCommandSpec; 3] = [
+pub const LOCAL_COMMANDS: [LocalCommandSpec; 2] = [
     LocalCommandSpec {
         name: "/new",
         usage: "/new",
@@ -143,12 +143,7 @@ pub const LOCAL_COMMANDS: [LocalCommandSpec; 3] = [
     LocalCommandSpec {
         name: "/resume",
         usage: "/resume 关键词",
-        description: "按标题或摘要搜索并恢复历史会话",
-    },
-    LocalCommandSpec {
-        name: "/demo",
-        usage: "/demo [empty|resume|long-draft|running]",
-        description: "切换四态演示：空会话 / 续聊 / 长草稿 / 运行中",
+        description: "按标题或消息搜索并恢复历史会话",
     },
 ];
 
@@ -535,6 +530,29 @@ impl QueueModel {
         }
     }
 
+    /// Synchronize with the backend's persisted queue while preserving any
+    /// local editing state for items that still exist.
+    pub fn sync_from_server(&mut self, items: &[(String, String)]) {
+        let mut next: Vec<QueueItem> = Vec::with_capacity(items.len());
+        for (id, content) in items {
+            if let Some(existing) = self.items.iter().find(|item| &item.id == id) {
+                let mut item = existing.clone();
+                if !item.editing {
+                    item.content = content.clone();
+                }
+                next.push(item);
+            } else {
+                next.push(QueueItem {
+                    id: id.clone(),
+                    content: content.clone(),
+                    editing: false,
+                    draft: String::new(),
+                });
+            }
+        }
+        self.items = next;
+    }
+
     pub fn pop_front(&mut self) -> Option<QueueItem> {
         if self.items.is_empty() {
             None
@@ -726,18 +744,11 @@ mod tests {
         let sessions = fictional_resume_sessions();
 
         let all = command_menu_entries("/", &sessions);
-        assert_eq!(all.len(), 3);
+        assert_eq!(all.len(), 2);
         assert!(matches!(&all[0], CommandEntry::Command(c) if c.name == "/new"));
         assert!(matches!(&all[1], CommandEntry::Command(c) if c.name == "/resume"));
-        assert!(matches!(&all[2], CommandEntry::Command(c) if c.name == "/demo"));
 
-        let demo_only = command_menu_entries("/d", &sessions);
-        assert_eq!(demo_only.len(), 1);
-        assert!(matches!(&demo_only[0], CommandEntry::Command(c) if c.name == "/demo"));
-
-        let demo_args = command_menu_entries("/demo running", &sessions);
-        assert_eq!(demo_args.len(), 1);
-        assert!(matches!(&demo_args[0], CommandEntry::Command(c) if c.name == "/demo"));
+        assert!(command_menu_entries("/d", &sessions).is_empty());
 
         let new_only = command_menu_entries("/n", &sessions);
         assert_eq!(new_only.len(), 1);

@@ -297,6 +297,22 @@ impl Store {
         rows.into_iter().map(parse_session_raw).collect()
     }
 
+    /// Rename a session (used to derive a readable title from the first user
+    /// message). Does not alter timestamps by itself.
+    pub fn update_session_title(&self, session_id: &str, title: &str) -> Result<(), StoreError> {
+        let conn = self.lock_conn();
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET title = ?1 WHERE id = ?2",
+                params![title, session_id],
+            )
+            .map_err(|source| db_err("update session title", source))?;
+        if changed == 0 {
+            return Err(StoreError::SessionNotFound(session_id.to_string()));
+        }
+        Ok(())
+    }
+
     pub fn set_scroll_anchor(
         &self,
         session_id: &str,
@@ -464,6 +480,30 @@ impl Store {
             table: "messages",
             detail: format!("invalid allocated seq {next_seq}"),
         })
+    }
+
+    /// Update the content and sources of an existing message (used to
+    /// checkpoint streaming assistant output). Returns `NotFound` if missing.
+    pub fn update_message(
+        &self,
+        message_id: &str,
+        content: &str,
+        sources: &[SourceLink],
+    ) -> Result<(), StoreError> {
+        let sources_json = serde_json::to_string(sources).map_err(|source| {
+            StoreError::InvalidData(format!("failed to encode message sources: {source}"))
+        })?;
+        let conn = self.lock_conn();
+        let changed = conn
+            .execute(
+                "UPDATE messages SET content = ?1, sources_json = ?2 WHERE id = ?3",
+                params![content, &sources_json, message_id],
+            )
+            .map_err(|source| db_err("update message", source))?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!("message {message_id}")));
+        }
+        Ok(())
     }
 
     pub fn list_messages(&self, session_id: &str) -> Result<Vec<ChatMessage>, StoreError> {

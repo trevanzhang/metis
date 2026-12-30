@@ -3751,6 +3751,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures",
+ "libc",
  "metis-core",
  "reqwest",
  "serde",
@@ -3784,6 +3785,7 @@ dependencies = [
 name = "metis-desktop"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "embed-resource",
  "global-hotkey",

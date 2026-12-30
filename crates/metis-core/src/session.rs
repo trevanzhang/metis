@@ -240,6 +240,8 @@ struct CoordinatorInner {
     queues: HashMap<SessionId, MessageQueue>,
     gate: EventGate,
     tool_calls: HashMap<ToolCallId, ToolCallRecord>,
+    /// Tool calls currently blocked on the user's approval, keyed to their run.
+    waiting_approvals: HashMap<ToolCallId, RunId>,
 }
 
 impl Default for SessionCoordinator {
@@ -259,6 +261,7 @@ impl SessionCoordinator {
                 queues: HashMap::new(),
                 gate: EventGate::new(),
                 tool_calls: HashMap::new(),
+                waiting_approvals: HashMap::new(),
             }),
         }
     }
@@ -373,6 +376,7 @@ impl SessionCoordinator {
         inner.runs.clear();
         inner.queues.clear();
         inner.tool_calls.clear();
+        inner.waiting_approvals.clear();
         inner.active_session = None;
         inner.gate = EventGate::new();
     }
@@ -515,6 +519,9 @@ impl SessionCoordinator {
         };
 
         inner.active_runs.remove(session_id);
+        inner
+            .waiting_approvals
+            .retain(|_, waiting_run| waiting_run != &run_id);
         if let Some(queue) = inner.queues.get_mut(session_id) {
             queue.pause();
         }
@@ -675,6 +682,30 @@ impl SessionCoordinator {
 
         inner.gate.record(&event, &accepted);
 
+        match &event.kind {
+            AppEventKind::ToolApprovalRequired { tool_call_id, .. } => {
+                inner
+                    .waiting_approvals
+                    .insert(tool_call_id.clone(), event.run_id.clone());
+            }
+            AppEventKind::ToolRequested { tool_call_id, .. } => {
+                inner.waiting_approvals.remove(tool_call_id);
+            }
+            AppEventKind::ToolFinished { receipt } => {
+                inner.waiting_approvals.remove(&receipt.tool_call_id);
+            }
+            AppEventKind::RunFinished { .. } => {
+                inner
+                    .waiting_approvals
+                    .retain(|_, waiting_run| waiting_run != &event.run_id);
+            }
+            _ => {}
+        }
+        let pending_approval_for_run = inner
+            .waiting_approvals
+            .values()
+            .any(|waiting_run| waiting_run == &event.run_id);
+
         let now = event.timestamp;
         let mut run_finished = false;
         let mut truncation_reason = None;
@@ -685,6 +716,16 @@ impl SessionCoordinator {
                 .ok_or_else(|| CoordinatorError::RunNotFound(event.run_id.clone()))?;
             run.observe_seq(event.seq, now);
             match &event.kind {
+                AppEventKind::ToolApprovalRequired { .. } => {
+                    if run.status == RunStatus::Running {
+                        run.apply_status(RunStatus::WaitingApproval, None, now)?;
+                    }
+                }
+                AppEventKind::ToolRequested { .. } | AppEventKind::ToolFinished { .. } => {
+                    if run.status == RunStatus::WaitingApproval && !pending_approval_for_run {
+                        run.apply_status(RunStatus::Running, None, now)?;
+                    }
+                }
                 AppEventKind::RunTruncated { reason } => {
                     run.error_message = Some(reason.clone());
                     truncation_reason = Some(reason.clone());

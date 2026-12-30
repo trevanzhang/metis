@@ -126,6 +126,12 @@ pub enum AppEventKind {
         tool_name: String,
         redacted_args: String,
     },
+    ToolApprovalRequired {
+        tool_call_id: ToolCallId,
+        server_name: String,
+        tool_name: String,
+        summary: String,
+    },
     ToolFinished {
         receipt: ToolReceipt,
     },

@@ -50,6 +50,25 @@ use crate::search::parse_search_results;
 const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const DRAIN_AFTER_ABORT: Duration = Duration::from_secs(5);
 
+/// A tool call that needs explicit user approval before dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    pub session_id: String,
+    pub run_id: String,
+    pub tool_call_id: String,
+    pub server_name: String,
+    pub tool_name: String,
+    pub summary: String,
+}
+
+/// Async approval callback used by the policy gate for `RequireApproval`
+/// decisions. Returning `true` approves dispatch; `false` rejects it. A
+/// dropped future (run cancelled while waiting) counts as rejection.
+#[async_trait]
+pub trait ApprovalHandler: Send + Sync {
+    async fn request_approval(&self, request: ApprovalRequest) -> bool;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AdapterError {
     #[error("no active run")]
@@ -87,6 +106,7 @@ pub struct AdapterConfig {
     policy: Arc<dyn ToolPolicy>,
     static_tools: Vec<ToolRegistration>,
     mcp_services: Vec<Arc<McpService>>,
+    approval_handler: Option<Arc<dyn ApprovalHandler>>,
     run_timeout: Duration,
     max_stop_continues: usize,
     retry: RetryConfig,
@@ -99,10 +119,16 @@ impl AdapterConfig {
             policy,
             static_tools: Vec::new(),
             mcp_services: Vec::new(),
+            approval_handler: None,
             run_timeout: DEFAULT_RUN_TIMEOUT,
             max_stop_continues: 0,
             retry: RetryConfig::none(),
         }
+    }
+
+    pub fn with_approval_handler(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
+        self.approval_handler = Some(handler);
+        self
     }
 
     pub fn with_tool(
@@ -241,6 +267,18 @@ fn parse_display_name(display: &str) -> (String, String) {
     ("unknown".to_string(), display.to_string())
 }
 
+fn logical_static_tool_name(server_name: &str, display_name: &str) -> String {
+    let prefix = format!("{server_name}__");
+    if !server_name.is_empty()
+        && display_name.starts_with(&prefix)
+        && display_name.len() > prefix.len()
+    {
+        display_name[prefix.len()..].to_string()
+    } else {
+        display_name.to_string()
+    }
+}
+
 fn fallback_identity(display: &str) -> ToolIdentity {
     let (server_name, tool_name) = parse_display_name(display);
     ToolIdentity {
@@ -272,9 +310,15 @@ impl ToolRegistry {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn register_static(&self, server_name: &str, tool_name: &str, target_scope: TargetScope) {
+    fn register_static(
+        &self,
+        server_name: &str,
+        display_name: &str,
+        tool_name: &str,
+        target_scope: TargetScope,
+    ) {
         let mut guard = self.lock();
-        let display_name = tool_name.to_string();
+        let display_name = display_name.to_string();
         let identity = ToolIdentity {
             display_name: display_name.clone(),
             server_name: server_name.to_string(),
@@ -360,9 +404,10 @@ struct TrackedStaticTool {
 
 impl TrackedStaticTool {
     fn new(inner: Arc<dyn AgentTool>, server_name: String, receipts: Arc<ReceiptTracker>) -> Self {
-        let tool_name = inner.name().to_string();
+        let display_name = inner.name().to_string();
+        let tool_name = logical_static_tool_name(&server_name, &display_name);
         Self {
-            model_name: tool_name.clone(),
+            model_name: display_name,
             label: inner.label().to_string(),
             description: inner.description().to_string(),
             schema: inner.parameters_schema(),
@@ -779,6 +824,8 @@ struct PolicyExtension {
     registry: Arc<ToolRegistry>,
     gate: Arc<GateState>,
     active_run: Arc<StdMutex<Option<ActiveRun>>>,
+    emitter: Arc<StdMutex<Option<RunEmitter>>>,
+    approval_handler: Option<Arc<dyn ApprovalHandler>>,
 }
 
 impl PolicyExtension {
@@ -788,6 +835,8 @@ impl PolicyExtension {
         registry: Arc<ToolRegistry>,
         gate: Arc<GateState>,
         active_run: Arc<StdMutex<Option<ActiveRun>>>,
+        emitter: Arc<StdMutex<Option<RunEmitter>>>,
+        approval_handler: Option<Arc<dyn ApprovalHandler>>,
     ) -> Self {
         Self {
             policy,
@@ -795,7 +844,43 @@ impl PolicyExtension {
             registry,
             gate,
             active_run,
+            emitter,
+            approval_handler,
         }
+    }
+}
+
+#[derive(Clone)]
+struct RunEmitter {
+    session_id: String,
+    run_id: String,
+    seq: Arc<StdMutex<u64>>,
+    tx: mpsc::UnboundedSender<AppEvent>,
+}
+
+impl RunEmitter {
+    fn new(session_id: String, run_id: String, tx: mpsc::UnboundedSender<AppEvent>) -> Self {
+        Self {
+            session_id,
+            run_id,
+            seq: Arc::new(StdMutex::new(0)),
+            tx,
+        }
+    }
+
+    fn emit(&self, kind: AppEventKind) -> u64 {
+        let mut seq_guard = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        *seq_guard += 1;
+        let seq = *seq_guard;
+        let event = AppEvent {
+            session_id: self.session_id.clone(),
+            run_id: self.run_id.clone(),
+            seq,
+            timestamp: Utc::now(),
+            kind,
+        };
+        let _ = self.tx.send(event);
+        seq
     }
 }
 
@@ -817,6 +902,11 @@ impl Extension for PolicyExtension {
             .as_ref()
             .map(|active| active.cancel.clone())
             .unwrap_or_default();
+        let emitter = self
+            .emitter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         Ok(Box::new(PolicyHooks {
             policy: Arc::clone(&self.policy),
             receipts: Arc::clone(&self.receipts),
@@ -824,6 +914,8 @@ impl Extension for PolicyExtension {
             gate: Arc::clone(&self.gate),
             run_cancel: run.cancel.clone(),
             control_cancel,
+            emitter,
+            approval_handler: self.approval_handler.clone(),
         }))
     }
 }
@@ -835,6 +927,8 @@ struct PolicyHooks {
     gate: Arc<GateState>,
     run_cancel: CancellationToken,
     control_cancel: CancellationToken,
+    emitter: Option<RunEmitter>,
+    approval_handler: Option<Arc<dyn ApprovalHandler>>,
 }
 
 impl PolicyHooks {
@@ -872,6 +966,91 @@ impl PolicyHooks {
             return Some("取消：本轮已中止，工具未派发".to_string());
         }
         None
+    }
+
+    async fn handle_approval(
+        &self,
+        tool_call_id: &str,
+        server_name: &str,
+        tool_name: &str,
+        identity: &ToolIdentity,
+        summary: String,
+    ) -> ToolDecision {
+        let Some(handler) = self.approval_handler.clone() else {
+            let reason = format!("需要用户批准后才能执行：{}", summarize_text(&summary, 160));
+            return self.deny(tool_call_id, server_name, tool_name, reason);
+        };
+        if let Some(reason) = self.cancelled_reason() {
+            return self.deny(tool_call_id, server_name, tool_name, reason);
+        }
+        if let Err(err) = self.receipts.ensure_not_dispatched(
+            tool_call_id,
+            &identity.server_name,
+            &identity.tool_name,
+        ) {
+            let reason = format!("拒绝重复派发：{}", replay_message(&err));
+            tracing::warn!(
+                tool_call_id = %tool_call_id,
+                server = %identity.server_name,
+                tool = %identity.tool_name,
+                "duplicate tool call refused before approval"
+            );
+            return ToolDecision::Deny(reason);
+        }
+        if let Err(err) = self.receipts.mark_waiting_approval(tool_call_id) {
+            let reason = format!("无法进入等待审批状态：{}", replay_message(&err));
+            return self.deny(tool_call_id, server_name, tool_name, reason);
+        }
+        let (session_id, run_id) = match &self.emitter {
+            Some(emitter) => (emitter.session_id.clone(), emitter.run_id.clone()),
+            None => (String::new(), String::new()),
+        };
+        if let Some(emitter) = &self.emitter {
+            emitter.emit(AppEventKind::ToolApprovalRequired {
+                tool_call_id: tool_call_id.to_string(),
+                server_name: identity.server_name.clone(),
+                tool_name: identity.tool_name.clone(),
+                summary: summary.clone(),
+            });
+        }
+        let request = ApprovalRequest {
+            session_id,
+            run_id,
+            tool_call_id: tool_call_id.to_string(),
+            server_name: identity.server_name.clone(),
+            tool_name: identity.tool_name.clone(),
+            summary,
+        };
+        let decision = tokio::select! {
+            biased;
+            _ = self.control_cancel.cancelled() => None,
+            _ = self.run_cancel.cancelled() => None,
+            approved = handler.request_approval(request) => Some(approved),
+        };
+        match decision {
+            Some(true) => {
+                if let Some(reason) = self.cancelled_reason() {
+                    return self.deny(tool_call_id, server_name, tool_name, reason);
+                }
+                match self.receipts.approve_waiting(tool_call_id) {
+                    Ok(_) => ToolDecision::Allow,
+                    Err(err) => {
+                        let reason = format!("审批状态异常：{}", replay_message(&err));
+                        self.deny(tool_call_id, server_name, tool_name, reason)
+                    }
+                }
+            }
+            Some(false) => {
+                let reason = "用户拒绝了该工具调用请求".to_string();
+                self.deny(tool_call_id, server_name, tool_name, reason)
+            }
+            None => {
+                let reason = self
+                    .cancelled_reason()
+                    .unwrap_or_else(|| "取消：等待审批期间收到用户取消".to_string());
+                self.deny(tool_call_id, server_name, tool_name, reason)
+            }
+        }
     }
 }
 
@@ -979,8 +1158,8 @@ impl RunHooks for PolicyHooks {
                 self.deny(tool_call_id, &server_name, &tool_name, reason)
             }
             ToolPolicyDecision::RequireApproval { summary } => {
-                let reason = format!("需要用户批准后才能执行：{}", summarize_text(&summary, 160));
-                self.deny(tool_call_id, &server_name, &tool_name, reason)
+                self.handle_approval(tool_call_id, &server_name, &tool_name, &identity, summary)
+                    .await
             }
         }
     }
@@ -1058,9 +1237,7 @@ fn assistant_info_from_message(message: &Message) -> Option<AssistantInfo> {
 }
 
 struct EventTranslator {
-    session_id: String,
-    run_id: String,
-    seq: u64,
+    emitter: RunEmitter,
     registry: Arc<ToolRegistry>,
     receipts: Arc<ReceiptTracker>,
     gate: Arc<GateState>,
@@ -1072,16 +1249,13 @@ struct EventTranslator {
 
 impl EventTranslator {
     fn new(
-        session_id: String,
-        run_id: String,
+        emitter: RunEmitter,
         registry: Arc<ToolRegistry>,
         receipts: Arc<ReceiptTracker>,
         gate: Arc<GateState>,
     ) -> Self {
         Self {
-            session_id,
-            run_id,
-            seq: 0,
+            emitter,
             registry,
             receipts,
             gate,
@@ -1092,16 +1266,8 @@ impl EventTranslator {
         }
     }
 
-    fn emit(&mut self, tx: &mpsc::UnboundedSender<AppEvent>, kind: AppEventKind) {
-        self.seq += 1;
-        let event = AppEvent {
-            session_id: self.session_id.clone(),
-            run_id: self.run_id.clone(),
-            seq: self.seq,
-            timestamp: Utc::now(),
-            kind,
-        };
-        let _ = tx.send(event);
+    fn emit(&mut self, _tx: &mpsc::UnboundedSender<AppEvent>, kind: AppEventKind) {
+        self.emitter.emit(kind);
     }
 
     fn identity_for(&self, display_name: &str) -> ToolIdentity {
@@ -1284,6 +1450,7 @@ pub struct AgentAdapter {
     receipts: Arc<ReceiptTracker>,
     gate: Arc<GateState>,
     active_run: Arc<StdMutex<Option<ActiveRun>>>,
+    run_emitter: Arc<StdMutex<Option<RunEmitter>>>,
     run_slot: AsyncMutex<()>,
     run_timeout: Duration,
 }
@@ -1295,6 +1462,7 @@ impl AgentAdapter {
             policy,
             static_tools,
             mcp_services,
+            approval_handler,
             run_timeout,
             max_stop_continues,
             retry,
@@ -1304,12 +1472,15 @@ impl AgentAdapter {
         let receipts = Arc::new(ReceiptTracker::new());
         let gate = Arc::new(GateState::default());
         let active_run = Arc::new(StdMutex::new(Option::<ActiveRun>::None));
+        let run_emitter = Arc::new(StdMutex::new(Option::<RunEmitter>::None));
 
         let mut advertised_static_tools: Vec<Box<dyn AgentTool>> = Vec::new();
         for registration in static_tools {
-            let tool_name = registration.tool.name().to_string();
+            let display_name = registration.tool.name().to_string();
+            let tool_name = logical_static_tool_name(&registration.server_name, &display_name);
             registry.register_static(
                 &registration.server_name,
+                &display_name,
                 &tool_name,
                 registration.target_scope.clone(),
             );
@@ -1329,6 +1500,8 @@ impl AgentAdapter {
             Arc::clone(&registry),
             Arc::clone(&gate),
             Arc::clone(&active_run),
+            Arc::clone(&run_emitter),
+            approval_handler,
         );
 
         let mut agent =
@@ -1360,6 +1533,7 @@ impl AgentAdapter {
             receipts,
             gate,
             active_run,
+            run_emitter,
             run_slot: AsyncMutex::new(()),
             run_timeout,
         }
@@ -1424,9 +1598,17 @@ impl AgentAdapter {
             });
         }
 
-        let mut translator = EventTranslator::new(
+        let emitter = RunEmitter::new(
             request.session_id.clone(),
             request.run_id.clone(),
+            events.clone(),
+        );
+        {
+            let mut slot = self.run_emitter.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(emitter.clone());
+        }
+        let mut translator = EventTranslator::new(
+            emitter,
             Arc::clone(&self.registry),
             Arc::clone(&self.receipts),
             Arc::clone(&self.gate),
@@ -1622,6 +1804,10 @@ impl AgentAdapter {
                 message: message.clone(),
             },
         );
+        {
+            let mut slot = self.run_emitter.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
         tracing::info!(
             session_id = %request.session_id,
             run_id = %request.run_id,

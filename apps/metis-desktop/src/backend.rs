@@ -8,14 +8,19 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use metis_agent::adapter::{AdapterConfig, AdapterError, AgentAdapter, RunOutcome, RunRequest};
+use metis_agent::adapter::{
+    AdapterConfig, AdapterError, AgentAdapter, ApprovalHandler, ApprovalRequest, RunOutcome,
+    RunRequest,
+};
+use metis_agent::builtin_tools::builtin_tool_registrations;
 use metis_agent::connection::{ConnectionTestResult, test_model_connection};
 use metis_agent::mcp::{McpServerConfig as AgentMcpServerConfig, McpService, McpStatus};
-use metis_agent::policy::{ReadOnlyToolPolicy, ToolPolicy};
+use metis_agent::policy::{MetisToolPolicy, ReadOnlyToolPolicy, ToolPolicy};
 use metis_agent::provider::ProviderConfig;
 use metis_core::{
     AppConfig, AppEvent, AppEventKind, AppPaths, CURRENT_MESSAGE_FORMAT_VERSION, ChatMessage,
@@ -23,8 +28,8 @@ use metis_core::{
     RunStatus, SessionCoordinator, SessionInfo, SessionSearchHit, SourceLink, Store,
     ToolCallRecord, ToolPhase, TranslationContext,
 };
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use crate::credentials::{CredentialStore, MODEL_CREDENTIAL_REF, mcp_credential_ref};
@@ -33,9 +38,27 @@ pub const DEFAULT_MCP_SERVER_NAME: &str = "magpie";
 pub const DEFAULT_MCP_ALLOWED_TOOLS: [&str; 2] = ["web_search", "web_fetch"];
 pub const DEFAULT_SESSION_TITLE: &str = "新会话";
 
-const SYSTEM_PROMPT: &str = "你是 Metis，一个简洁、可靠的桌面 AI 助手。默认使用用户的语言回答。\n\
-当问题需要最新信息或明确要求联网搜索时，优先调用已授权的 web_search / web_fetch 工具；没有可用搜索工具时如实说明无法联网搜索，不要编造来源。\n\
-只使用提供的工具；不要声称执行了未执行的工具或未产生的来源。";
+fn build_chat_system_prompt(mcp_connected: bool) -> String {
+    let (os, shell) = if cfg!(windows) {
+        ("Windows", "PowerShell")
+    } else if cfg!(target_os = "macos") {
+        ("macOS", "bash/sh")
+    } else {
+        ("Unix", "bash/sh")
+    };
+    let search_hint = if mcp_connected {
+        "已连接联网搜索工具。"
+    } else {
+        "未连接搜索工具，无法联网时请如实说明。"
+    };
+    format!(
+        "你是 Metis 桌面助手，用用户语言回答。\n\
+环境：{os}，默认 shell：{shell}，工作目录：~/.metis/workspace/。\n\
+内置工具：builtin__read_file、builtin__write_file、builtin__edit_file、builtin__shell。\n\
+机器信息请实际调用 builtin__shell 查询，不要编造；{search_hint}\n\
+不要声称执行了未执行的操作。"
+    )
+}
 
 const TRANSLATION_SYSTEM_PROMPT: &str = "你是一个独立的翻译引擎。将用户消息翻译为中文；如果原文主要是中文，则翻译为英文。\n\
 只输出译文本身，不要解释、不要加引号、不要输出原文。保持原文的语气、格式、数字和专有名词。";
@@ -134,6 +157,35 @@ pub struct SessionSummary {
     pub has_draft: bool,
 }
 
+/// A tool call currently waiting for the user's approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApprovalView {
+    pub tool_call_id: String,
+    pub server_name: String,
+    pub tool_name: String,
+    pub summary: String,
+}
+
+impl PendingApprovalView {
+    /// Model-facing external tool name, e.g. `builtin__shell`.
+    pub fn display_name(&self) -> String {
+        if self.server_name.is_empty() {
+            self.tool_name.clone()
+        } else {
+            format!("{}__{}", self.server_name, self.tool_name)
+        }
+    }
+}
+
+/// Lightweight per-session context meter shown in the status bar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContextMeter {
+    pub message_count: usize,
+    pub estimated_chars: usize,
+    pub estimated_tokens: usize,
+    pub last_turn_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionView {
     pub id: String,
@@ -152,6 +204,8 @@ pub struct SessionView {
     pub failure_step: Option<String>,
     pub failure_reason: Option<String>,
     pub retryable: bool,
+    pub pending_approval: Option<PendingApprovalView>,
+    pub meter: ContextMeter,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -354,6 +408,78 @@ struct RunExecution {
     cancel_notify: Arc<Notify>,
 }
 
+struct PendingApproval {
+    view: PendingApprovalView,
+    decision: oneshot::Sender<bool>,
+}
+
+/// Bridges the agent's async approval gate to the desktop backend.
+struct DesktopApprovalHandler {
+    inner: Weak<BackendInner>,
+    session_id: String,
+}
+
+impl DesktopApprovalHandler {
+    fn new(inner: &Arc<BackendInner>, session_id: &str) -> Self {
+        Self {
+            inner: Arc::downgrade(inner),
+            session_id: session_id.to_string(),
+        }
+    }
+}
+
+struct PendingApprovalGuard {
+    inner: Arc<BackendInner>,
+    key: (String, String),
+}
+
+impl Drop for PendingApprovalGuard {
+    fn drop(&mut self) {
+        let removed = lock(&self.inner.pending_approvals).remove(&self.key);
+        if removed.is_some() {
+            self.inner.emit_snapshot();
+        }
+    }
+}
+
+#[async_trait]
+impl ApprovalHandler for DesktopApprovalHandler {
+    async fn request_approval(&self, request: ApprovalRequest) -> bool {
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        let session_id = if request.session_id.is_empty() {
+            self.session_id.clone()
+        } else {
+            request.session_id.clone()
+        };
+        let key = (session_id, request.tool_call_id.clone());
+        let view = PendingApprovalView {
+            tool_call_id: request.tool_call_id.clone(),
+            server_name: request.server_name.clone(),
+            tool_name: request.tool_name.clone(),
+            summary: request.summary.clone(),
+        };
+        let (decision_tx, decision_rx) = oneshot::channel();
+        {
+            let mut pending = lock(&inner.pending_approvals);
+            pending.insert(
+                key.clone(),
+                PendingApproval {
+                    view,
+                    decision: decision_tx,
+                },
+            );
+        }
+        inner.emit_snapshot();
+        let _guard = PendingApprovalGuard {
+            inner: Arc::clone(&inner),
+            key,
+        };
+        decision_rx.await.unwrap_or(false)
+    }
+}
+
 struct RuntimeState {
     mcp: McpRuntime,
     active_runs: HashMap<String, Arc<ActiveRun>>,
@@ -374,6 +500,7 @@ struct BackendInner {
     recovery: Mutex<RecoveryReport>,
     translation_id: AtomicU64,
     startup_notice: Mutex<Option<Notice>>,
+    pending_approvals: Mutex<HashMap<(String, String), PendingApproval>>,
 }
 
 /// Cheap cloneable handle to the backend runtime.
@@ -490,6 +617,7 @@ impl Backend {
             recovery: Mutex::new(recovery),
             translation_id: AtomicU64::new(0),
             startup_notice: Mutex::new(startup_notice),
+            pending_approvals: Mutex::new(HashMap::new()),
         });
         let backend = Self { inner };
         backend.inner.apply_mcp_runtime(&config);
@@ -1004,6 +1132,28 @@ impl Backend {
         self.inner.cancel_session_run(session_id)
     }
 
+    /// Resolve a pending tool-approval request for a session. `approved = true`
+    /// lets the waiting tool execute; `false` rejects it without dispatch.
+    pub fn resolve_approval(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        approved: bool,
+    ) -> Result<(), String> {
+        let key = (session_id.to_string(), tool_call_id.to_string());
+        let pending = lock(&self.inner.pending_approvals).remove(&key);
+        let Some(pending) = pending else {
+            return Err("没有待确认的工具调用（可能已处理或已取消）".to_string());
+        };
+        let delivered = pending.decision.send(approved).is_ok();
+        self.inner.emit_snapshot();
+        if delivered {
+            Ok(())
+        } else {
+            Err("该审批请求已失效（运行可能已取消）".to_string())
+        }
+    }
+
     // ---- queue management -------------------------------------------------
 
     pub fn edit_queued(
@@ -1392,6 +1542,15 @@ impl BackendInner {
         self.emit(BackendEvent::Snapshot(Box::new(snapshot)));
     }
 
+    fn clear_pending_for_session(&self, session_id: &str) {
+        let mut pending = lock(&self.pending_approvals);
+        pending.retain(|(pending_session, _), _| pending_session != session_id);
+    }
+
+    fn clear_all_pending(&self) {
+        lock(&self.pending_approvals).clear();
+    }
+
     fn snapshot(&self) -> StateSnapshot {
         let config = lock(&self.config).clone();
         let recovery = lock(&self.recovery).clone();
@@ -1574,6 +1733,31 @@ impl BackendInner {
             .iter()
             .any(|message| message.role == MessageRole::User && !message.content.trim().is_empty());
         let retryable = failure_step.is_some() && has_user_message && active_run.is_none();
+        let pending_approval = {
+            let pending = lock(&self.pending_approvals);
+            let mut matches: Vec<&PendingApproval> = pending
+                .iter()
+                .filter(|((pending_session, _), _)| pending_session == session_id)
+                .map(|(_, approval)| approval)
+                .collect();
+            matches.sort_by(|a, b| a.view.tool_call_id.cmp(&b.view.tool_call_id));
+            matches.first().map(|approval| approval.view.clone())
+        };
+        let message_count = messages.len();
+        let estimated_chars: usize = messages
+            .iter()
+            .map(|message| message.content.chars().count())
+            .sum();
+        let estimated_tokens = estimated_chars.div_ceil(4);
+        let last_turn_ms = latest_run
+            .as_ref()
+            .map(|run| (run.updated_at - run.created_at).num_milliseconds().max(0) as u64);
+        let meter = ContextMeter {
+            message_count,
+            estimated_chars,
+            estimated_tokens,
+            last_turn_ms,
+        };
         Some(SessionView {
             id: session.id,
             title: session.title,
@@ -1591,6 +1775,8 @@ impl BackendInner {
             failure_step,
             failure_reason,
             retryable,
+            pending_approval,
+            meter,
         })
     }
 
@@ -1915,7 +2101,7 @@ impl BackendInner {
             .upsert_run(&run)
             .map_err(|error| format!("保存运行状态失败：{error}"))?;
 
-        let adapter = match self.build_chat_adapter(config, api_key) {
+        let adapter = match self.build_chat_adapter(config, api_key, session_id) {
             Ok(adapter) => adapter,
             Err(error) => {
                 let message = format!("无法启动模型请求：{error}");
@@ -1998,6 +2184,7 @@ impl BackendInner {
             created_at: Utc::now(),
         });
         let _ = self.store.set_queue_paused(session_id, true);
+        self.clear_pending_for_session(session_id);
         self.emit(BackendEvent::App(event));
     }
 
@@ -2063,10 +2250,19 @@ impl BackendInner {
     }
 
     fn build_chat_adapter(
-        &self,
+        self: &Arc<Self>,
         config: &AppConfig,
         api_key: &str,
+        session_id: &str,
     ) -> Result<Arc<AgentAdapter>, String> {
+        let (mcp_policy, service, mcp_connected) = {
+            let runtime = lock(&self.runtime);
+            (
+                runtime.mcp.policy.clone(),
+                runtime.mcp.service.clone(),
+                runtime.mcp.view.is_connected(),
+            )
+        };
         let provider = ProviderConfig::new(
             config.model.endpoint.trim(),
             config.model.model_name.trim(),
@@ -2074,14 +2270,16 @@ impl BackendInner {
         )
         .map_err(|error| error.to_string())?
         .with_timeout(MODEL_PROVIDER_TIMEOUT)
-        .with_system_prompt(SYSTEM_PROMPT);
-        let (policy, service) = {
-            let runtime = lock(&self.runtime);
-            (runtime.mcp.policy.clone(), runtime.mcp.service.clone())
-        };
-        let adapter_config = AdapterConfig::new(provider, policy)
+        .with_system_prompt(build_chat_system_prompt(mcp_connected));
+        let policy: Arc<dyn ToolPolicy> =
+            Arc::new(MetisToolPolicy::new(self.paths.clone()).with_mcp_policy(mcp_policy));
+        let mut adapter_config = AdapterConfig::new(provider, policy)
             .with_run_timeout(RUN_TIMEOUT)
-            .with_mcp_service(service);
+            .with_mcp_service(service)
+            .with_approval_handler(Arc::new(DesktopApprovalHandler::new(self, session_id)));
+        for registration in builtin_tool_registrations(&self.paths) {
+            adapter_config = adapter_config.with_registration(registration);
+        }
         Ok(Arc::new(AgentAdapter::new(adapter_config)))
     }
 
@@ -2203,6 +2401,9 @@ impl BackendInner {
             }
             AppEventKind::TextDelta { delta } => {
                 lock(buffer).text.push_str(delta);
+            }
+            AppEventKind::ToolApprovalRequired { .. } => {
+                snapshot_needed = true;
             }
             AppEventKind::ToolRequested { tool_call_id, .. } => {
                 if let Some(record) = self.coordinator.tool_call(tool_call_id) {
@@ -2360,6 +2561,7 @@ impl BackendInner {
             let _ = self.store.set_queue_paused(session_id, true);
         }
 
+        self.clear_pending_for_session(session_id);
         {
             let mut runtime = lock(&self.runtime);
             if runtime
@@ -2385,6 +2587,7 @@ impl BackendInner {
         active.cancel_flag.store(true, Ordering::SeqCst);
         active.cancel_notify.notify_waiters();
         active.adapter.cancel();
+        self.clear_pending_for_session(session_id);
 
         let updated = match self.coordinator.cancel_run(session_id) {
             Ok(run) => run,
@@ -2449,6 +2652,7 @@ impl BackendInner {
             active.cancel_notify.notify_waiters();
             active.adapter.cancel();
         }
+        self.clear_all_pending();
         self.cancel_translation();
     }
 }

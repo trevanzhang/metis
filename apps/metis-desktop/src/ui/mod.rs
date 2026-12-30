@@ -3433,6 +3433,38 @@ impl MetisView {
             .children(stop_button)
             .child(send_button);
 
+        let meter_row = if self.demo_mode {
+            None
+        } else {
+            self.current_session()
+                .map(|session| session.meter.clone())
+                .map(|meter| {
+                    let mut parts = vec![
+                        format!("消息 {}", meter.message_count),
+                        format!(
+                            "约 {} 字符 · 约 {} tokens",
+                            meter.estimated_chars, meter.estimated_tokens
+                        ),
+                    ];
+                    if let Some(ms) = meter.last_turn_ms {
+                        parts.push(format!("上轮 {}", Self::format_elapsed(ms)));
+                    }
+                    div()
+                        .id("context-meter")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .w_full()
+                        .pt(px(4.0))
+                        .text_size(px(10.0))
+                        .font_family(UI_FONT)
+                        .text_color(text_muted())
+                        .child(parts.join(" · "))
+                        .into_any_element()
+                })
+        };
+
         let edit_hint = if self.editing_queue_id.is_some() {
             Some(
                 div()
@@ -3457,6 +3489,7 @@ impl MetisView {
             .pt(px(2.0))
             .children(edit_hint)
             .child(capsule)
+            .children(meter_row)
             .into_any_element()
     }
 
@@ -5633,6 +5666,153 @@ impl MetisView {
         )
     }
 
+    fn render_approval_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let approval = self.current_session()?.pending_approval.clone()?;
+        let session_id = self.session_id.clone();
+        let tool_call_id = approval.tool_call_id.clone();
+        let allow_listener = {
+            let session_id = session_id.clone();
+            let tool_call_id = tool_call_id.clone();
+            cx.listener(
+                move |this,
+                      _event: &ClickEvent,
+                      _window: &mut Window,
+                      cx: &mut Context<MetisView>| {
+                    let result = this
+                        .runtime
+                        .backend()
+                        .map(|backend| backend.resolve_approval(&session_id, &tool_call_id, true));
+                    match result {
+                        Some(Ok(())) => this.notice = None,
+                        Some(Err(error)) => {
+                            this.set_notice(NoticeLevel::Error, error, None);
+                        }
+                        None => {
+                            this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+                        }
+                    }
+                    cx.notify();
+                },
+            )
+        };
+        let reject_listener = cx.listener(
+            move |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                let result = this
+                    .runtime
+                    .backend()
+                    .map(|backend| backend.resolve_approval(&session_id, &tool_call_id, false));
+                match result {
+                    Some(Ok(())) => this.notice = None,
+                    Some(Err(error)) => {
+                        this.set_notice(NoticeLevel::Error, error, None);
+                    }
+                    None => {
+                        this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+                    }
+                }
+                cx.notify();
+            },
+        );
+        let summary_lines: Vec<AnyElement> = approval
+            .summary
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                div()
+                    .text_size(px(12.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_primary())
+                    .child(line.to_string())
+                    .into_any_element()
+            })
+            .collect();
+        let card = div()
+            .id("approval-bar")
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(10.0))
+            .bg(warning_bg())
+            .border_1()
+            .border_color(warning().opacity(0.55))
+            .child(
+                div().flex().flex_row().items_center().gap(px(8.0)).child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_family(UI_FONT)
+                        .text_color(warning())
+                        .child(format!("需要你的确认 · {}", approval.display_name())),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .w_full()
+                    .children(summary_lines),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("approval-reject")
+                            .flex_none()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(surface_raised())
+                            .border_1()
+                            .border_color(divider())
+                            .text_size(px(12.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_primary())
+                            .hover(|style| style.bg(surface_hover()))
+                            .cursor_pointer()
+                            .on_click(reject_listener)
+                            .child("拒绝"),
+                    )
+                    .child(
+                        div()
+                            .id("approval-allow")
+                            .flex_none()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(accent())
+                            .text_size(px(12.0))
+                            .font_family(UI_FONT)
+                            .text_color(bg_top())
+                            .hover(|style| style.opacity(0.85))
+                            .cursor_pointer()
+                            .on_click(allow_listener)
+                            .child("允许执行"),
+                    ),
+            );
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .w_full()
+                .px(px(OUTER_PADDING))
+                .pb(px(6.0))
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     fn render_failure_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.demo_mode {
             return None;
@@ -6216,6 +6396,7 @@ impl Render for MetisView {
         let tool_status = self.render_tool_status(cx);
         let notice = self.render_notice(cx);
         let failure_bar = self.render_failure_bar(cx);
+        let approval_bar = self.render_approval_bar(cx);
         let show_jump = self.reading.show_jump_to_bottom();
         let composer = self.render_composer(window, cx);
 
@@ -6290,6 +6471,7 @@ impl Render for MetisView {
                     .children(tool_status)
                     .children(notice)
                     .children(failure_bar)
+                    .children(approval_bar)
                     .child(composer),
             )
             .children(overlays)

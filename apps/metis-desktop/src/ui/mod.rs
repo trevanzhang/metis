@@ -5,6 +5,7 @@
 //! also implements `EntityInputHandler` so the native Windows IME (Microsoft
 //! Pinyin, etc.) composes directly into the composer.
 
+pub mod appearance;
 pub mod fields;
 pub mod icons;
 pub mod input;
@@ -24,10 +25,10 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, Utc};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, EntityInputHandler, FocusHandle,
-    Focusable, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Focusable, Hsla, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString,
     Subscription, Task, UTF16Selection, Window, WindowControlArea, div, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rgb, rgba,
+    linear_gradient, point, prelude::*, px,
 };
 use metis_agent::ConnectionErrorKind;
 use metis_agent::connection::ConnectionTestResult;
@@ -56,7 +57,7 @@ use crate::platform::windows::window::{
     should_hide_now, show_and_focus, snapshot_placement,
 };
 use crate::runtime::RuntimeBridge;
-use crate::settings::DesktopSettings;
+use crate::settings::{DesktopSettings, ThemePreference};
 use crate::state::{
     AccessModeToggle, COPY_FEEDBACK_DURATION, CopyTarget, DemoState, DisplayMessage, EnterAction,
     EscContext, EscOutcome, FICTIONAL_LONG_DRAFT, MODEL_LABEL_MAX_CHARS, MessageActionState,
@@ -77,13 +78,15 @@ use input::{
 use markdown_view::{markdown_plain_blocks, render_markdown_blocks};
 use memory_skills::{ActionCallback, MemorySkillsAction};
 use theme::{
-    MONO_FONT, OUTER_PADDING, TOP_BAR_HEIGHT, UI_FONT, accent, accent_border, accent_soft,
-    access_full_bg, access_full_border, access_full_text, access_restricted_bg,
-    access_restricted_border, access_restricted_text, bg_top, border, composer_bg, composer_border,
-    composer_focus_border, danger, divider, gradient_end, popup_bg, popup_border, suggestion_bg,
-    suggestion_border, suggestion_hover, surface, surface_hover, surface_raised, text_muted,
-    text_primary, text_secondary, tooltip, tooltip_string, user_bubble, user_bubble_border,
-    warning, warning_bg,
+    MONO_FONT, OUTER_PADDING, ResolvedTheme, TOP_BAR_HEIGHT, UI_FONT, accent, accent_border,
+    accent_soft, access_full_bg, access_full_border, access_full_text, access_restricted_bg,
+    access_restricted_border, access_restricted_text, backdrop_scrim, bg_top, border,
+    border_strong, canvas_transparent, composer_bg, composer_border, composer_focus_border, cta_bg,
+    cta_bg_hover, cta_fg, danger, danger_fg, divider, gradient_end, popup_bg, popup_border,
+    seg_active_bg, seg_bg, shadow_composer, shadow_float, shadow_popup, success, suggestion_bg,
+    suggestion_border, suggestion_hover, surface, surface_hover, surface_raised, surface_subtle,
+    text_muted, text_primary, text_secondary, tile_border, tooltip, tooltip_string, ui_font_bold,
+    user_bubble, user_bubble_border, warning, warning_bg,
 };
 
 const INPUT_PLACEHOLDER: &str = "输入消息，或按 / 呼出命令";
@@ -100,19 +103,35 @@ pub enum TemporaryCard {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
+    General,
     Model,
-    Mcp,
-    Hotkey,
     MemorySkills,
+    Mcp,
 }
 
 impl SettingsTab {
+    const ALL: [SettingsTab; 4] = [
+        SettingsTab::General,
+        SettingsTab::Model,
+        SettingsTab::MemorySkills,
+        SettingsTab::Mcp,
+    ];
+
     fn label(self) -> &'static str {
         match self {
+            SettingsTab::General => "外观与通用",
             SettingsTab::Model => "模型",
-            SettingsTab::Mcp => "MCP",
-            SettingsTab::Hotkey => "快捷键",
             SettingsTab::MemorySkills => "记忆与技能",
+            SettingsTab::Mcp => "MCP",
+        }
+    }
+
+    fn active_field(self) -> FieldId {
+        match self {
+            SettingsTab::General => FieldId::Composer,
+            SettingsTab::Model => FieldId::ModelBaseUrl,
+            SettingsTab::MemorySkills => FieldId::MemoryFactInput,
+            SettingsTab::Mcp => FieldId::McpEndpoint,
         }
     }
 }
@@ -153,9 +172,20 @@ pub struct ViewDeps {
 
 type MoreMenuAction = Box<dyn Fn(&mut MetisView, &mut Window, &mut Context<MetisView>)>;
 
+struct TopBarIconSpec {
+    id: &'static str,
+    icon: icons::UiIcon,
+    icon_size: f32,
+    tooltip_text: &'static str,
+    active: bool,
+    rest_color: Hsla,
+}
+
 pub struct MetisView {
     paths: AppPaths,
     settings: DesktopSettings,
+    resolved_theme: ResolvedTheme,
+    env_theme_override: Option<String>,
     runtime: RuntimeBridge,
     bench: Arc<BenchRecorder>,
     hotkey: Rc<RefCell<HotkeyController>>,
@@ -244,9 +274,18 @@ impl MetisView {
         let fictional_sessions = fictional_resume_sessions();
         let demo_mode = deps.initial_demo.is_some();
         let initial_demo = deps.initial_demo.unwrap_or(DemoState::Empty);
+        let env_theme_override = std::env::var("METIS_THEME").ok();
+        let resolved_theme = theme::resolve_theme(
+            deps.settings.theme,
+            window.appearance(),
+            env_theme_override.as_deref(),
+        );
+        theme::set_active_theme(resolved_theme);
         let mut view = Self {
             paths: deps.paths,
             settings: deps.settings,
+            resolved_theme,
+            env_theme_override,
             runtime: deps.runtime,
             bench: deps.bench,
             hotkey: deps.hotkey,
@@ -320,7 +359,6 @@ impl MetisView {
             simulate_task: None,
             _subscriptions: Vec::new(),
         };
-        let _ = window;
         if demo_mode {
             // Development-only `--demo` entry keeps the Phase 1A fictional
             // visual states available without touching the real backend.
@@ -372,8 +410,21 @@ impl MetisView {
                 cx.notify();
             }
         });
+        let appearance = cx.observe_window_appearance(window, |this, window, cx| {
+            let resolved = theme::resolve_theme(
+                this.settings.theme,
+                window.appearance(),
+                this.env_theme_override.as_deref(),
+            );
+            if resolved != this.resolved_theme {
+                this.resolved_theme = resolved;
+                theme::set_active_theme(resolved);
+                cx.notify();
+            }
+        });
         self._subscriptions.push(activation);
         self._subscriptions.push(bounds);
+        self._subscriptions.push(appearance);
 
         let weak = cx.entity().downgrade();
         window.on_next_frame(move |_window, cx| {
@@ -614,7 +665,7 @@ impl MetisView {
                     self.more_menu_open = false;
                     self.plus_menu_open = false;
                     self.access_mode_toggle.close_menu();
-                    self.open_settings_tab(SettingsTab::Hotkey);
+                    self.open_settings_tab(SettingsTab::General);
                     self.show_window("tray", window, cx);
                     cx.notify();
                 }
@@ -667,12 +718,7 @@ impl MetisView {
         self.plus_menu_open = false;
         self.access_mode_toggle.close_menu();
         self.sync_settings_fields_from_snapshot();
-        self.active_field = match tab {
-            SettingsTab::Model => FieldId::ModelBaseUrl,
-            SettingsTab::Mcp => FieldId::McpEndpoint,
-            SettingsTab::Hotkey => FieldId::Composer,
-            SettingsTab::MemorySkills => FieldId::MemoryFactInput,
-        };
+        self.active_field = tab.active_field();
         if tab == SettingsTab::MemorySkills {
             self.set_field_text(FieldId::MemoryFactInput, "");
             self.refresh_memory_skills_state();
@@ -2415,6 +2461,25 @@ impl MetisView {
         cx.notify();
     }
 
+    fn set_theme_preference(
+        &mut self,
+        pref: ThemePreference,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        // An explicit user click always wins over the startup `METIS_THEME`
+        // preview override so live switching stays interactive.
+        self.env_theme_override = None;
+        self.settings.theme = pref;
+        if let Err(error) = self.settings.save(&self.paths) {
+            tracing::warn!(%error, "failed to persist theme preference");
+        }
+        let resolved = theme::resolve_theme(pref, window.appearance(), None);
+        self.resolved_theme = resolved;
+        theme::set_active_theme(resolved);
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
@@ -2616,12 +2681,8 @@ impl MetisView {
 
     // ----- Rendering helpers ----------------------------------------------
 
-    fn top_bar_button(
-        &self,
-        id: &'static str,
-        label: impl Into<SharedString>,
-        tooltip_text: &'static str,
-        active: bool,
+    fn top_bar_icon_button(
+        spec: TopBarIconSpec,
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
@@ -2634,61 +2695,92 @@ impl MetisView {
             },
         );
         div()
-            .id(id)
+            .id(spec.id)
             .flex_none()
-            .h(px(26.0))
-            .px(px(9.0))
+            .size(px(28.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(9.0))
-            .text_size(px(12.0))
-            .font_family(UI_FONT)
-            .when(active, |el| el.bg(accent_soft()).text_color(accent()))
-            .when(!active, |el| el.text_color(text_secondary()))
-            .hover(|style| style.bg(rgba(0xFFFFFF0F)).text_color(text_primary()))
+            .rounded(px(8.0))
+            .when(spec.active, |el| el.bg(surface_subtle()))
+            .hover(|style| style.bg(surface_hover()))
             .active(|style| style.opacity(0.8))
             .cursor_pointer()
-            .tooltip(tooltip(tooltip_text))
+            .tooltip(tooltip(spec.tooltip_text))
             .on_click(listener)
-            .child(label.into())
+            .child(icons::render_hover_ui_icon(
+                spec.icon,
+                28.0,
+                spec.icon_size,
+                spec.rest_color,
+                text_primary(),
+            ))
             .into_any_element()
     }
 
     fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let title_budget =
-            ((f32::from(window.viewport_size().width) - 224.0) / 13.5).clamp(6.0, 40.0) as usize;
-        let drag_area = {
-            let mut area = div()
-                .id("titlebar-drag-area")
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .flex()
-                .items_center()
-                .pl(px(14.0))
-                .pr(px(6.0))
-                .window_control_area(WindowControlArea::Drag);
-            if let Some(title) = &self.session_title {
-                let elided = truncate_chars(title, title_budget);
-                area = area.child(
-                    div()
-                        .min_w(px(0.0))
-                        .text_size(px(13.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_secondary())
-                        .child(elided),
-                );
-            }
-            area.into_any_element()
-        };
+            ((f32::from(window.viewport_size().width) - 208.0) / 13.5).clamp(4.0, 40.0) as usize;
+        let title = self.session_title.as_deref().unwrap_or("Metis");
+        let elided = truncate_chars(title, title_budget);
+        let drag_area = div()
+            .id("titlebar-drag-area")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .pl(px(16.0))
+            .pr(px(6.0))
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                img(Self::brand_image(self.resolved_theme))
+                    .flex_none()
+                    .size(px(22.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(tile_border()),
+            )
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(13.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_secondary())
+                    .child(elided),
+            )
+            .into_any_element();
 
         let pinned = self.settings.pinned;
-        let more_button = self.top_bar_button(
-            "top-more",
-            "更多",
-            "更多操作：新建 / 恢复 / 任务 / 快捷键设置 / 四态演示 / 退出",
-            self.more_menu_open,
+        let new_button = Self::top_bar_icon_button(
+            TopBarIconSpec {
+                id: "top-new",
+                icon: icons::UiIcon::Plus,
+                icon_size: 14.0,
+                tooltip_text: "新建对话",
+                active: false,
+                rest_color: text_muted(),
+            },
+            cx,
+            |this, window, cx| {
+                this.new_session(window, cx);
+            },
+        );
+        let more_button = Self::top_bar_icon_button(
+            TopBarIconSpec {
+                id: "top-more",
+                icon: icons::UiIcon::More,
+                icon_size: 15.0,
+                tooltip_text: "更多操作：新建 / 恢复 / 任务 / 快捷键设置 / 四态演示 / 退出",
+                active: self.more_menu_open,
+                rest_color: if self.more_menu_open {
+                    text_primary()
+                } else {
+                    text_muted()
+                },
+            },
             cx,
             |this, _window, cx| {
                 this.plus_menu_open = false;
@@ -2697,26 +2789,38 @@ impl MetisView {
                 cx.notify();
             },
         );
-        let pin_button = self.top_bar_button(
-            "top-pin",
-            if pinned { "已固定" } else { "固定" },
-            if pinned {
-                "取消固定（当前失去焦点不隐藏）"
-            } else {
-                "固定窗口（失去焦点不隐藏）"
+        let pin_button = Self::top_bar_icon_button(
+            TopBarIconSpec {
+                id: "top-pin",
+                icon: if pinned {
+                    icons::UiIcon::PinFilled
+                } else {
+                    icons::UiIcon::Pin
+                },
+                icon_size: 14.0,
+                tooltip_text: if pinned {
+                    "取消固定（当前失去焦点不隐藏）"
+                } else {
+                    "固定窗口（失去焦点不隐藏）"
+                },
+                active: pinned,
+                rest_color: if pinned { text_primary() } else { text_muted() },
             },
-            pinned,
             cx,
             |this, _window, cx| {
                 let next = !this.settings.pinned;
                 this.set_pinned(next, cx);
             },
         );
-        let hide_button = self.top_bar_button(
-            "top-hide",
-            "隐藏",
-            "隐藏窗口（Esc），并恢复之前的焦点窗口",
-            false,
+        let hide_button = Self::top_bar_icon_button(
+            TopBarIconSpec {
+                id: "top-hide",
+                icon: icons::UiIcon::Minimize,
+                icon_size: 14.0,
+                tooltip_text: "隐藏窗口（Esc），并恢复之前的焦点窗口",
+                active: false,
+                rest_color: text_muted(),
+            },
             cx,
             |this, window, cx| {
                 this.hide_window_internal(true, window, cx);
@@ -2730,6 +2834,8 @@ impl MetisView {
             .flex()
             .flex_row()
             .items_center()
+            .border_b_1()
+            .border_color(divider())
             .child(drag_area)
             .child(
                 div()
@@ -2738,9 +2844,10 @@ impl MetisView {
                     .flex_row()
                     .items_center()
                     .gap(px(2.0))
-                    .pr(px(8.0))
-                    .child(more_button)
+                    .pr(px(10.0))
+                    .child(new_button)
                     .child(pin_button)
+                    .child(more_button)
                     .child(hide_button),
             )
             .into_any_element()
@@ -2758,39 +2865,72 @@ impl MetisView {
         } else {
             root = root.bg(linear_gradient(
                 180.0,
-                linear_color_stop(bg_top(), 0.0),
-                linear_color_stop(gradient_end(), 1.0),
+                linear_color_stop(gradient_end(), 0.0),
+                linear_color_stop(bg_top(), 0.45),
             ));
         }
         root.into_any_element()
     }
 
-    fn welcome_brand_image() -> Arc<Image> {
-        static BRAND_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
-        BRAND_IMAGE
-            .get_or_init(|| {
-                const ICON_PNG: &[u8] =
-                    include_bytes!("../../../../assets/branding/metis-icon-512.png");
-                Arc::new(Image::from_bytes(ImageFormat::Png, ICON_PNG.to_vec()))
-            })
-            .clone()
+    fn brand_image(theme: ResolvedTheme) -> Arc<Image> {
+        static CERAMIC_BRAND: OnceLock<Arc<Image>> = OnceLock::new();
+        static OBSIDIAN_BRAND: OnceLock<Arc<Image>> = OnceLock::new();
+        match theme {
+            ResolvedTheme::Ceramic => CERAMIC_BRAND
+                .get_or_init(|| {
+                    const ICON_PNG: &[u8] =
+                        include_bytes!("../../../../assets/branding/metis-icon-512.png");
+                    Arc::new(Image::from_bytes(ImageFormat::Png, ICON_PNG.to_vec()))
+                })
+                .clone(),
+            ResolvedTheme::Obsidian => OBSIDIAN_BRAND
+                .get_or_init(|| {
+                    const ICON_PNG: &[u8] =
+                        include_bytes!("../../../../assets/branding/metis-icon-dark-512.png");
+                    Arc::new(Image::from_bytes(ImageFormat::Png, ICON_PNG.to_vec()))
+                })
+                .clone(),
+        }
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mark = img(Self::welcome_brand_image())
-            .size(px(56.0))
-            .rounded(px(14.0));
+        let tile = div()
+            .flex_none()
+            .size(px(72.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .rounded(px(19.0))
+            .border_1()
+            .border_color(tile_border())
+            .shadow(shadow_composer())
+            .child(
+                img(Self::brand_image(self.resolved_theme))
+                    .size(px(72.0))
+                    .rounded(px(19.0)),
+            );
         let title = div()
-            .mt(px(16.0))
-            .text_size(px(26.0))
-            .line_height(px(34.0))
-            .font_family(UI_FONT)
+            .mt(px(18.0))
+            .text_size(px(19.0))
+            .line_height(px(26.0))
+            .font(ui_font_bold())
             .text_color(text_primary())
-            .child("想聊点什么？");
+            .child("今天想处理什么？");
+        let subtitle = div()
+            .mt(px(6.0))
+            .text_size(px(13.0))
+            .font_family(UI_FONT)
+            .text_color(text_muted())
+            .child("四个核心原语 · 按需挂载本地技能与 MCP");
 
-        let suggestions = ["问个问题", "翻译文本", "联网搜索"];
+        let suggestions = [
+            ("问个问题", "chat"),
+            ("翻译文本", "translate"),
+            ("联网搜索", "mcp"),
+        ];
         let mut suggestion_rows: Vec<AnyElement> = Vec::new();
-        for suggestion in suggestions {
+        for (suggestion, tag) in suggestions {
             let listener = cx.listener(
                 move |this: &mut MetisView,
                       _event: &ClickEvent,
@@ -2832,20 +2972,39 @@ impl MetisView {
             suggestion_rows.push(
                 div()
                     .id(SharedString::from(format!("suggestion-{suggestion}")))
-                    .px(px(16.0))
-                    .py(px(9.0))
-                    .rounded_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(12.0))
                     .bg(suggestion_bg())
                     .border_1()
                     .border_color(suggestion_border())
                     .text_size(px(13.0))
                     .font_family(UI_FONT)
                     .text_color(text_secondary())
-                    .hover(|style| style.bg(suggestion_hover()).text_color(text_primary()))
+                    .hover(|style| {
+                        style
+                            .bg(suggestion_hover())
+                            .border_color(border_strong())
+                            .text_color(text_primary())
+                    })
                     .active(|style| style.opacity(0.8))
                     .cursor_pointer()
                     .on_click(listener)
-                    .child(suggestion)
+                    .child(div().flex_1().min_w(px(0.0)).truncate().child(suggestion))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .font_family(MONO_FONT)
+                            .text_color(text_muted())
+                            .child(tag),
+                    )
                     .into_any_element(),
             );
         }
@@ -2853,26 +3012,24 @@ impl MetisView {
         div()
             .flex_1()
             .min_h(px(0.0))
+            .w_full()
             .flex()
             .flex_col()
+            .items_center()
+            .justify_center()
             .px(px(OUTER_PADDING))
             .pb(px(10.0))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .child(mark)
-                    .child(title),
-            )
+            .child(tile)
+            .child(title)
+            .child(subtitle)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .items_start()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
+                    .w_full()
+                    .max_w(px(360.0))
+                    .mt(px(20.0))
                     .children(suggestion_rows),
             )
             .into_any_element()
@@ -2978,7 +3135,10 @@ impl MetisView {
                                     .gap(px(4.0))
                                     .child(
                                         div()
-                                            .rounded(px(14.0))
+                                            .rounded_tl(px(16.0))
+                                            .rounded_tr(px(16.0))
+                                            .rounded_bl(px(16.0))
+                                            .rounded_br(px(5.0))
                                             .bg(user_bubble())
                                             .border_1()
                                             .border_color(user_bubble_border())
@@ -3052,25 +3212,80 @@ impl MetisView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
+                    .gap(px(20.0))
                     .w_full()
                     .px(px(OUTER_PADDING))
-                    .pt(px(8.0))
-                    .pb(px(14.0))
+                    .pt(px(16.0))
+                    .pb(px(32.0))
                     .on_children_prepainted(move |children, _window, _cx| {
                         *message_bounds.borrow_mut() = children;
                     })
                     .children(rendered),
             );
 
-        div()
+        let fade_mask = div()
+            .absolute()
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .h(px(28.0))
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(canvas_transparent(), 0.0),
+                linear_color_stop(bg_top(), 1.0),
+            ));
+
+        let mut shell = div()
+            .relative()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .flex()
-            .flex_col()
             .child(conversation)
-            .into_any_element()
+            .child(fade_mask);
+
+        if self.reading.show_jump_to_bottom() {
+            let jump_listener = cx.listener(
+                |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                    this.jump_to_bottom(cx);
+                },
+            );
+            shell = shell.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(10.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("jump-to-bottom")
+                            .flex_none()
+                            .size(px(30.0))
+                            .rounded_full()
+                            .bg(surface())
+                            .border_1()
+                            .border_color(border_strong())
+                            .shadow(shadow_float())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(surface_hover()))
+                            .tooltip(tooltip("回到底部"))
+                            .on_click(jump_listener)
+                            .child(icons::render_hover_ui_icon(
+                                icons::UiIcon::ArrowDown,
+                                30.0,
+                                14.0,
+                                text_secondary(),
+                                text_primary(),
+                            )),
+                    ),
+            );
+        }
+
+        shell.into_any_element()
     }
 
     fn render_ai_action_bar(
@@ -3594,12 +3809,13 @@ impl MetisView {
                         .flex_col()
                         .gap(px(1.0))
                         .w_full()
-                        .rounded(px(10.0))
+                        .rounded(px(12.0))
                         .bg(popup_bg())
                         .border_1()
                         .border_color(popup_border())
                         .p(px(4.0))
                         .occlude()
+                        .shadow(shadow_popup())
                         .children(rows)
                         .child(
                             div()
@@ -3689,17 +3905,13 @@ impl MetisView {
             .flex_none()
             .size(px(28.0))
             .rounded_full()
-            .bg(surface_raised())
+            .bg(surface_subtle())
             .border_1()
-            .border_color(theme::divider())
+            .border_color(border())
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(18.0))
-            .line_height(px(20.0))
-            .font_family(UI_FONT)
-            .text_color(text_secondary())
-            .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
+            .hover(|style| style.bg(surface_hover()))
             .active(|style| style.opacity(0.8))
             .cursor_pointer()
             .tooltip(tooltip("更多输入方式（独立翻译 / 粘贴）"))
@@ -3709,24 +3921,33 @@ impl MetisView {
                 this.plus_menu_open = !this.plus_menu_open;
                 cx.notify();
             }))
-            .child("+");
+            .child(icons::render_hover_ui_icon(
+                icons::UiIcon::Plus,
+                28.0,
+                13.5,
+                text_secondary(),
+                text_primary(),
+            ));
 
         let mode = self.access_mode_toggle.mode();
-        let (access_bg, access_border, access_text, access_label) = if mode.is_full_access() {
-            (
-                access_full_bg(),
-                access_full_border(),
-                access_full_text(),
-                "完全访问 ▾",
-            )
-        } else {
-            (
-                access_restricted_bg(),
-                access_restricted_border(),
-                access_restricted_text(),
-                "限制访问 ▾",
-            )
-        };
+        let (access_bg, access_border, access_text, access_label, access_icon) =
+            if mode.is_full_access() {
+                (
+                    access_full_bg(),
+                    access_full_border(),
+                    access_full_text(),
+                    "完全访问",
+                    icons::UiIcon::Unlock,
+                )
+            } else {
+                (
+                    access_restricted_bg(),
+                    access_restricted_border(),
+                    access_restricted_text(),
+                    "限制访问",
+                    icons::UiIcon::Lock,
+                )
+            };
         let access_button = div()
             .id("composer-access-mode")
             .flex_none()
@@ -3739,6 +3960,7 @@ impl MetisView {
             .flex()
             .items_center()
             .justify_center()
+            .gap(px(5.0))
             .text_size(px(12.0))
             .font_family(UI_FONT)
             .text_color(access_text)
@@ -3754,7 +3976,14 @@ impl MetisView {
                     cx.notify();
                 },
             ))
-            .child(access_label);
+            .child(icons::render_ui_icon(access_icon, 11.5, 11.5, access_text))
+            .child(access_label)
+            .child(icons::render_ui_icon(
+                icons::UiIcon::ChevronDown,
+                10.5,
+                10.5,
+                access_text,
+            ));
 
         let model = self.snapshot.model.clone();
         let model_ready = self.model_ready();
@@ -3783,11 +4012,20 @@ impl MetisView {
             .flex()
             .items_center()
             .justify_center()
+            .gap(px(4.0))
             .text_size(px(11.0))
             .font_family(UI_FONT)
-            .when(model_ready, |el| el.text_color(text_secondary()))
-            .when(!model_ready, |el| el.bg(accent_soft()).text_color(accent()))
-            .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
+            .when(model_ready, |el| {
+                el.text_color(text_secondary())
+                    .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
+            })
+            .when(!model_ready, |el| {
+                el.bg(accent_soft())
+                    .text_color(text_primary())
+                    .border_1()
+                    .border_color(border())
+                    .hover(|style| style.bg(surface_hover()))
+            })
             .cursor_pointer()
             .tooltip(tooltip_string(model_tip))
             .on_click(cx.listener(
@@ -3797,7 +4035,17 @@ impl MetisView {
                     cx.notify();
                 },
             ))
-            .child(div().min_w(px(0.0)).truncate().child(model_label));
+            .child(div().min_w(px(0.0)).truncate().child(model_label))
+            .child(icons::render_ui_icon(
+                icons::UiIcon::ChevronDown,
+                10.5,
+                10.5,
+                if model_ready {
+                    text_secondary()
+                } else {
+                    text_primary()
+                },
+            ));
 
         let has_text = !self.input.content.trim().is_empty();
         let editing_queue = self.editing_queue_id.is_some();
@@ -3823,9 +4071,20 @@ impl MetisView {
                         this.stop_active_run(cx);
                     },
                 ))
-                .child(div().size(px(10.0)).rounded(px(2.0)).bg(rgb(0xFFFFFF)))
+                .child(icons::render_ui_icon(
+                    icons::UiIcon::StopSquare,
+                    30.0,
+                    13.0,
+                    danger_fg(),
+                ))
                 .into_any_element()
         } else {
+            let send_icon = if editing_queue {
+                icons::UiIcon::Check
+            } else {
+                icons::UiIcon::ArrowUp
+            };
+            let send_icon_color = if send_enabled { cta_fg() } else { text_muted() };
             div()
                 .id("composer-send")
                 .flex_none()
@@ -3834,23 +4093,19 @@ impl MetisView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(15.0))
-                .font_family(UI_FONT)
-                .when(send_enabled, |el| el.bg(accent()).text_color(rgb(0xFFFFFF)))
-                .when(!send_enabled, |el| {
-                    el.bg(surface_raised()).text_color(text_muted())
-                })
-                .when(send_enabled, |el| el.hover(|style| style.opacity(0.85)))
-                .when(send_enabled, |el| el.cursor_pointer())
                 .when(send_enabled, |el| {
-                    el.tooltip(tooltip(if editing_queue {
-                        "保存排队消息（Enter）"
-                    } else if self.busy {
-                        "加入待发送队列（Enter）"
-                    } else {
-                        "发送（Enter）"
-                    }))
+                    el.bg(cta_bg())
+                        .hover(|style| style.bg(cta_bg_hover()))
+                        .cursor_pointer()
+                        .tooltip(tooltip(if editing_queue {
+                            "保存排队消息（Enter）"
+                        } else if self.busy {
+                            "加入待发送队列（Enter）"
+                        } else {
+                            "发送（Enter）"
+                        }))
                 })
+                .when(!send_enabled, |el| el.bg(surface_raised()))
                 .on_click(cx.listener(
                     |this,
                      _event: &ClickEvent,
@@ -3864,7 +4119,12 @@ impl MetisView {
                         }
                     },
                 ))
-                .child(if editing_queue { "✓" } else { "↑" })
+                .child(icons::render_ui_icon(
+                    send_icon,
+                    30.0,
+                    14.0,
+                    send_icon_color,
+                ))
                 .into_any_element()
         };
 
@@ -3888,7 +4148,7 @@ impl MetisView {
             .px(px(14.0))
             .pt(px(12.0))
             .pb(px(10.0))
-            .rounded(px(16.0))
+            .rounded(px(18.0))
             .bg(composer_bg())
             .border_1()
             .border_color(if focused {
@@ -3896,13 +4156,13 @@ impl MetisView {
             } else {
                 composer_border()
             })
+            .shadow(shadow_composer())
             .child(input_wrap)
             .child(controls_row);
 
         let edit_hint = if self.editing_queue_id.is_some() {
             Some(
                 div()
-                    .px(px(OUTER_PADDING))
                     .pb(px(4.0))
                     .text_size(px(11.0))
                     .font_family(UI_FONT)
@@ -3919,8 +4179,8 @@ impl MetisView {
             .flex_col()
             .w_full()
             .px(px(OUTER_PADDING))
-            .pb(px(14.0))
-            .pt(px(0.0))
+            .pb(px(16.0))
+            .pt(px(4.0))
             .children(edit_hint)
             .child(capsule)
             .into_any_element()
@@ -3934,138 +4194,157 @@ impl MetisView {
         if tool_calls.is_empty() && !self.busy {
             return None;
         }
-        let mut children: Vec<AnyElement> = Vec::new();
         let active_call = tool_calls.iter().rev().find(|call| {
             matches!(
                 call.phase,
                 ToolPhase::WaitingApproval | ToolPhase::Dispatched | ToolPhase::NotDispatched
             )
         });
-        if self.busy {
-            let status_text = if let Some(call) = active_call {
-                format!("正在执行 {}…", call.tool_name)
-            } else if self.demo_mode {
+        let running = self.busy || active_call.is_some();
+        let status_text = if let Some(call) = active_call {
+            format!("正在执行 {}…", call.tool_name)
+        } else if self.busy {
+            if self.demo_mode {
                 self.tool_status
                     .clone()
                     .unwrap_or_else(|| "思考中…".to_string())
             } else {
                 "思考中…".to_string()
-            };
-            children.push(
+            }
+        } else {
+            String::new()
+        };
+        let total = tool_calls.len();
+        let expanded = self.tool_steps_expanded;
+        let label = if total == 0 {
+            status_text.clone()
+        } else if self.busy && !status_text.is_empty() {
+            format!("{status_text} · 已调用 {total} 个工具")
+        } else {
+            format!("已调用 {total} 个工具")
+        };
+        let dot_color = if running { warning() } else { success() };
+        let toggle_listener = cx.listener(
+            |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                this.tool_steps_expanded = !this.tool_steps_expanded;
+                cx.notify();
+            },
+        );
+        let pill = div()
+            .id("tool-steps-toggle")
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .px(px(11.0))
+            .py(px(6.0))
+            .rounded_full()
+            .bg(surface_subtle())
+            .border_1()
+            .border_color(border())
+            .when(total > 0, |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.bg(surface_hover()).border_color(border_strong()))
+                    .on_click(toggle_listener)
+            })
+            .child(
                 div()
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(accent()))
+                    .gap(px(7.0))
+                    .min_w(px(0.0))
+                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot_color))
                     .child(
                         div()
-                            .flex_1()
                             .min_w(px(0.0))
                             .truncate()
                             .text_size(px(12.0))
                             .font_family(UI_FONT)
                             .text_color(text_secondary())
-                            .child(status_text),
-                    )
-                    .into_any_element(),
-            );
-        }
-        if !tool_calls.is_empty() {
-            let total = tool_calls.len();
-            let expanded = self.tool_steps_expanded;
-            let header_listener = cx.listener(
-                |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
-                    this.tool_steps_expanded = !this.tool_steps_expanded;
-                    cx.notify();
-                },
-            );
-            children.push(
-                div()
-                    .id("tool-steps-toggle")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .w_full()
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.9))
-                    .on_click(header_listener)
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_muted())
-                            .child(format!(
-                                "已调用 {total} 个工具 {}",
-                                if expanded { "▾" } else { "▸" }
-                            )),
-                    )
-                    .into_any_element(),
-            );
-            if expanded {
-                let mut rows: Vec<AnyElement> = Vec::new();
-                for call in tool_calls.iter().rev().take(8) {
-                    let elapsed_ms = (call.updated_at - call.created_at)
-                        .num_milliseconds()
-                        .max(0);
-                    let mut detail = format!(
-                        "{} / {} · {} · 耗时 {} ms · {}",
-                        call.server_name,
-                        call.tool_name,
-                        tool_phase_label(call.phase),
-                        elapsed_ms,
-                        if call.verifiable {
-                            "可核验"
-                        } else {
-                            "不可核验"
-                        }
-                    );
-                    if let Some(summary) = call.summary.as_deref() {
-                        detail.push_str(" · ");
-                        detail.push_str(summary);
+                            .child(label),
+                    ),
+            )
+            .when(total > 0, |el| {
+                el.child(icons::render_hover_ui_icon(
+                    if expanded {
+                        icons::UiIcon::ChevronDown
+                    } else {
+                        icons::UiIcon::ChevronRight
+                    },
+                    14.0,
+                    11.0,
+                    text_muted(),
+                    text_primary(),
+                ))
+            });
+
+        let mut children: Vec<AnyElement> =
+            vec![div().flex().w_full().child(pill).into_any_element()];
+        if total > 0 && expanded {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for call in tool_calls.iter().rev().take(8) {
+                let elapsed_ms = (call.updated_at - call.created_at)
+                    .num_milliseconds()
+                    .max(0);
+                let mut detail = format!(
+                    "{} / {} · {} · 耗时 {} ms · {}",
+                    call.server_name,
+                    call.tool_name,
+                    tool_phase_label(call.phase),
+                    elapsed_ms,
+                    if call.verifiable {
+                        "可核验"
+                    } else {
+                        "不可核验"
                     }
-                    if let Some(error) = call.error.as_deref() {
-                        detail.push_str(" · 错误：");
-                        detail.push_str(error);
-                    }
-                    let failed = matches!(
-                        call.phase,
-                        ToolPhase::Failed | ToolPhase::Denied | ToolPhase::Unknown
-                    );
-                    rows.push(
-                        div()
-                            .w_full()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(surface())
-                            .text_size(px(11.0))
-                            .font_family(MONO_FONT)
-                            .text_color(if failed { danger() } else { text_secondary() })
-                            .child(detail)
-                            .into_any_element(),
-                    );
+                );
+                if let Some(summary) = call.summary.as_deref() {
+                    detail.push_str(" · ");
+                    detail.push_str(summary);
                 }
-                children.push(
+                if let Some(error) = call.error.as_deref() {
+                    detail.push_str(" · 错误：");
+                    detail.push_str(error);
+                }
+                let failed = matches!(
+                    call.phase,
+                    ToolPhase::Failed | ToolPhase::Denied | ToolPhase::Unknown
+                );
+                rows.push(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
                         .w_full()
-                        .children(rows)
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .text_size(px(11.0))
+                        .font_family(MONO_FONT)
+                        .text_color(if failed { danger() } else { text_secondary() })
+                        .child(detail)
                         .into_any_element(),
                 );
             }
+            children.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(12.0))
+                    .bg(surface())
+                    .border_1()
+                    .border_color(border())
+                    .children(rows)
+                    .into_any_element(),
+            );
         }
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .w_full()
                 .px(px(OUTER_PADDING))
-                .pb(px(6.0))
+                .pb(px(8.0))
                 .children(children)
                 .into_any_element(),
         )
@@ -4114,6 +4393,8 @@ impl MetisView {
         };
 
         let next_demo = self.demo_state.next();
+        let current_theme = self.settings.theme;
+        let next_theme = appearance::next_theme_preference(current_theme);
         let mut rows = vec![
             item(
                 "new",
@@ -4145,8 +4426,26 @@ impl MetisView {
                 }),
             ),
             item(
+                "appearance",
+                "外观与设置".to_string(),
+                None,
+                Box::new(|this, _window, cx| {
+                    this.open_settings_tab(SettingsTab::General);
+                    cx.notify();
+                }),
+            ),
+            item(
+                "theme-cycle",
+                format!("切换主题（当前：{}）", current_theme.label()),
+                Some("主题"),
+                Box::new(move |this, window, cx| {
+                    this.more_menu_open = false;
+                    this.set_theme_preference(next_theme, window, cx);
+                }),
+            ),
+            item(
                 "settings",
-                "设置…".to_string(),
+                "模型设置…".to_string(),
                 None,
                 Box::new(|this, _window, cx| {
                     this.open_settings_tab(SettingsTab::Model);
@@ -4158,7 +4457,7 @@ impl MetisView {
                 "快捷键设置".to_string(),
                 None,
                 Box::new(|this, _window, cx| {
-                    this.open_settings_tab(SettingsTab::Hotkey);
+                    this.open_settings_tab(SettingsTab::General);
                     cx.notify();
                 }),
             ),
@@ -4196,18 +4495,13 @@ impl MetisView {
             .top(px(TOP_BAR_HEIGHT - 4.0))
             .right(px(8.0))
             .w(px(menu_width))
-            .rounded(px(10.0))
+            .rounded(px(12.0))
             .bg(popup_bg())
             .border_1()
             .border_color(popup_border())
             .p(px(5.0))
             .occlude()
-            .shadow(vec![gpui::BoxShadow {
-                color: rgba(0x00000080).into(),
-                blur_radius: px(18.0),
-                spread_radius: px(0.0),
-                offset: point(px(0.0), px(6.0)),
-            }])
+            .shadow(shadow_popup())
             .flex()
             .flex_col()
             .gap(px(1.0))
@@ -4262,12 +4556,7 @@ impl MetisView {
             .border_color(popup_border())
             .p(px(5.0))
             .occlude()
-            .shadow(vec![gpui::BoxShadow {
-                color: rgba(0x00000080).into(),
-                blur_radius: px(18.0),
-                spread_radius: px(0.0),
-                offset: point(px(0.0), px(6.0)),
-            }])
+            .shadow(shadow_popup())
             .child(
                 div()
                     .id("plus-menu-translate")
@@ -4366,10 +4655,13 @@ impl MetisView {
                     div()
                         .flex_none()
                         .w(px(14.0))
-                        .text_size(px(12.0))
-                        .font_family(UI_FONT)
-                        .text_color(if selected { accent() } else { text_muted() })
-                        .child(if selected { "✓" } else { "" }),
+                        .flex()
+                        .items_center()
+                        .child(if selected {
+                            icons::render_ui_icon(icons::UiIcon::Check, 12.0, 11.0, accent())
+                        } else {
+                            div().into_any_element()
+                        }),
                 )
                 .child(
                     div()
@@ -4410,12 +4702,7 @@ impl MetisView {
             .flex_col()
             .gap(px(2.0))
             .occlude()
-            .shadow(vec![gpui::BoxShadow {
-                color: rgba(0x00000080).into(),
-                blur_radius: px(18.0),
-                spread_radius: px(0.0),
-                offset: point(px(0.0), px(6.0)),
-            }])
+            .shadow(shadow_popup())
             .child(item(
                 AccessMode::Restricted,
                 "限制访问",
@@ -4500,26 +4787,31 @@ impl MetisView {
             .rounded(px(7.0))
             .border_1()
             .border_color(if primary && enabled {
-                accent_border()
+                cta_bg()
             } else {
-                divider()
+                border()
             })
             .bg(if primary && enabled {
-                accent()
-            } else {
+                cta_bg()
+            } else if enabled {
                 surface_raised()
+            } else {
+                surface()
             })
             .text_size(px(12.0))
             .font_family(UI_FONT)
             .text_color(if primary && enabled {
-                bg_top()
+                cta_fg()
             } else if enabled {
                 text_primary()
             } else {
                 text_muted()
             })
-            .when(enabled, |el| {
-                el.hover(|style| style.opacity(0.85)).cursor_pointer()
+            .when(primary && enabled, |el| {
+                el.hover(|style| style.bg(cta_bg_hover())).cursor_pointer()
+            })
+            .when(!primary && enabled, |el| {
+                el.hover(|style| style.bg(surface_hover())).cursor_pointer()
             });
         if enabled {
             button = button.on_click(cx.listener(
@@ -4788,12 +5080,7 @@ impl MetisView {
 
     fn render_settings_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut tabs: Vec<AnyElement> = Vec::new();
-        for tab in [
-            SettingsTab::Model,
-            SettingsTab::Mcp,
-            SettingsTab::Hotkey,
-            SettingsTab::MemorySkills,
-        ] {
+        for tab in SettingsTab::ALL {
             let selected = self.settings_tab == tab;
             let listener = cx.listener(
                 move |this: &mut MetisView,
@@ -4803,12 +5090,7 @@ impl MetisView {
                     this.settings_tab = tab;
                     this.settings_error = None;
                     this.settings_info = None;
-                    this.active_field = match tab {
-                        SettingsTab::Model => FieldId::ModelBaseUrl,
-                        SettingsTab::Mcp => FieldId::McpEndpoint,
-                        SettingsTab::Hotkey => FieldId::Composer,
-                        SettingsTab::MemorySkills => FieldId::MemoryFactInput,
-                    };
+                    this.active_field = tab.active_field();
                     if !this.settings_dirty {
                         this.sync_settings_fields_from_snapshot();
                     }
@@ -4823,38 +5105,179 @@ impl MetisView {
             tabs.push(
                 div()
                     .id(SharedString::from(format!("settings-tab-{}", tab.label())))
-                    .flex_none()
-                    .px(px(10.0))
-                    .py(px(5.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(4.0))
+                    .py(px(6.0))
                     .rounded(px(7.0))
-                    .bg(if selected { accent_soft() } else { surface() })
-                    .border_1()
-                    .border_color(if selected { accent_border() } else { divider() })
+                    .when(selected, |el| {
+                        el.bg(seg_active_bg())
+                            .text_color(text_primary())
+                            .shadow(shadow_float())
+                    })
+                    .when(!selected, |el| {
+                        el.text_color(text_muted())
+                            .hover(|style| style.text_color(text_secondary()))
+                    })
                     .text_size(px(12.0))
                     .font_family(UI_FONT)
-                    .text_color(if selected { accent() } else { text_secondary() })
-                    .hover(|style| style.bg(surface_hover()))
                     .cursor_pointer()
                     .on_click(listener)
                     .child(tab.label())
                     .into_any_element(),
             );
         }
+        let close_listener = cx.listener(
+            |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                this.close_temporary_card();
+                window.focus(&this.focus_handle);
+                cx.notify();
+            },
+        );
         div()
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
+            .flex_col()
+            .gap(px(12.0))
             .w_full()
             .child(
                 div()
-                    .text_size(px(15.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_primary())
-                    .child("设置"),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font(ui_font_bold())
+                            .text_color(text_primary())
+                            .child("设置"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-close")
+                            .flex_none()
+                            .size(px(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.0))
+                            .hover(|style| style.bg(surface_hover()))
+                            .cursor_pointer()
+                            .tooltip(tooltip("关闭（Esc）"))
+                            .on_click(close_listener)
+                            .child(icons::render_hover_ui_icon(
+                                icons::UiIcon::Close,
+                                28.0,
+                                13.0,
+                                text_muted(),
+                                text_primary(),
+                            )),
+                    ),
             )
-            .child(div().flex().flex_row().gap(px(4.0)).children(tabs))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .w_full()
+                    .p(px(3.0))
+                    .rounded(px(10.0))
+                    .bg(seg_bg())
+                    .border_1()
+                    .border_color(border())
+                    .children(tabs),
+            )
+            .into_any_element()
+    }
+
+    fn render_general_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            div()
+                .text_size(px(12.0))
+                .font_family(UI_FONT)
+                .text_color(text_secondary())
+                .child("主题外观")
+                .into_any_element(),
+        );
+        children.push(appearance::render_theme_selector(
+            self.settings.theme,
+            cx,
+            |this: &mut MetisView,
+             pref: ThemePreference,
+             window: &mut Window,
+             cx: &mut Context<MetisView>| {
+                this.set_theme_preference(pref, window, cx);
+            },
+        ));
+        children.push(
+            div()
+                .pt(px(4.0))
+                .text_size(px(12.0))
+                .font_family(UI_FONT)
+                .text_color(text_secondary())
+                .child("窗口行为")
+                .into_any_element(),
+        );
+        let pinned = self.settings.pinned;
+        let pin_control = div()
+            .id("general-pin-toggle")
+            .flex_none()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(if pinned {
+                accent_soft()
+            } else {
+                surface_subtle()
+            })
+            .border_1()
+            .border_color(if pinned { accent_border() } else { border() })
+            .text_size(px(12.0))
+            .font_family(UI_FONT)
+            .text_color(if pinned {
+                text_primary()
+            } else {
+                text_secondary()
+            })
+            .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
+            .cursor_pointer()
+            .on_click(cx.listener(
+                |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                    let next = !this.settings.pinned;
+                    this.set_pinned(next, cx);
+                },
+            ))
+            .child(if pinned { "已固定" } else { "固定" })
+            .into_any_element();
+        children.push(appearance::preference_group([appearance::preference_row(
+            "窗口置顶",
+            Some("固定窗口：切换到其他应用或失去焦点时不自动隐藏"),
+            pin_control,
+            false,
+        )]));
+        children.push(
+            div()
+                .pt(px(4.0))
+                .text_size(px(12.0))
+                .font_family(UI_FONT)
+                .text_color(text_secondary())
+                .child("全局呼出快捷键")
+                .into_any_element(),
+        );
+        children.push(self.render_hotkey_settings(cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .children(children)
             .into_any_element()
     }
 
@@ -5785,9 +6208,9 @@ impl MetisView {
             }
         }
         let content = match self.settings_tab {
+            SettingsTab::General => self.render_general_settings(cx),
             SettingsTab::Model => self.render_model_settings(window, cx),
             SettingsTab::Mcp => self.render_mcp_settings(window, cx),
-            SettingsTab::Hotkey => self.render_hotkey_settings(cx),
             SettingsTab::MemorySkills => self.render_memory_skills_settings(window, cx),
         };
         children.push(content);
@@ -6168,17 +6591,12 @@ impl MetisView {
                 (f32::from(window.viewport_size().height) - 96.0).max(240.0)
             ))
             .overflow_hidden()
-            .rounded(px(12.0))
+            .rounded(px(14.0))
             .bg(popup_bg())
             .border_1()
             .border_color(popup_border())
             .p(px(16.0))
-            .shadow(vec![gpui::BoxShadow {
-                color: rgba(0x00000099).into(),
-                blur_radius: px(24.0),
-                spread_radius: px(0.0),
-                offset: point(px(0.0), px(8.0)),
-            }])
+            .shadow(shadow_popup())
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -6195,7 +6613,9 @@ impl MetisView {
                         .px(px(12.0))
                         .py(px(6.0))
                         .rounded(px(7.0))
-                        .bg(surface_raised())
+                        .bg(surface_subtle())
+                        .border_1()
+                        .border_color(border())
                         .text_size(px(12.0))
                         .font_family(UI_FONT)
                         .text_color(text_primary())
@@ -6218,6 +6638,7 @@ impl MetisView {
                 .flex()
                 .items_center()
                 .justify_center()
+                .bg(backdrop_scrim())
                 .child(card_box)
                 .into_any_element(),
         )
@@ -6529,11 +6950,11 @@ impl MetisView {
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(8.0))
-                            .bg(accent())
+                            .bg(cta_bg())
                             .text_size(px(12.0))
                             .font_family(UI_FONT)
-                            .text_color(rgb(0xFFFFFF))
-                            .hover(|style| style.opacity(0.85))
+                            .text_color(cta_fg())
+                            .hover(|style| style.bg(cta_bg_hover()))
                             .cursor_pointer()
                             .on_click(allow_listener)
                             .child("允许本次"),
@@ -6733,7 +7154,7 @@ impl MetisView {
                     .left(px(0.0))
                     .right(px(0.0))
                     .bottom(px(0.0))
-                    .bg(rgba(0x00000099))
+                    .bg(backdrop_scrim())
                     .occlude()
                     .on_mouse_down(MouseButton::Left, cancel_listener)
                     .into_any_element(),
@@ -6814,10 +7235,11 @@ impl MetisView {
                     .child(
                         div()
                             .w(px(360.0))
-                            .rounded(px(12.0))
+                            .rounded(px(14.0))
                             .bg(popup_bg())
                             .border_1()
                             .border_color(popup_border())
+                            .shadow(shadow_popup())
                             .p(px(16.0))
                             .flex()
                             .flex_col()
@@ -7131,6 +7553,7 @@ impl EntityInputHandler for MetisView {
 
 impl Render for MetisView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::set_active_theme(self.resolved_theme);
         let viewport = window.viewport_size();
         let window_width = f32::from(viewport.width).max(1.0);
         let window_height = f32::from(viewport.height).max(1.0);
@@ -7164,7 +7587,6 @@ impl Render for MetisView {
         let notice = self.render_notice(cx);
         let failure_bar = self.render_failure_bar(cx);
         let approval_bar = self.render_approval_bar(cx);
-        let show_jump = self.reading.show_jump_to_bottom();
         let composer = self.render_composer(window, cx);
 
         // Composer capsule height (top padding 12 + input + gap 8 + controls
@@ -7172,39 +7594,6 @@ impl Render for MetisView {
         let composer_height = input_height + 12.0 + 8.0 + 30.0 + 10.0;
 
         let focus_handle = self.focus_handle.clone();
-        let jump_listener = cx.listener(|this, _event: &ClickEvent, _window, cx| {
-            this.jump_to_bottom(cx);
-        });
-
-        let jump_pill = if show_jump {
-            Some(
-                div()
-                    .flex()
-                    .justify_center()
-                    .w_full()
-                    .pb(px(6.0))
-                    .child(
-                        div()
-                            .id("jump-to-bottom")
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .rounded_full()
-                            .bg(popup_bg())
-                            .border_1()
-                            .border_color(accent_border())
-                            .text_size(px(12.0))
-                            .font_family(UI_FONT)
-                            .text_color(accent())
-                            .hover(|style| style.bg(surface_hover()))
-                            .cursor_pointer()
-                            .on_click(jump_listener)
-                            .child("回到底部"),
-                    )
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
 
         let overlays = self.render_overlays(window, composer_height, cx);
 
@@ -7232,7 +7621,6 @@ impl Render for MetisView {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .children(jump_pill)
                     .children(command_menu)
                     .children(queue_panel)
                     .children(tool_status)
@@ -7386,5 +7774,21 @@ mod tests {
             state = state.next();
         }
         assert_eq!(state, DemoState::Empty);
+    }
+
+    #[test]
+    fn settings_tabs_navigate_in_prototype_order() {
+        assert_eq!(
+            SettingsTab::ALL.map(SettingsTab::label),
+            ["外观与通用", "模型", "记忆与技能", "MCP"]
+        );
+        assert_eq!(SettingsTab::ALL[0], SettingsTab::General);
+        assert_eq!(SettingsTab::General.active_field(), FieldId::Composer);
+        assert_eq!(SettingsTab::Model.active_field(), FieldId::ModelBaseUrl);
+        assert_eq!(
+            SettingsTab::MemorySkills.active_field(),
+            FieldId::MemoryFactInput
+        );
+        assert_eq!(SettingsTab::Mcp.active_field(), FieldId::McpEndpoint);
     }
 }

@@ -83,10 +83,10 @@ use theme::{
     access_restricted_border, access_restricted_text, backdrop_scrim, bg_top, border,
     border_strong, canvas_transparent, composer_bg, composer_border, composer_focus_border, cta_bg,
     cta_bg_hover, cta_fg, danger, danger_fg, divider, gradient_end, popup_bg, popup_border,
-    seg_active_bg, seg_bg, shadow_composer, shadow_float, shadow_popup, success, suggestion_bg,
-    suggestion_border, suggestion_hover, surface, surface_hover, surface_raised, surface_subtle,
-    text_muted, text_primary, text_secondary, tile_border, tooltip, tooltip_string, ui_font_bold,
-    user_bubble, user_bubble_border, warning, warning_bg,
+    seg_active_bg, seg_bg, shadow_composer, shadow_float, shadow_popup, success, surface,
+    surface_hover, surface_raised, surface_subtle, text_muted, text_primary, text_secondary,
+    tile_bg, tile_border, tooltip, tooltip_string, ui_font_bold, user_bubble, user_bubble_border,
+    warning, warning_bg,
 };
 
 const INPUT_PLACEHOLDER: &str = "输入消息，或按 / 呼出命令";
@@ -2744,14 +2744,12 @@ impl MetisView {
             .pl(px(16.0))
             .pr(px(6.0))
             .window_control_area(WindowControlArea::Drag)
-            .child(
-                img(Self::brand_image(self.resolved_theme))
-                    .flex_none()
-                    .size(px(22.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(tile_border()),
-            )
+            .child(Self::brand_medallion(
+                self.resolved_theme,
+                24.0,
+                15.0,
+                false,
+            ))
             .child(
                 div()
                     .min_w(px(0.0))
@@ -2882,142 +2880,62 @@ impl MetisView {
         root.into_any_element()
     }
 
-    fn brand_image(theme: ResolvedTheme) -> Arc<Image> {
-        static CERAMIC_BRAND: OnceLock<Arc<Image>> = OnceLock::new();
-        static OBSIDIAN_BRAND: OnceLock<Arc<Image>> = OnceLock::new();
+    fn brand_mark(theme: ResolvedTheme) -> Arc<Image> {
+        static CERAMIC_MARK: OnceLock<Arc<Image>> = OnceLock::new();
+        static OBSIDIAN_MARK: OnceLock<Arc<Image>> = OnceLock::new();
         match theme {
-            ResolvedTheme::Ceramic => CERAMIC_BRAND
+            ResolvedTheme::Ceramic => CERAMIC_MARK
                 .get_or_init(|| {
-                    const ICON_PNG: &[u8] =
-                        include_bytes!("../../../../assets/branding/metis-icon-512.png");
-                    Arc::new(Image::from_bytes(ImageFormat::Png, ICON_PNG.to_vec()))
+                    const MARK_PNG: &[u8] =
+                        include_bytes!("../../../../assets/branding/metis-mark-512.png");
+                    Arc::new(Image::from_bytes(ImageFormat::Png, MARK_PNG.to_vec()))
                 })
                 .clone(),
-            ResolvedTheme::Obsidian => OBSIDIAN_BRAND
+            ResolvedTheme::Obsidian => OBSIDIAN_MARK
                 .get_or_init(|| {
-                    const ICON_PNG: &[u8] =
-                        include_bytes!("../../../../assets/branding/metis-icon-dark-512.png");
-                    Arc::new(Image::from_bytes(ImageFormat::Png, ICON_PNG.to_vec()))
+                    const MARK_PNG: &[u8] =
+                        include_bytes!("../../../../assets/branding/metis-mark-dark-512.png");
+                    Arc::new(Image::from_bytes(ImageFormat::Png, MARK_PNG.to_vec()))
                 })
                 .clone(),
         }
     }
 
-    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tile = div()
+    fn brand_medallion(
+        theme: ResolvedTheme,
+        diameter: f32,
+        mark_size: f32,
+        elevated: bool,
+    ) -> AnyElement {
+        let optical_top = (diameter * 0.03).round();
+        let mut badge = div()
             .flex_none()
-            .size(px(72.0))
+            .size(px(diameter))
             .flex()
             .items_center()
             .justify_center()
             .overflow_hidden()
-            .rounded(px(19.0))
+            .rounded_full()
+            .bg(tile_bg())
             .border_1()
             .border_color(tile_border())
-            .shadow(shadow_composer())
-            .child(
-                img(Self::brand_image(self.resolved_theme))
-                    .size(px(72.0))
-                    .rounded(px(19.0)),
-            );
-        let title = div()
-            .mt(px(18.0))
-            .text_size(px(19.0))
-            .line_height(px(26.0))
-            .font(ui_font_bold())
-            .text_color(text_primary())
-            .child("今天想处理什么？");
-        let subtitle = div()
-            .mt(px(6.0))
-            .text_size(px(13.0))
-            .font_family(UI_FONT)
-            .text_color(text_muted())
-            .child("四个核心原语 · 按需挂载本地技能与 MCP");
-
-        let suggestions = [
-            ("问个问题", "chat"),
-            ("翻译文本", "translate"),
-            ("联网搜索", "mcp"),
-        ];
-        let mut suggestion_rows: Vec<AnyElement> = Vec::new();
-        for (suggestion, tag) in suggestions {
-            let listener = cx.listener(
-                move |this: &mut MetisView,
-                      _event: &ClickEvent,
-                      window: &mut Window,
-                      cx: &mut Context<MetisView>| {
-                    match suggestion {
-                        "翻译文本" => {
-                            this.open_translate_card();
-                        }
-                        "联网搜索" => {
-                            if this.mcp_connected() {
-                                if this.input.content.is_empty() {
-                                    this.input.set_content("请联网搜索：");
-                                    this.command_dismissed = false;
-                                    this.command_selected = 0;
-                                }
-                            } else {
-                                this.set_notice(
-                                    NoticeLevel::Warning,
-                                    "联网搜索工具未连接：请先在设置 → MCP 中配置 Magpie Endpoint（白名单 web_search, web_fetch）并保存。",
-                                    Some(NoticeAction::OpenMcpSettings),
-                                );
-                            }
-                        }
-                        _ => {
-                            // Never overwrite an existing draft; suggestions only fill
-                            // an empty composer and never auto-send.
-                            if this.input.content.is_empty() {
-                                this.input.set_content(suggestion);
-                                this.command_dismissed = false;
-                                this.command_selected = 0;
-                            }
-                        }
-                    }
-                    window.focus(&this.focus_handle);
-                    cx.notify();
-                },
-            );
-            suggestion_rows.push(
-                div()
-                    .id(SharedString::from(format!("suggestion-{suggestion}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .w_full()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(12.0))
-                    .bg(suggestion_bg())
-                    .border_1()
-                    .border_color(suggestion_border())
-                    .text_size(px(13.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_secondary())
-                    .hover(|style| {
-                        style
-                            .bg(suggestion_hover())
-                            .border_color(border_strong())
-                            .text_color(text_primary())
-                    })
-                    .active(|style| style.opacity(0.8))
-                    .cursor_pointer()
-                    .on_click(listener)
-                    .child(div().flex_1().min_w(px(0.0)).truncate().child(suggestion))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.0))
-                            .font_family(MONO_FONT)
-                            .text_color(text_muted())
-                            .child(tag),
-                    )
-                    .into_any_element(),
-            );
+            .pt(px(optical_top))
+            .child(img(Self::brand_mark(theme)).size(px(mark_size)));
+        if elevated {
+            badge = badge.shadow(shadow_composer());
         }
+        badge.into_any_element()
+    }
+
+    fn render_welcome(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let emblem = Self::brand_medallion(self.resolved_theme, 76.0, 46.0, true);
+        let slogan = div()
+            .mt(px(22.0))
+            .text_size(px(16.0))
+            .line_height(px(24.0))
+            .font_family(UI_FONT)
+            .text_color(text_primary())
+            .child("以简驭繁，随势而变。");
 
         div()
             .flex_1()
@@ -3028,20 +2946,9 @@ impl MetisView {
             .items_center()
             .justify_center()
             .px(px(OUTER_PADDING))
-            .pb(px(10.0))
-            .child(tile)
-            .child(title)
-            .child(subtitle)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .w_full()
-                    .max_w(px(360.0))
-                    .mt(px(20.0))
-                    .children(suggestion_rows),
-            )
+            .pb(px(36.0))
+            .child(emblem)
+            .child(slogan)
             .into_any_element()
     }
 

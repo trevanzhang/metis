@@ -87,9 +87,11 @@ fn build_chat_system_prompt(
         "当前访问模式：限制访问（Restricted）——工作区 ~/.metis/workspace/ 读写、常规只读查询（含只读 ~/.metis/config.toml）、记忆写入与技能读取默认放行；越界写入、修改 SOUL.md 或技能文件、系统变更命令会暂停等待用户审批；禁止修改 ~/.metis/config.toml 或访问 %LOCALAPPDATA%\\metis\\。"
     };
     let search_hint = if mcp_connected {
-        "联网搜索工具已连接。"
+        "MCP 联网搜索工具已连接，联网查询优先使用 MCP 工具，也可按需通过 builtin__shell 访问网络。"
+    } else if cfg!(windows) {
+        "未连接专用 MCP 联网搜索工具，但仍可通过 builtin__shell（如 curl.exe / Invoke-WebRequest）或已安装的联网技能访问网络（限制访问模式下发起网络命令会先请求用户确认）。"
     } else {
-        "未连接联网搜索工具，无法联网时如实说明。"
+        "未连接专用 MCP 联网搜索工具，但仍可通过 builtin__shell（如 curl）或已安装的联网技能访问网络（限制访问模式下发起网络命令会先请求用户确认）。"
     };
     let mut prompt = format!(
         "你是 Metis（墨提斯），独立运行在本机的原生桌面端 Agent，拥有自己的主目录 ~/.metis/、工作区 ~/.metis/workspace/、长期记忆与技能体系；你不是 Orca、Claude Code、Codex 或其他任何工具的子会话或附庸。\n\
@@ -4093,27 +4095,6 @@ fn classify_failure(run: &RunState, tool_calls: &[ToolCallRecord]) -> String {
     }
 }
 
-/// Heuristic used by the UI to detect a search request so it can explain how
-/// to configure MCP instead of silently sending a prompt with no search tool.
-pub fn looks_like_search_request(text: &str) -> bool {
-    let lowered = text.to_lowercase();
-    let hints = [
-        "联网搜索",
-        "联网查",
-        "帮我搜",
-        "搜索一下",
-        "搜一下",
-        "查一下最新",
-        "查询最新",
-        "web search",
-        "search the web",
-        "search online",
-        "look up online",
-        "google",
-    ];
-    hints.iter().any(|hint| lowered.contains(hint))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4139,13 +4120,6 @@ mod tests {
         let title = derive_title(&long);
         assert_eq!(title.chars().count(), 25);
         assert!(title.ends_with('…'));
-    }
-
-    #[test]
-    fn search_intent_detection_matches_common_phrases() {
-        assert!(looks_like_search_request("帮我联网搜索一下 Rust 2024"));
-        assert!(looks_like_search_request("search the web for gpui"));
-        assert!(!looks_like_search_request("帮我解释一下 Rust 的所有权"));
     }
 
     #[test]

@@ -572,6 +572,10 @@ async fn system_prompt_states_sovereign_identity_and_live_access_mode() {
         "missing active model name line: {first_prompt}"
     );
     assert!(
+        first_prompt.contains("仍可通过 builtin__shell"),
+        "prompt should tell model it can still access network via builtin__shell when MCP is off: {first_prompt}"
+    );
+    assert!(
         first_prompt.contains("你不是 Orca、Claude Code、Codex 或其他任何工具的子会话或附庸"),
         "missing independence clause: {first_prompt}"
     );

@@ -818,10 +818,6 @@ impl MetisView {
         self.snapshot.model.configured && self.snapshot.model.has_api_key
     }
 
-    fn mcp_connected(&self) -> bool {
-        self.snapshot.mcp.status.is_connected()
-    }
-
     fn set_notice(
         &mut self,
         level: NoticeLevel,
@@ -2831,18 +2827,6 @@ impl MetisView {
             self.command_selected = 0;
             self.mark_first_char();
             self.start_demo_echo(text, cx);
-            cx.notify();
-            return;
-        }
-        if crate::backend::looks_like_search_request(&text)
-            && !self.mcp_connected()
-            && self.model_ready()
-        {
-            self.set_notice(
-                NoticeLevel::Warning,
-                "联网搜索需要先配置并连接 Magpie MCP（白名单 web_search / web_fetch）。普通聊天仍可直接发送。",
-                Some(NoticeAction::OpenMcpSettings),
-            );
             cx.notify();
             return;
         }

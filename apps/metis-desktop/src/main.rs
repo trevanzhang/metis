@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Windows desktop shell for metis (GPUI + Windows API).
 //!
 //! Startup order:
@@ -50,6 +52,17 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let bench_enabled =
         bench_enabled_from_args(&args, std::env::var("METIS_BENCH").ok().as_deref());
+    #[cfg(all(windows, not(debug_assertions)))]
+    if bench_enabled {
+        // Re-attach to the launching terminal when running `--bench-startup` or
+        // `METIS_BENCH=1` in release mode so stderr benchmark summaries remain
+        // visible without spawning a console window on normal launches.
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
     let bench = Arc::new(BenchRecorder::new(bench_enabled));
     bench.set_process_loading_ms(process_loading_ms());
     let initial_demo = parse_demo_state(&args);

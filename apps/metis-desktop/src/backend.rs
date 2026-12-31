@@ -18,7 +18,7 @@ use metis_agent::adapter::{
     AdapterConfig, AdapterError, AgentAdapter, ApprovalHandler, ApprovalRequest, RunOutcome,
     RunRequest,
 };
-use metis_agent::builtin_tools::builtin_tool_registrations;
+use metis_agent::builtin_tools::builtin_tool_registrations_with_secrets;
 use metis_agent::connection::{ConnectionTestResult, test_model_connection};
 use metis_agent::mcp::{McpServerConfig as AgentMcpServerConfig, McpService, McpStatus};
 use metis_agent::policy::{MetisToolPolicy, ReadOnlyToolPolicy, ToolPolicy};
@@ -2704,14 +2704,30 @@ impl BackendInner {
         ));
         let policy: Arc<dyn ToolPolicy> = Arc::new(
             MetisToolPolicy::new(self.paths.clone())
+                .with_shared_skills_dir(self.shared_skills_dir.clone())
                 .with_access_mode(Arc::clone(&self.access_mode))
                 .with_mcp_policy(mcp_policy),
         );
+        let mut active_secrets: Vec<String> = Vec::new();
+        if !api_key.trim().is_empty() {
+            active_secrets.push(api_key.trim().to_string());
+        }
+        for server in &config.mcp_servers {
+            if let Some(reference) = server.credential_ref.as_deref()
+                && let Ok(Some(token)) = self.credentials.get(reference)
+                && !token.trim().is_empty()
+            {
+                active_secrets.push(token.trim().to_string());
+            }
+        }
         let mut adapter_config = AdapterConfig::new(provider, policy)
             .with_run_timeout(RUN_TIMEOUT)
             .with_mcp_service(service)
             .with_approval_handler(Arc::new(DesktopApprovalHandler::new(self, session_id)));
-        for registration in builtin_tool_registrations(&self.paths) {
+        for registration in builtin_tool_registrations_with_secrets(
+            &self.paths,
+            Arc::new(RwLock::new(active_secrets)),
+        ) {
             adapter_config = adapter_config.with_registration(registration);
         }
         Ok(Arc::new(AgentAdapter::new(adapter_config)))

@@ -9,14 +9,34 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use metis_core::AppPaths;
+use metis_core::{AppPaths, SessionId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use crate::backend::{Backend, BackendEvent, StateSnapshot};
+use crate::backend::{Backend, BackendEvent, Notice, NoticeLevel, StateSnapshot};
 use crate::credentials::{CredentialStore, default_credential_store};
 use crate::platform::PlatformEvent;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// UI-originated commands forwarded asynchronously to the background backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiCommand {
+    /// Regenerate the assistant answer `message_id` in place inside
+    /// `session_id`: truncate it and any later turns, then start a fresh run.
+    Regenerate {
+        session_id: SessionId,
+        message_id: String,
+    },
+}
+
+impl UiCommand {
+    pub fn regenerate(session_id: impl Into<String>, message_id: impl Into<String>) -> Self {
+        Self::Regenerate {
+            session_id: session_id.into(),
+            message_id: message_id.into(),
+        }
+    }
+}
 
 /// Handle held by the UI layer to talk to the background runtime.
 pub struct RuntimeBridge {
@@ -24,6 +44,7 @@ pub struct RuntimeBridge {
     runtime: Option<tokio::runtime::Runtime>,
     snapshot: StateSnapshot,
     startup_error: Option<String>,
+    event_tx: Option<UnboundedSender<PlatformEvent>>,
 }
 
 impl RuntimeBridge {
@@ -55,6 +76,7 @@ impl RuntimeBridge {
                     runtime: None,
                     snapshot: StateSnapshot::empty(),
                     startup_error: Some(format!("启动后台运行时失败：{error}")),
+                    event_tx: Some(event_tx),
                 };
             }
         };
@@ -78,6 +100,7 @@ impl RuntimeBridge {
                     runtime: Some(runtime),
                     snapshot,
                     startup_error: None,
+                    event_tx: Some(event_tx),
                 }
             }
             Err(error) => {
@@ -87,6 +110,7 @@ impl RuntimeBridge {
                     runtime: None,
                     snapshot: StateSnapshot::empty(),
                     startup_error: Some(error),
+                    event_tx: Some(event_tx),
                 }
             }
         }
@@ -108,6 +132,62 @@ impl RuntimeBridge {
 
     pub fn startup_error(&self) -> Option<&str> {
         self.startup_error.as_deref()
+    }
+
+    /// Ask the backend to regenerate one assistant answer in place.
+    ///
+    /// Returns `true` when the command was accepted for asynchronous
+    /// execution. Backend failures (unconfigured model, busy session, invalid
+    /// target message, ...) are forwarded to the UI as
+    /// [`BackendEvent::Notice`] with [`NoticeLevel::Error`].
+    pub fn regenerate(&self, session_id: impl Into<String>, message_id: impl Into<String>) -> bool {
+        self.dispatch(UiCommand::regenerate(session_id, message_id))
+    }
+
+    /// Forward a UI command to the background runtime.
+    pub fn dispatch(&self, command: UiCommand) -> bool {
+        let Some(backend) = self.backend.clone() else {
+            let message = self
+                .startup_error
+                .clone()
+                .unwrap_or_else(|| "后台运行时尚未启动".to_string());
+            self.emit_notice(NoticeLevel::Error, message);
+            return false;
+        };
+        let Some(runtime) = self.runtime.as_ref() else {
+            self.emit_notice(NoticeLevel::Error, "后台运行时尚未启动".to_string());
+            return false;
+        };
+        match command {
+            UiCommand::Regenerate {
+                session_id,
+                message_id,
+            } => {
+                let notice_tx = self.event_tx.clone();
+                runtime.spawn(async move {
+                    if let Err(error) = backend.regenerate_message(&session_id, &message_id)
+                        && let Some(tx) = notice_tx
+                    {
+                        let _ = tx.send(PlatformEvent::Backend(BackendEvent::Notice(Notice {
+                            level: NoticeLevel::Error,
+                            message: error,
+                            action: None,
+                        })));
+                    }
+                });
+                true
+            }
+        }
+    }
+
+    fn emit_notice(&self, level: NoticeLevel, message: String) {
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.send(PlatformEvent::Backend(BackendEvent::Notice(Notice {
+                level,
+                message,
+                action: None,
+            })));
+        }
     }
 
     /// Stop the runtime; called on real quit (tray `退出` / more menu).

@@ -74,6 +74,19 @@ pub struct SessionSearchHit {
     pub latest_run_status: Option<RunStatus>,
 }
 
+/// Result of atomically truncating a session's history for a regenerate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruncateForRegenerate {
+    /// Target user prompt message right before the truncated assistant turn.
+    pub target_user_message: ChatMessage,
+    /// All remaining messages in the session (up to and including
+    /// `target_user_message`).
+    pub remaining_messages: Vec<ChatMessage>,
+    /// Number of deleted messages (the target assistant message and any
+    /// trailing turns).
+    pub deleted_count: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ClearSummary {
     pub sessions: u64,
@@ -521,6 +534,146 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|source| db_err("collect messages", source))?;
         rows.into_iter().map(parse_message_raw).collect()
+    }
+
+    /// Atomically truncate the session history at `assistant_message_id`.
+    ///
+    /// The target assistant message and every later message (trailing turns,
+    /// failure notices, ...) are deleted, while the nearest preceding user
+    /// prompt is kept as the anchor for a fresh generation. Runs tied to the
+    /// deleted turns are removed in the same transaction so residual failure
+    /// state cannot outlive the truncated history, and the session's
+    /// `updated_at` is refreshed.
+    ///
+    /// Validation errors (`SessionNotFound`, `InvalidData` for a missing or
+    /// non-assistant target, or an assistant message without a preceding user
+    /// message) leave the database completely untouched.
+    pub fn truncate_for_regenerate(
+        &self,
+        session_id: &str,
+        assistant_message_id: &str,
+    ) -> Result<TruncateForRegenerate, StoreError> {
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| db_err("begin regenerate truncate transaction", source))?;
+        ensure_session_exists(&tx, session_id)?;
+
+        let rows: Vec<(i64, MessageRaw)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT seq, id, session_id, role, content, sources_json,
+                            format_version, provider_metadata_json, created_at
+                     FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
+                )
+                .map_err(|source| db_err("prepare regenerate messages", source))?;
+            let mapped = stmt
+                .query_map([session_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        MessageRaw {
+                            id: row.get(1)?,
+                            session_id: row.get(2)?,
+                            role: row.get(3)?,
+                            content: row.get(4)?,
+                            sources_json: row.get(5)?,
+                            format_version: row.get(6)?,
+                            provider_metadata_json: row.get(7)?,
+                            created_at: row.get(8)?,
+                        },
+                    ))
+                })
+                .map_err(|source| db_err("query regenerate messages", source))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|source| db_err("collect regenerate messages", source))?
+        };
+
+        let mut messages: Vec<(i64, ChatMessage)> = Vec::with_capacity(rows.len());
+        for (seq, raw) in rows {
+            messages.push((seq, parse_message_raw(raw)?));
+        }
+
+        let (assistant_index, assistant_seq) = messages
+            .iter()
+            .enumerate()
+            .find(|(_, (_, message))| message.id == assistant_message_id)
+            .map(|(index, (seq, _))| (index, *seq))
+            .ok_or_else(|| {
+                StoreError::InvalidData(format!(
+                    "message {assistant_message_id} not found in session {session_id}"
+                ))
+            })?;
+
+        let (_, assistant_message) = &messages[assistant_index];
+        if assistant_message.role != MessageRole::Assistant {
+            return Err(StoreError::InvalidData(format!(
+                "message {assistant_message_id} is not an assistant message"
+            )));
+        }
+
+        let target_user_index = messages[..assistant_index]
+            .iter()
+            .rposition(|(_, message)| message.role == MessageRole::User)
+            .ok_or_else(|| {
+                StoreError::InvalidData(format!(
+                    "assistant message {assistant_message_id} has no preceding user message"
+                ))
+            })?;
+
+        // Runs tied to the deleted turns are cleaned up with the messages.
+        let mut run_ids = BTreeSet::new();
+        for (_, message) in &messages[assistant_index..] {
+            if let Some(run_id) = message
+                .provider_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("run_id"))
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.trim().is_empty())
+            {
+                run_ids.insert(run_id.to_string());
+            } else if message.role == MessageRole::Assistant
+                && let Some(run_id) = message.id.strip_prefix("assistant-")
+                && !run_id.is_empty()
+            {
+                run_ids.insert(run_id.to_string());
+            }
+        }
+
+        let deleted = tx
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2",
+                params![session_id, assistant_seq],
+            )
+            .map_err(|source| db_err("delete regenerated messages", source))?;
+        let deleted_count = u64::try_from(deleted).map_err(|_| StoreError::CorruptRow {
+            table: "messages",
+            detail: format!("negative deleted message count {deleted}"),
+        })?;
+
+        for run_id in &run_ids {
+            tx.execute(
+                "DELETE FROM runs WHERE session_id = ?1 AND id = ?2",
+                params![session_id, run_id],
+            )
+            .map_err(|source| db_err("delete truncated run", source))?;
+        }
+
+        touch_session(&tx, session_id, Utc::now())?;
+        tx.commit()
+            .map_err(|source| db_err("commit regenerate truncate", source))?;
+
+        let remaining_messages: Vec<ChatMessage> = messages[..assistant_index]
+            .iter()
+            .map(|(_, message)| message)
+            .cloned()
+            .collect();
+        let target_user_message = messages[target_user_index].1.clone();
+        Ok(TruncateForRegenerate {
+            target_user_message,
+            remaining_messages,
+            deleted_count,
+        })
     }
 
     // ---- runs ---------------------------------------------------------------
@@ -1649,6 +1802,24 @@ mod tests {
         }
     }
 
+    fn assistant_message(
+        session_id: &str,
+        id: &str,
+        content: &str,
+        created_at: DateTime<Utc>,
+    ) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            session_id: session_id.to_string(),
+            role: MessageRole::Assistant,
+            content: content.to_string(),
+            sources: Vec::new(),
+            format_version: 1,
+            provider_metadata: None,
+            created_at,
+        }
+    }
+
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         !needle.is_empty()
             && haystack
@@ -1862,6 +2033,141 @@ mod tests {
             "in progress"
         );
         assert_eq!(store.list_messages(&b.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn truncate_for_regenerate_removes_tail_assistant_turn_and_residual_state() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session("regen-tail").unwrap();
+        let t0 = ts("2026-12-30T10:00:00Z");
+        let user = user_message(&session.id, "u1", "question", t0);
+        store.commit_message(&user).unwrap();
+        let mut assistant = assistant_message(
+            &session.id,
+            "assistant-r1",
+            "old answer",
+            ts("2026-12-30T10:01:00Z"),
+        );
+        assistant.provider_metadata = Some(json!({"run_id": "r1"}));
+        store.append_message(&assistant).unwrap();
+        let notice = ChatMessage {
+            id: "notice-1".into(),
+            session_id: session.id.clone(),
+            role: MessageRole::System,
+            content: "本轮失败（模型）：boom".into(),
+            sources: Vec::new(),
+            format_version: 1,
+            provider_metadata: None,
+            created_at: ts("2026-12-30T10:02:00Z"),
+        };
+        store.append_message(&notice).unwrap();
+        let mut run = RunState::with_id("r1", &session.id, t0);
+        run.status = RunStatus::Failed;
+        store.upsert_run(&run).unwrap();
+
+        let before = store.get_session(&session.id).unwrap().unwrap();
+        let truncated = store
+            .truncate_for_regenerate(&session.id, "assistant-r1")
+            .unwrap();
+        assert_eq!(truncated.target_user_message, user);
+        assert_eq!(truncated.remaining_messages, vec![user.clone()]);
+        assert_eq!(truncated.deleted_count, 2);
+        assert_eq!(store.list_messages(&session.id).unwrap(), vec![user]);
+        assert!(store.get_run("r1").unwrap().is_none());
+        let after = store.get_session(&session.id).unwrap().unwrap();
+        assert!(after.updated_at >= before.updated_at);
+    }
+
+    #[test]
+    fn truncate_for_regenerate_removes_middle_turn_and_all_trailing_turns() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session("regen-middle").unwrap();
+        let mut expected = Vec::new();
+        for index in 0..3u64 {
+            let t = ts("2026-12-30T10:00:00Z") + chrono::Duration::minutes(index as i64 * 2);
+            let user = user_message(
+                &session.id,
+                &format!("u{}", index + 1),
+                &format!("question {}", index + 1),
+                t,
+            );
+            store.commit_message(&user).unwrap();
+            let assistant = assistant_message(
+                &session.id,
+                &format!("a{}", index + 1),
+                &format!("answer {}", index + 1),
+                t + chrono::Duration::seconds(30),
+            );
+            store.append_message(&assistant).unwrap();
+            expected.push(user);
+            expected.push(assistant);
+        }
+
+        // Truncating the second turn drops it and every trailing turn.
+        let truncated = store.truncate_for_regenerate(&session.id, "a2").unwrap();
+        assert_eq!(truncated.target_user_message, expected[2]);
+        assert_eq!(truncated.remaining_messages, expected[..3].to_vec());
+        assert_eq!(truncated.deleted_count, 3);
+        assert_eq!(store.list_messages(&session.id).unwrap(), expected[..3]);
+
+        // Truncating the first turn drops the remaining second prompt too.
+        let truncated = store.truncate_for_regenerate(&session.id, "a1").unwrap();
+        assert_eq!(truncated.target_user_message, expected[0]);
+        assert_eq!(truncated.remaining_messages, expected[..1].to_vec());
+        assert_eq!(truncated.deleted_count, 2);
+        assert_eq!(store.list_messages(&session.id).unwrap(), expected[..1]);
+    }
+
+    #[test]
+    fn truncate_for_regenerate_rejects_invalid_targets_without_modifying_database() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session("regen-errors").unwrap();
+        let user = user_message(&session.id, "u1", "question", ts("2026-12-30T10:00:00Z"));
+        let assistant = assistant_message(&session.id, "a1", "answer", ts("2026-12-30T10:01:00Z"));
+        store.commit_message(&user).unwrap();
+        store.append_message(&assistant).unwrap();
+        let messages_before = store.list_messages(&session.id).unwrap();
+        let session_before = store.get_session(&session.id).unwrap().unwrap();
+
+        // Non-assistant target.
+        let error = store
+            .truncate_for_regenerate(&session.id, "u1")
+            .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidData(_)));
+        // Missing message.
+        let error = store
+            .truncate_for_regenerate(&session.id, "missing")
+            .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidData(_)));
+        // Missing session.
+        let error = store
+            .truncate_for_regenerate("missing-session", "a1")
+            .unwrap_err();
+        assert!(matches!(error, StoreError::SessionNotFound(_)));
+
+        // Assistant message without any preceding user message.
+        let orphan = store.create_session("regen-orphan").unwrap();
+        let orphan_assistant =
+            assistant_message(&orphan.id, "a-orphan", "answer", ts("2026-12-30T10:00:00Z"));
+        store.append_message(&orphan_assistant).unwrap();
+        let error = store
+            .truncate_for_regenerate(&orphan.id, "a-orphan")
+            .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidData(_)));
+        assert_eq!(
+            store.list_messages(&orphan.id).unwrap(),
+            vec![orphan_assistant]
+        );
+
+        // A message id from another session is treated as missing.
+        let error = store.truncate_for_regenerate(&orphan.id, "a1").unwrap_err();
+        assert!(matches!(error, StoreError::InvalidData(_)));
+
+        assert_eq!(store.list_messages(&session.id).unwrap(), messages_before);
+        assert_eq!(
+            store.get_session(&session.id).unwrap().unwrap(),
+            session_before
+        );
     }
 
     #[test]

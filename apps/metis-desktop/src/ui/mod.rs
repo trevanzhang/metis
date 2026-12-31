@@ -81,7 +81,7 @@ use markdown_view::{plain_blocks_from_ast, render_parsed_blocks};
 use memory_skills::{ActionCallback, MemorySkillsAction};
 use theme::{
     MONO_FONT, OUTER_PADDING, ResolvedTheme, SLOGAN_EN_FONT, SLOGAN_ZH_FONT, TOP_BAR_HEIGHT,
-    UI_FONT, accent, accent_border, accent_soft, access_full_bg, access_full_border,
+    UI_FONT, WORDMARK_FONT, accent, accent_border, accent_soft, access_full_bg, access_full_border,
     access_full_text, access_restricted_bg, access_restricted_border, access_restricted_text,
     backdrop_scrim, bg_top, border, border_strong, canvas_transparent, composer_bg,
     composer_border, composer_focus_border, cta_bg, cta_bg_hover, cta_fg, danger, danger_fg,
@@ -3264,10 +3264,56 @@ impl MetisView {
     }
 
     fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let show_welcome = should_show_welcome(&self.messages, self.is_new_session);
         let title_budget =
             ((f32::from(window.viewport_size().width) - 208.0) / 13.5).clamp(4.0, 40.0) as usize;
-        let title = self.session_title.as_deref().unwrap_or("Metis");
-        let elided = truncate_chars(title, title_budget);
+        let title_node: AnyElement = if show_welcome {
+            div()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(15.5))
+                        .font_family(WORDMARK_FONT)
+                        .text_color(text_primary())
+                        .child("Metis"),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(1.0))
+                        .h(px(11.0))
+                        .mt(px(1.0))
+                        .bg(border()),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .pt(px(1.0))
+                        .text_size(px(12.0))
+                        .font_family(SLOGAN_EN_FONT)
+                        .italic()
+                        .text_color(text_muted())
+                        .child("a freehand agent"),
+                )
+                .into_any_element()
+        } else {
+            let title = self.session_title.as_deref().unwrap_or("Metis");
+            let elided = truncate_chars(title, title_budget);
+            div()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(13.0))
+                .font_family(UI_FONT)
+                .text_color(text_secondary())
+                .child(elided)
+                .into_any_element()
+        };
         let drag_area = div()
             .id("titlebar-drag-area")
             .flex_1()
@@ -3285,15 +3331,7 @@ impl MetisView {
                 15.0,
                 false,
             ))
-            .child(
-                div()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_size(px(13.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_secondary())
-                    .child(elided),
-            )
+            .child(title_node)
             .into_any_element();
 
         let pinned = self.settings.pinned;

@@ -30,6 +30,8 @@ pub const MONO_FONT: &str = "Consolas";
 pub const SLOGAN_ZH_FONT: &str = "KaiTi";
 /// Graceful italic serif font for the English welcome slogan (built into Windows/macOS).
 pub const SLOGAN_EN_FONT: &str = "Georgia";
+/// Humanist classical serif font for the Metis title-bar wordmark (built into Windows).
+pub const WORDMARK_FONT: &str = "Palatino Linotype";
 
 /// Theme-calibrated opacity for the background Metis fox silhouette watermark.
 ///

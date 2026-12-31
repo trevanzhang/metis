@@ -576,20 +576,18 @@ pub fn slash_menu_entries_with_models(
 
 pub fn is_model_command_input(input: &str) -> bool {
     let trimmed = input.trim_start();
-    let Some(rest) = trimmed
-        .strip_prefix("/model")
-        .or_else(|| trimmed.strip_prefix("/MODEL"))
-        .or_else(|| {
-            if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("/model") {
-                Some(&trimmed[6..])
-            } else {
-                None
-            }
-        })
-    else {
+    let Some(prefix) = trimmed.get(..6) else {
         return false;
     };
-    rest.chars().next().is_none_or(char::is_whitespace)
+    if !prefix.eq_ignore_ascii_case("/model") {
+        return false;
+    }
+    trimmed
+        .get(6..)
+        .unwrap_or("")
+        .chars()
+        .next()
+        .is_none_or(char::is_whitespace)
 }
 
 /// Filter configured models for `/model` and `/model <query>`, ranking by
@@ -1829,6 +1827,13 @@ mod tests {
             slash_menu_entries_with_models("/model nonexistent", &sessions, &skills, &models);
         assert_eq!(none.len(), 1);
         assert!(matches!(&none[0], SlashMenuEntry::OpenModelSettings));
+
+        // Regression: multi-byte UTF-8 text crossing byte offset 6 must never panic.
+        assert!(!is_model_command_input("Metis的配置文件有什么特别的吗？"));
+        assert!(!is_model_command_input("你好世界"));
+        assert!(!is_model_command_input("/model的"));
+        assert!(is_model_command_input("/MoDeL"));
+        assert!(is_model_command_input("  /MoDeL deepseek"));
     }
 
     #[test]

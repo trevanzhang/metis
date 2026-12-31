@@ -89,7 +89,7 @@ use theme::{
     warning, warning_bg,
 };
 
-const INPUT_PLACEHOLDER: &str = "输入消息，或按 / 呼出命令";
+const INPUT_PLACEHOLDER: &str = "随心输入";
 const MODEL_CHIP_MAX_WIDTH: f32 = 176.0;
 const ACCESS_MENU_WIDTH: f32 = 240.0;
 

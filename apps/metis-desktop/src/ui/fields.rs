@@ -68,7 +68,7 @@ impl FieldId {
 
     pub fn placeholder(self) -> &'static str {
         match self {
-            FieldId::Composer => "输入消息，或按 / 呼出命令",
+            FieldId::Composer => "随心输入",
             FieldId::ModelBaseUrl => "https://api.openai.com/v1",
             FieldId::ModelName => "例如 gpt-4o-mini / deepseek-chat",
             FieldId::ModelApiKey => "sk-…（保存在 Windows 凭据管理器）",

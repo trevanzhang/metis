@@ -9,7 +9,7 @@
 - **薄 Harness、强模型**：随着 AI 模型持续变强，宿主不需要复杂的意图路由、固定工作流模板或几十个窄口径专有工具。给模型 4 个通用原语，把「机巧权变」交还给模型本身。
 - **4 原语内核 + 双轨扩展**：
   - 内置工具固定为 4 个通用原语：`read_file`、`write_file`、`edit_file`、`shell`。
-  - **知识与流程扩展（Skills）**：基于标准 `SKILL.md` 渐进披露，原生兼容 `~/.agents/skills` 公共技能目录与 `~/.metis/skills` 专属目录。
+  - **知识与流程扩展（Skills）**：基于标准 `SKILL.md` 渐进披露；内置 `find-skills` 与 `create-skill` 两个种子技能（首次启动落盘至 `~/.metis/skills`），`/` 菜单仅展示内置命令与专属技能，同时后台自动兼容 `~/.agents/skills` 公共技能库（支持 `/skills` 原地检索）。
   - **外部服务扩展（MCP）**：支持 HTTP/SSE 与 stdio MCP 服务，具备工具白名单、凭据隔离与子进程生命周期清理。
 - **文件优先的长期记忆**：`SOUL.md`、`MEMORY.md`、`memory/<topic>.md` 与 `memory/journal/YYYY-MM.md` 全部以人类可直接阅读编辑的纯 Markdown 存储，配合宿主侧防泄密、防误删护栏与行级撤销历史。
 - **原生轻量桌面体验**：G5 **Obsidian（石墨黑曜石）** / **Ceramic（银白陶瓷）** 双主题与矢量图标体系，完整 GFM Markdown 渲染与 CJK 避头尾排版，零 Electron / Node / Python 宿主依赖。
@@ -76,3 +76,32 @@ cargo build --release -p metis-desktop --locked
 | [docs/architecture.md](docs/architecture.md) | 分层架构、权限安全模型与架构决策（ADR） |
 | [docs/implementation-plan.md](docs/implementation-plan.md) | 已完成里程碑与下一阶段演进路线 |
 | [docs/validation.md](docs/validation.md) | 自动化测试门禁与 Windows 实机验收清单 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 分支策略、Conventional Commits 与 SemVer 发版规范 |
+| [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
+
+## 致谢（Acknowledgements）
+
+Metis 的实现与设计离不开以下优秀的开源项目与开放标准：
+
+### 核心开源依赖
+
+- **[GPUI / Zed](https://github.com/zed-industries/zed)**（Apache-2.0）：高性能原生 GPU 渲染 UI 框架，支撑 Metis G5 桌面壳与双主题体验。
+- **[yoagent](https://github.com/yologdev/yoagent)**（MIT）：原生 Rust Agent 执行内核、流式工具循环与跨平台文件原语。
+- **[Tauri (`tray-icon` / `global-hotkey`)](https://github.com/tauri-apps)**（MIT / Apache-2.0）：系统托盘与全局热键集成。
+- **[Tokio](https://github.com/tokio-rs/tokio)**（MIT）与 **[reqwest](https://github.com/seanmonstar/reqwest)**（MIT / Apache-2.0）：异步运行时与 HTTP / SSE 传输。
+- **[pulldown-cmark](https://github.com/raphlinus/pulldown-cmark)**（MIT）：高性能 GFM Markdown 解析。
+- **[rusqlite](https://github.com/rusqlite/rusqlite)**（MIT）与 **SQLite**（Public Domain）：本地会话、消息持久化与 FTS5 离线全文检索。
+- **[windows-rs](https://github.com/microsoft/windows-rs)**（MIT / Apache-2.0）：Win32 窗口、Credential Manager、DPI 与 Job Object 平台绑定。
+- 以及 Rust 生态中的 [serde](https://github.com/serde-rs/serde)、[tracing](https://github.com/tokio-rs/tracing)、[image](https://github.com/image-rs/image)、[chrono](https://github.com/chronotope/chrono) 等基础库。
+
+### 设计灵感与开放标准
+
+- **Microsoft Freehand** 与 **Pi Agent**：「薄 Harness、强模型、少量通用原语」的核心架构理念。
+- **[Agent Skills 开放生态（skills.sh）](https://skills.sh/)** 与 **[Model Context Protocol（MCP）](https://modelcontextprotocol.io/)**：标准 `SKILL.md` 渐进披露与外部工具协议。
+- **Orca**：文件优先的分层记忆（`SOUL.md` / `MEMORY.md` / 行级审计撤销）与极简桌面交互参考。
+
+## 开源协议（License）
+
+本项目采用 **[MIT License](LICENSE)** 开源。
+
+第三方依赖库各自遵循其原开源协议（主要为 MIT、Apache-2.0 及少量文件级 MPL-2.0 传递依赖）。使用或分发本项目的二进制文件时，请保留相应的版权与许可声明。

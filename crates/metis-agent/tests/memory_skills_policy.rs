@@ -520,14 +520,14 @@ async fn protected_paths_remain_hard_denied_in_both_modes_for_all_tools() {
     let env = test_env();
     let restricted = restricted_policy(&env);
     let full = full_access_policy(&env);
-    let protected = [
-        env.paths.config_path(),
-        env.paths.home_dir.join("mcp.json"),
+
+    // Tier 1: runtime data paths remain hard-denied for both reads and writes.
+    let hard_denied_all = [
         env.paths.database_path(),
         env.paths.memory_history_path(),
         env.paths.data_dir.join("runtime.txt"),
     ];
-    for path in &protected {
+    for path in &hard_denied_all {
         let path_str = path.to_string_lossy().to_string();
         assert!(
             is_protected_path(&env.paths, path),
@@ -556,6 +556,55 @@ async fn protected_paths_remain_hard_denied_in_both_modes_for_all_tools() {
             }
         }
     }
+
+    // Tier 2: config.toml and non-workspace home config files are read-only
+    // (read_file and safe read-only shell allowed; writes/edits/mutating shell hard-denied).
+    let readonly_config = [env.paths.config_path(), env.paths.home_dir.join("mcp.json")];
+    for path in &readonly_config {
+        let path_str = path.to_string_lossy().to_string();
+        assert!(
+            is_protected_path(&env.paths, path),
+            "expected write-protected: {}",
+            path.display()
+        );
+        for (policy, mode) in [(&restricted, "restricted"), (&full, "full")] {
+            assert_eq!(
+                decide(policy, "read_file", json!({"path": &path_str})),
+                ToolPolicyDecision::Allow,
+                "{mode} read_file {path_str}"
+            );
+            assert_eq!(
+                decide(
+                    policy,
+                    "shell",
+                    json!({"command": format!("Get-Content \"{}\"", path.display())})
+                ),
+                ToolPolicyDecision::Allow,
+                "{mode} readonly shell {path_str}"
+            );
+            for (tool, args) in [
+                ("write_file", json!({"path": &path_str, "content": "x"})),
+                (
+                    "edit_file",
+                    json!({"path": &path_str, "old_text": "a", "new_text": "b"}),
+                ),
+                (
+                    "shell",
+                    json!({"command": format!("Set-Content \"{}\" 'hacked'", path.display())}),
+                ),
+                (
+                    "shell",
+                    json!({"command": format!("echo x >> \"{}\"", path.display())}),
+                ),
+            ] {
+                let decision = decide(policy, tool, args);
+                assert!(
+                    matches!(decision, ToolPolicyDecision::Deny { .. }),
+                    "{mode} {tool} {path_str}: {decision:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -568,6 +617,7 @@ fn shell_protected_path_classifier_allows_skills_and_memory_but_denies_hard_redl
         "cat ~/.metis/memory/topic.md".to_string(),
         "cat ~/.metis/MEMORY.md".to_string(),
         "cat ~/.metis/SOUL.md".to_string(),
+        "Get-Content D:\\other-project\\config.toml".to_string(),
         format!(
             "cat \"{}\"",
             env.paths.skills_dir().join("demo/SKILL.md").display()
@@ -584,14 +634,14 @@ fn shell_protected_path_classifier_allows_skills_and_memory_but_denies_hard_redl
         );
     }
 
-    let denied = [
-        "Get-Content config.toml".to_string(),
+    let protected = [
         "Get-Content ~/.metis/metis.db".to_string(),
         "cat ~/.metis/memory-history.json".to_string(),
         "cat memory-history.json".to_string(),
         "cat ~/.metis/mcp.json".to_string(),
         "ls ~/.metis".to_string(),
         "cat ~/.metis/config.toml".to_string(),
+        "Set-Content ..\\config.toml hi".to_string(),
         "cat $env:LOCALAPPDATA/metis/metis.db".to_string(),
         format!("Get-Content \"{}\"", env.paths.config_path().display()),
         format!("Get-Content \"{}\"", env.paths.database_path().display()),
@@ -605,10 +655,10 @@ fn shell_protected_path_classifier_allows_skills_and_memory_but_denies_hard_redl
             env.paths.home_dir.join("mcp.json").display()
         ),
     ];
-    for command in &denied {
+    for command in &protected {
         assert!(
             command_touches_protected_path(&env.paths, command),
-            "expected denied: {command}"
+            "expected protected: {command}"
         );
     }
 
@@ -616,6 +666,8 @@ fn shell_protected_path_classifier_allows_skills_and_memory_but_denies_hard_redl
     for command in [
         "cat ~/.metis/skills/demo/SKILL.md",
         "cat ~/.agents/skills/shared-demo/SKILL.md",
+        "cat ~/.metis/config.toml",
+        "cat ~/.metis/mcp.json",
     ] {
         let decision = decide(&policy, "shell", json!({"command": command}));
         assert!(
@@ -627,9 +679,10 @@ fn shell_protected_path_classifier_allows_skills_and_memory_but_denies_hard_redl
         );
     }
     for command in [
-        "cat ~/.metis/mcp.json",
-        "cat ~/.metis/config.toml",
+        "Set-Content ~/.metis/config.toml 'hacked'",
+        "echo x > ~/.metis/mcp.json",
         "cat memory-history.json",
+        "cat $env:LOCALAPPDATA/metis/metis.db",
     ] {
         let decision = decide(&policy, "shell", json!({"command": command}));
         assert!(

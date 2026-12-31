@@ -222,15 +222,24 @@ impl AppPaths {
         path_within_absolute(&normalized, &shared)
     }
 
+    /// Return `true` when `path` lies inside the runtime data directory
+    /// (`%LOCALAPPDATA%\metis\` or isolated `<METIS_HOME>/data`), which stores
+    /// `metis.db`, `memory-history.json`, and logs and is hard-denied for both
+    /// reads and writes.
+    pub fn is_hard_protected_data_path(&self, path: &Path) -> bool {
+        let normalized = normalize_under(&self.workspace_dir, path);
+        path_within_absolute(&normalized, &self.data_dir)
+    }
+
     /// Return `true` when `path` is a hard-protected location that the Agent
     /// must never modify: anything in the runtime data directory, the
     /// configuration file, or anything under the Metis home directory except
     /// the workspace, `MEMORY.md`, `memory/**`, `SOUL.md`, and `skills/**`.
     pub fn is_hard_protected_path(&self, path: &Path) -> bool {
-        let normalized = normalize_under(&self.workspace_dir, path);
-        if path_within_absolute(&normalized, &self.data_dir) {
+        if self.is_hard_protected_data_path(path) {
             return true;
         }
+        let normalized = normalize_under(&self.workspace_dir, path);
         if path_eq_absolute(&normalized, &self.config_path()) {
             return true;
         }

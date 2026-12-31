@@ -66,7 +66,8 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 | `MEMORY.md` & `memory/**` | 自动放行 | 自动放行（强制脱敏 + 防误删 + 自动审计） | 自动放行（强制脱敏 + 防误删 + 自动审计） | 放行只读检查；保护字面量拦截 `config.toml`/`memory-history.json` |
 | `~/.metis/skills/**` & `~/.agents/skills/**`（含符号链接） | 自动放行 | 触发审批（防提示词注入篡改技能） | 自动放行 | 放行读取与查看；变更/执行受限命令按规则审批 |
 | `SOUL.md` | 自动放行 | 触发审批（防静默篡改人设） | 自动放行 | 同上 |
-| `config.toml`、`metis.db`、`memory-history.json`、`data_dir/**`、未放行根目录文件 | 硬拒绝 | 硬拒绝 | 硬拒绝 | 硬拒绝 |
+| `~/.metis/config.toml`、未放行根目录配置文件 | 自动放行（只读） | 硬拒绝 | 硬拒绝 | 仅放行纯只读查询；写/改/重定向硬拒绝 |
+| `metis.db`、`memory-history.json`、`data_dir/**`（`%LOCALAPPDATA%\metis\`） | 硬拒绝 | 硬拒绝 | 硬拒绝 | 硬拒绝 |
 
 ### 3.3 不可违背的运行时安全不变量
 

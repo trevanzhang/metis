@@ -228,21 +228,34 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     }
 }
 
-/// `true` when `path` lies in hard-protected configuration or runtime data:
-/// anything under `data_dir`, the configuration file, or anything under
-/// `home_dir` except the workspace, `MEMORY.md`, `memory/**`, `SOUL.md`, and
-/// `skills/**`. Symlinks are resolved when possible so a link inside the
-/// workspace cannot expose `~/.metis/config.toml` or `metis.db`, while a
-/// symlinked skill directory pointing outside `home_dir` stays accessible.
-pub fn is_protected_path(paths: &AppPaths, path: &Path) -> bool {
-    if paths.is_hard_protected_path(path) {
+/// `true` when `path` lies in the hard-protected runtime data directory
+/// (`%LOCALAPPDATA%\metis\` or isolated `<METIS_HOME>/data`), including after
+/// resolving symlinks. Runtime data (`metis.db`, `memory-history.json`, logs)
+/// is hard-denied for both reads and writes.
+pub fn is_protected_data_path(paths: &AppPaths, path: &Path) -> bool {
+    if paths.is_hard_protected_data_path(path) {
         return true;
     }
     let real_key = path_key(&canonicalize_best_effort(path));
     let data_key = path_key(&canonicalize_best_effort(&paths.data_dir));
-    if key_within(&real_key, &data_key) {
+    key_within(&real_key, &data_key)
+}
+
+/// `true` when `path` lies in hard-protected configuration or runtime data
+/// that the Agent must never modify: anything under `data_dir`, the
+/// configuration file, or anything under `home_dir` except the workspace,
+/// `MEMORY.md`, `memory/**`, `SOUL.md`, and `skills/**`. Symlinks are resolved
+/// when possible so a link inside the workspace cannot modify
+/// `~/.metis/config.toml` or expose `metis.db`, while a symlinked skill
+/// directory pointing outside `home_dir` stays accessible.
+pub fn is_protected_path(paths: &AppPaths, path: &Path) -> bool {
+    if paths.is_hard_protected_path(path) {
         return true;
     }
+    if is_protected_data_path(paths, path) {
+        return true;
+    }
+    let real_key = path_key(&canonicalize_best_effort(path));
     let home_key = path_key(&canonicalize_best_effort(&paths.home_dir));
     if !key_within(&real_key, &home_key) {
         return false;
@@ -314,6 +327,25 @@ pub fn is_within_workspace_real(paths: &AppPaths, path: &Path) -> bool {
     key_within(&real_key, &workspace_key)
 }
 
+fn read_path_guard(
+    paths: &AppPaths,
+    params: &Value,
+    ctx: &ToolContext,
+) -> Result<PathBuf, ToolError> {
+    let path = params
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ToolError::InvalidArgs("missing 'path' parameter".into()))?;
+    let resolved = resolve_tool_path(paths, path);
+    if is_protected_data_path(paths, &resolved) {
+        return Err(ToolError::Failed(format!(
+            "path '{path}' is protected runtime data and cannot be accessed"
+        )));
+    }
+    let _ = ctx;
+    Ok(resolved)
+}
+
 fn path_guard(paths: &AppPaths, params: &Value, ctx: &ToolContext) -> Result<PathBuf, ToolError> {
     let path = params
         .get("path")
@@ -322,7 +354,7 @@ fn path_guard(paths: &AppPaths, params: &Value, ctx: &ToolContext) -> Result<Pat
     let resolved = resolve_tool_path(paths, path);
     if is_protected_path(paths, &resolved) {
         return Err(ToolError::Failed(format!(
-            "path '{path}' is protected from agent access"
+            "path '{path}' is protected from agent modification"
         )));
     }
     let _ = ctx;
@@ -379,7 +411,7 @@ impl AgentTool for BuiltinReadFileTool {
     }
 
     async fn execute(&self, params: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
-        let resolved = path_guard(&self.paths, &params, &ctx)?;
+        let resolved = read_path_guard(&self.paths, &params, &ctx)?;
         self.inner
             .execute(with_resolved_path(params, &resolved), ctx)
             .await
@@ -1181,27 +1213,48 @@ mod tests {
         let tools = builtin_tools(&paths);
         let read = &tools[0];
         let write = &tools[1];
-        std::fs::write(paths.config_path(), "secret = true\n").unwrap();
-        let read_err = read
+        std::fs::write(paths.config_path(), "schema_version = 1\n").unwrap();
+        std::fs::write(paths.database_path(), "sqlite-placeholder\n").unwrap();
+
+        // config.toml is read-only: read_file succeeds, write_file is denied.
+        let read_cfg = read
             .execute(
                 json!({"path": paths.config_path().to_string_lossy()}),
-                ctx("r-prot", "builtin__read_file"),
+                ctx("r-cfg", "builtin__read_file"),
             )
             .await
-            .expect_err("protected read");
-        assert!(matches!(read_err, ToolError::Failed(_)));
+            .expect("config.toml should be readable");
+        assert!(format!("{read_cfg:?}").contains("schema_version = 1"));
         let write_err = write
             .execute(
                 json!({"path": paths.config_path().to_string_lossy(), "content": "x"}),
-                ctx("w-prot", "builtin__write_file"),
+                ctx("w-cfg", "builtin__write_file"),
             )
             .await
-            .expect_err("protected write");
+            .expect_err("protected config write");
         assert!(matches!(write_err, ToolError::Failed(_)));
         assert_eq!(
             std::fs::read_to_string(paths.config_path()).unwrap(),
-            "secret = true\n"
+            "schema_version = 1\n"
         );
+
+        // Runtime data (metis.db) stays hard-denied for both reads and writes.
+        let read_db_err = read
+            .execute(
+                json!({"path": paths.database_path().to_string_lossy()}),
+                ctx("r-db", "builtin__read_file"),
+            )
+            .await
+            .expect_err("protected db read");
+        assert!(matches!(read_db_err, ToolError::Failed(_)));
+        let write_db_err = write
+            .execute(
+                json!({"path": paths.database_path().to_string_lossy(), "content": "x"}),
+                ctx("w-db", "builtin__write_file"),
+            )
+            .await
+            .expect_err("protected db write");
+        assert!(matches!(write_db_err, ToolError::Failed(_)));
     }
 
     #[test]

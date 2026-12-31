@@ -12,7 +12,7 @@ Metis 是一款极简原生桌面端 Agent（Rust + GPUI + yoagent）：内置�
 ## 容易踩坑的代码库约定（Gotchas）
 
 - **停止原因门禁**：工具派发前须按助手快照校验 `StopReason::ToolUse`；遇到 `finish_reason=length` 必须拒绝工具并同步 `abort()` 终止循环，防止截断后继续重试。
-- **保护边界与隔离**：`config.toml` 与 `%LOCALAPPDATA%\metis\` 在 `Restricted` 和 `FullAccess` 模式下均硬拒绝（含符号链接防逃逸）；凭据仅存 Windows Credential Manager；子进程须清洗敏感环境变量及外部宿主变量（`ORCA_*`/`CLAUDE*`/`CODEX_*` 等）并绑定 Job Object / 进程组；记忆写入须保留脱敏、防误删与可撤销审计机制。
+- **保护边界与隔离**：`~/.metis/config.toml`（及未放行根目录配置文件）在 `Restricted` 和 `FullAccess` 模式下均**可读不可写**（`read_file` 与纯只读 `shell` 放行，写/改/非只读 `shell` 硬拒绝），`%LOCALAPPDATA%\metis\`（`metis.db`、`memory-history.json` 等运行态数据）读写均硬拒绝（含符号链接防逃逸）；凭据仅存 Windows Credential Manager；子进程须清洗敏感环境变量及外部宿主变量（`ORCA_*`/`CLAUDE*`/`CODEX_*` 等）并绑定 Job Object / 进程组；记忆写入须保留脱敏、防误删与可撤销审计机制。
 - **G5 双主题与图标**：所有颜色必须从 `apps/metis-desktop/src/ui/theme.rs` 的 `ThemePalette` 读取，兼顾 Obsidian（深色）与 Ceramic（浅色）；UI 图标统一走 `apps/metis-desktop/src/ui/icons.rs`（`UiIcon` + GPUI `PathBuilder`）；新增内嵌资源须同步登记 `apps/metis-desktop/build.rs`。
 - **CJK 排版与选区**：文本折行必须走 `apps/metis-desktop/src/ui/text_layout.rs`（含 CJK 避头尾），不得回退到 GPUI 默认 `LineWrapper`，并保持 Markdown 纯文本块与选区索引 1:1 对齐。
 - **Windows 任务栏图标**：窗口显示时保持 `WS_EX_APPWINDOW & !WS_EX_TOOLWINDOW` 并在显示前绑定双尺寸图标（`apply_window_icon`），避免窗口可见时任务栏图标消失；`Esc` 遵循 IME -> 命令菜单 -> 临时卡片 -> 隐藏窗口顺序。

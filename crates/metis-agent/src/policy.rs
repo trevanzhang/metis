@@ -17,9 +17,9 @@ use yoagent::StopReason;
 
 use crate::builtin_tools::{
     BUILTIN_EDIT_FILE, BUILTIN_READ_FILE, BUILTIN_SERVER_NAME, BUILTIN_SHELL, BUILTIN_WRITE_FILE,
-    builtin_tool_schema, is_memory_path_real, is_protected_path, is_skill_path_real,
-    is_soul_path_real, is_within_workspace_real, normalize_builtin_tool_name, resolve_shell_cwd,
-    resolve_tool_path,
+    builtin_tool_schema, is_memory_path_real, is_protected_data_path, is_protected_path,
+    is_skill_path_real, is_soul_path_real, is_within_workspace_real, normalize_builtin_tool_name,
+    resolve_shell_cwd, resolve_tool_path,
 };
 
 /// Where a tool call would act. The policy uses it to keep side effects out:
@@ -756,17 +756,16 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn protected_literal_mentioned(normalized: &str) -> bool {
-    if normalized.contains("config.toml")
-        || normalized.contains("metis.db")
+fn protected_data_literal_mentioned(normalized: &str) -> bool {
+    normalized.contains("metis.db")
         || normalized.contains("memory-history.json")
-    {
-        return true;
-    }
-    if normalized.contains("localappdata%/metis")
+        || normalized.contains("localappdata%/metis")
         || normalized.contains("localappdata/metis")
         || normalized.contains("appdata/local/metis")
-    {
+}
+
+fn readonly_config_literal_mentioned(normalized: &str) -> bool {
+    if normalized.contains("../config.toml") {
         return true;
     }
     for token in [".metis", "metis_home"] {
@@ -842,22 +841,39 @@ fn path_key(path: &std::path::Path) -> String {
     }
 }
 
-/// Whether a shell command string references protected Metis config/data
-/// paths (config.toml, metis.db, data dir, or home dir outside the workspace).
-pub fn command_touches_protected_path(paths: &AppPaths, command: &str) -> bool {
+/// Whether a shell command string references hard-protected runtime data
+/// (`metis.db`, `memory-history.json`, `%LOCALAPPDATA%\metis\`, or `data_dir`).
+/// These paths are always hard-denied for both reads and writes.
+pub fn command_touches_protected_data_path(paths: &AppPaths, command: &str) -> bool {
     let normalized = normalize_command_text(command);
-    if protected_literal_mentioned(&normalized) {
+    if protected_data_literal_mentioned(&normalized) {
         return true;
     }
     for protected in [
         path_key(&paths.database_path()),
-        path_key(&paths.config_path()),
         path_key(&paths.memory_history_path()),
         path_key(&paths.data_dir),
     ] {
         if !protected.is_empty() && normalized.contains(&protected) {
             return true;
         }
+    }
+    false
+}
+
+/// Whether a shell command string references read-only protected Metis
+/// configuration paths (`~/.metis/config.toml` or `~/.metis/` outside
+/// `workspace`, `skills`, `memory`, `MEMORY.md`, and `SOUL.md`).
+/// Safe read-only commands are allowed to inspect these paths; any mutating or
+/// non-readonly shell command referencing them is hard-denied.
+pub fn command_touches_readonly_config_path(paths: &AppPaths, command: &str) -> bool {
+    let normalized = normalize_command_text(command);
+    if readonly_config_literal_mentioned(&normalized) {
+        return true;
+    }
+    let config_key = path_key(&paths.config_path());
+    if !config_key.is_empty() && normalized.contains(&config_key) {
+        return true;
     }
     let workspace = path_key(&paths.workspace_dir);
     let home = path_key(&paths.home_dir);
@@ -871,6 +887,13 @@ pub fn command_touches_protected_path(paths: &AppPaths, command: &str) -> bool {
         }
     }
     !home.is_empty() && stripped.contains(&home)
+}
+
+/// Whether a shell command string references any protected Metis config or
+/// runtime data path.
+pub fn command_touches_protected_path(paths: &AppPaths, command: &str) -> bool {
+    command_touches_protected_data_path(paths, command)
+        || command_touches_readonly_config_path(paths, command)
 }
 
 /// Commands that are destructive to the host disk/boot state and are always
@@ -1436,7 +1459,7 @@ pub fn is_safe_readonly_shell_command(command: &str) -> bool {
         return false;
     }
     let normalized = normalize_command_text(trimmed);
-    if protected_literal_mentioned(&normalized) || is_destructive_shell_command(trimmed) {
+    if protected_data_literal_mentioned(&normalized) || is_destructive_shell_command(trimmed) {
         return false;
     }
     if has_forbidden_readonly_operators(trimmed) {
@@ -1746,9 +1769,9 @@ impl MetisToolPolicy {
                     return Self::denial("invalid arguments: missing 'path'");
                 };
                 let resolved = resolve_tool_path(&self.paths, path);
-                if is_protected_path(&self.paths, &resolved) {
+                if is_protected_data_path(&self.paths, &resolved) {
                     return Self::denial(format!(
-                        "built-in tool '{BUILTIN_SERVER_NAME}__{tool}' cannot access protected configuration or data path '{}'",
+                        "built-in tool '{BUILTIN_SERVER_NAME}__{tool}' cannot access protected runtime data path '{}'",
                         resolved.display()
                     ));
                 }
@@ -1810,9 +1833,16 @@ impl MetisToolPolicy {
                         cwd.display()
                     ));
                 }
-                if command_touches_protected_path(&self.paths, command) {
+                if command_touches_protected_data_path(&self.paths, command) {
                     return Self::denial(format!(
-                        "built-in tool '{BUILTIN_SERVER_NAME}__shell' command references protected configuration or data paths"
+                        "built-in tool '{BUILTIN_SERVER_NAME}__shell' command references protected runtime data paths"
+                    ));
+                }
+                if command_touches_readonly_config_path(&self.paths, command)
+                    && !is_safe_readonly_shell_command(command)
+                {
+                    return Self::denial(format!(
+                        "built-in tool '{BUILTIN_SERVER_NAME}__shell' cannot modify protected configuration paths (read-only access is permitted)"
                     ));
                 }
                 if is_destructive_shell_command(command) {
@@ -2300,9 +2330,9 @@ mod metis_tool_policy_tests {
             "Set-Content notes.txt hi",
             "Invoke-WebRequest https://example.com",
             "iex (Get-Content script.txt)",
-            "Get-Content config.toml",
             "Get-Content ~/.metis/metis.db",
             "Get-Content $env:LOCALAPPDATA/metis/metis.db",
+            "Get-Content memory-history.json",
             "Get-ChildItem | ForEach-Object { $_.Delete() }",
             "Get-CimInstance Win32_Process | ForEach-Object { Stop-Process -Id $_.ProcessId }",
             "Get-Date `whoami`",
@@ -2346,11 +2376,20 @@ mod metis_tool_policy_tests {
         ));
         assert_eq!(outside, ToolPolicyDecision::Allow);
 
+        // ~/.metis/config.toml is read-only: read_file is allowed.
+        assert_eq!(
+            policy.decide(&builtin(
+                "read_file",
+                json!({"path": paths.config_path().to_string_lossy()}),
+            )),
+            ToolPolicyDecision::Allow
+        );
+
+        // Runtime data paths remain hard-denied for reads.
         for protected in [
-            paths.config_path(),
             paths.database_path(),
+            paths.memory_history_path(),
             paths.data_dir.join("credentials.json"),
-            paths.home_dir.join("config.toml"),
         ] {
             let decision = policy.decide(&builtin(
                 "read_file",
@@ -2530,10 +2569,21 @@ mod metis_tool_policy_tests {
             }
         }
 
+        // Read-only inspection of ~/.metis/config.toml is allowed.
+        assert_eq!(
+            policy.decide(&builtin(
+                "shell",
+                json!({"command": "Get-Content ~/.metis/config.toml"})
+            )),
+            ToolPolicyDecision::Allow
+        );
+
         for command in [
-            "Get-Content config.toml",
             "Get-Content metis.db",
-            "Set-Content config.toml hi",
+            "Get-Content memory-history.json",
+            "Set-Content ~/.metis/config.toml hi",
+            "Set-Content ..\\config.toml hi",
+            "echo x >> ~/.metis/config.toml",
             "Format-Volume -DriveLetter C",
             "Clear-Disk -Number 0",
             "diskpart /s script.txt",
@@ -2698,29 +2748,50 @@ mod metis_tool_policy_tests {
             ToolPolicyDecision::Allow
         );
 
-        // Hard redlines stay denied in FullAccess.
-        for protected in [
-            paths.config_path(),
-            paths.database_path(),
-            paths.data_dir.join("metis.db"),
-        ] {
+        // config.toml is read-only (read allowed, write/mutating shell hard-denied)
+        // while runtime data stays hard-denied for both reads and writes.
+        assert_eq!(
+            policy.decide(&builtin(
+                "read_file",
+                json!({"path": paths.config_path().to_string_lossy()})
+            )),
+            ToolPolicyDecision::Allow
+        );
+        assert!(matches!(
+            policy.decide(&builtin(
+                "write_file",
+                json!({"path": paths.config_path().to_string_lossy(), "content": "x"})
+            )),
+            ToolPolicyDecision::Deny { .. }
+        ));
+        assert_eq!(
+            policy.decide(&builtin(
+                "shell",
+                json!({"command": "Get-Content ~/.metis/config.toml"})
+            )),
+            ToolPolicyDecision::Allow
+        );
+
+        for protected_data in [paths.database_path(), paths.data_dir.join("metis.db")] {
             assert!(matches!(
                 policy.decide(&builtin(
                     "read_file",
-                    json!({"path": protected.to_string_lossy()})
+                    json!({"path": protected_data.to_string_lossy()})
                 )),
                 ToolPolicyDecision::Deny { .. }
             ));
             assert!(matches!(
                 policy.decide(&builtin(
                     "write_file",
-                    json!({"path": protected.to_string_lossy(), "content": "x"})
+                    json!({"path": protected_data.to_string_lossy(), "content": "x"})
                 )),
                 ToolPolicyDecision::Deny { .. }
             ));
         }
         for command in [
-            "Get-Content config.toml",
+            "Set-Content ~/.metis/config.toml 'hacked'",
+            "echo x >> ~/.metis/config.toml",
+            "Get-Content $env:LOCALAPPDATA/metis/metis.db",
             "Format-Volume -DriveLetter C",
             "Clear-Disk -Number 0",
             "diskpart /s script.txt",

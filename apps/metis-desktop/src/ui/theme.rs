@@ -1,142 +1,532 @@
-//! Visual tokens from the Phase 1A reference (docs/implementation-plan.md §2).
+//! Metis G5 visual tokens: Obsidian Dark & Ceramic Light dual-theme system.
+//!
+//! All UI modules read tokens through the active [`ThemePalette`] so toggling
+//! between Obsidian Dark, Ceramic Light, and OS-following appearance repaints
+//! the entire window coherently without threading palette structs through every
+//! helper signature.
+
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui::{
-    AnyView, App, Font, Hsla, Render, SharedString, Window, div, font, prelude::*, px, rgb, rgba,
+    AnyView, App, BoxShadow, Font, Hsla, Render, SharedString, Window, WindowAppearance, div, font,
+    point, prelude::*, px, rgb, rgba,
 };
+
+use crate::settings::ThemePreference;
 
 pub const WINDOW_DEFAULT_WIDTH: f32 = 480.0;
 pub const WINDOW_DEFAULT_HEIGHT: f32 = 720.0;
 pub const WINDOW_MIN_WIDTH: f32 = 360.0;
 pub const WINDOW_MIN_HEIGHT: f32 = 440.0;
-pub const WINDOW_RADIUS: f32 = 12.0;
+pub const WINDOW_RADIUS: f32 = 14.0;
 
-pub const TOP_BAR_HEIGHT: f32 = 44.0;
-pub const OUTER_PADDING: f32 = 16.0;
+pub const TOP_BAR_HEIGHT: f32 = 46.0;
+pub const OUTER_PADDING: f32 = 20.0;
 pub const INPUT_MAX_LINES: usize = 6;
 
 pub const UI_FONT: &str = "Microsoft YaHei UI";
 pub const MONO_FONT: &str = "Consolas";
 
-/// Root background (solid conversation surface and gradient start).
+/// Concrete rendered theme after resolving [`ThemePreference::System`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ResolvedTheme {
+    Obsidian = 0,
+    Ceramic = 1,
+}
+
+impl ResolvedTheme {
+    pub fn is_dark(self) -> bool {
+        matches!(self, ResolvedTheme::Obsidian)
+    }
+
+    pub fn is_light(self) -> bool {
+        matches!(self, ResolvedTheme::Ceramic)
+    }
+
+    pub fn from_window_appearance(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Light | WindowAppearance::VibrantLight => ResolvedTheme::Ceramic,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => ResolvedTheme::Obsidian,
+        }
+    }
+}
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(ResolvedTheme::Obsidian as u8);
+
+/// Resolve a persisted preference + OS appearance (plus optional `METIS_THEME`
+/// env override used for automated dual-theme visual verification).
+pub fn resolve_theme(
+    preference: ThemePreference,
+    appearance: WindowAppearance,
+    env_override: Option<&str>,
+) -> ResolvedTheme {
+    let effective = env_override
+        .and_then(ThemePreference::from_env_override)
+        .unwrap_or(preference);
+    match effective {
+        ThemePreference::Obsidian => ResolvedTheme::Obsidian,
+        ThemePreference::Ceramic => ResolvedTheme::Ceramic,
+        ThemePreference::System => ResolvedTheme::from_window_appearance(appearance),
+    }
+}
+
+pub fn set_active_theme(theme: ResolvedTheme) {
+    ACTIVE_THEME.store(theme as u8, Ordering::Relaxed);
+}
+
+pub fn active_theme() -> ResolvedTheme {
+    match ACTIVE_THEME.load(Ordering::Relaxed) {
+        1 => ResolvedTheme::Ceramic,
+        _ => ResolvedTheme::Obsidian,
+    }
+}
+
+/// Complete colour palette for one resolved G5 theme.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub canvas: Hsla,
+    pub canvas_glow: Hsla,
+    pub canvas_transparent: Hsla,
+    pub surface: Hsla,
+    pub surface_elevated: Hsla,
+    pub surface_hover: Hsla,
+    pub surface_subtle: Hsla,
+    pub border: Hsla,
+    pub border_strong: Hsla,
+    pub divider: Hsla,
+    pub top_highlight: Hsla,
+    pub composer_bg: Hsla,
+    pub composer_border: Hsla,
+    pub composer_focus_border: Hsla,
+    pub popup_bg: Hsla,
+    pub popup_border: Hsla,
+    pub text_primary: Hsla,
+    pub text_secondary: Hsla,
+    pub text_muted: Hsla,
+    pub text_placeholder: Hsla,
+    pub cta_bg: Hsla,
+    pub cta_bg_hover: Hsla,
+    pub cta_fg: Hsla,
+    pub accent: Hsla,
+    pub accent_soft: Hsla,
+    pub accent_border: Hsla,
+    pub user_bubble: Hsla,
+    pub user_bubble_border: Hsla,
+    pub selection_bg: Hsla,
+    pub access_restricted_bg: Hsla,
+    pub access_restricted_border: Hsla,
+    pub access_restricted_text: Hsla,
+    pub access_full_bg: Hsla,
+    pub access_full_border: Hsla,
+    pub access_full_text: Hsla,
+    pub suggestion_bg: Hsla,
+    pub suggestion_border: Hsla,
+    pub suggestion_hover: Hsla,
+    pub warning: Hsla,
+    pub warning_bg: Hsla,
+    pub danger: Hsla,
+    pub danger_fg: Hsla,
+    pub success: Hsla,
+    pub code_bg: Hsla,
+    pub code_header_bg: Hsla,
+    pub code_border: Hsla,
+    pub code_inline_bg: Hsla,
+    pub table_head_bg: Hsla,
+    pub table_border: Hsla,
+    pub table_stripe_bg: Hsla,
+    pub quote_bg: Hsla,
+    pub tooltip_bg: Hsla,
+    pub tooltip_text: Hsla,
+    pub tooltip_border: Hsla,
+    pub action_icon: Hsla,
+    pub action_hover_bg: Hsla,
+    pub action_hover_icon: Hsla,
+    pub action_copied: Hsla,
+    pub seg_bg: Hsla,
+    pub seg_active_bg: Hsla,
+    pub tile_bg: Hsla,
+    pub tile_border: Hsla,
+    pub backdrop_scrim: Hsla,
+    pub shadow_color: Hsla,
+    pub shadow_soft_color: Hsla,
+}
+
+impl ThemePalette {
+    pub fn for_theme(theme: ResolvedTheme) -> Self {
+        match theme {
+            ResolvedTheme::Obsidian => Self::obsidian(),
+            ResolvedTheme::Ceramic => Self::ceramic(),
+        }
+    }
+
+    pub fn obsidian() -> Self {
+        Self {
+            canvas: rgb(0x0D0F12).into(),
+            canvas_glow: rgb(0x141820).into(),
+            canvas_transparent: rgba(0x0D0F1200).into(),
+            surface: rgb(0x14171C).into(),
+            surface_elevated: rgb(0x1A1E25).into(),
+            surface_hover: rgb(0x21262F).into(),
+            surface_subtle: rgba(0xFFFFFF09).into(),
+            border: rgba(0xFFFFFF14).into(),
+            border_strong: rgba(0xFFFFFF24).into(),
+            divider: rgba(0xFFFFFF14).into(),
+            top_highlight: rgba(0xFFFFFF10).into(),
+            composer_bg: rgb(0x14171C).into(),
+            composer_border: rgba(0xFFFFFF22).into(),
+            composer_focus_border: rgba(0xECEEF24C).into(),
+            popup_bg: rgb(0x161920).into(),
+            popup_border: rgba(0xFFFFFF22).into(),
+            text_primary: rgb(0xECEEF2).into(),
+            text_secondary: rgb(0x98A0AC).into(),
+            text_muted: rgb(0x646C79).into(),
+            text_placeholder: rgb(0x6E7685).into(),
+            cta_bg: rgb(0xECEEF2).into(),
+            cta_bg_hover: rgb(0xFFFFFF).into(),
+            cta_fg: rgb(0x111419).into(),
+            accent: rgb(0xD8DDE6).into(),
+            accent_soft: rgba(0xECEEF218).into(),
+            accent_border: rgba(0xECEEF238).into(),
+            user_bubble: rgb(0x1B1F27).into(),
+            user_bubble_border: rgba(0xFFFFFF12).into(),
+            selection_bg: rgba(0x9EB6E648).into(),
+            access_restricted_bg: rgba(0xFFFFFF0C).into(),
+            access_restricted_border: rgba(0xFFFFFF16).into(),
+            access_restricted_text: rgb(0xA3ABB7).into(),
+            access_full_bg: rgba(0xD99B4E24).into(),
+            access_full_border: rgba(0xD99B4E5C).into(),
+            access_full_text: rgb(0xE9BA78).into(),
+            suggestion_bg: rgb(0x14171C).into(),
+            suggestion_border: rgba(0xFFFFFF14).into(),
+            suggestion_hover: rgb(0x1A1E25).into(),
+            warning: rgb(0xE9BA78).into(),
+            warning_bg: rgba(0xD99B4E20).into(),
+            danger: rgb(0xE06C6C).into(),
+            danger_fg: rgb(0xFFFFFF).into(),
+            success: rgb(0x4BB782).into(),
+            code_bg: rgb(0x111419).into(),
+            code_header_bg: rgb(0x171B22).into(),
+            code_border: rgba(0xFFFFFF14).into(),
+            code_inline_bg: rgba(0xFFFFFF13).into(),
+            table_head_bg: rgb(0x171B22).into(),
+            table_border: rgba(0xFFFFFF16).into(),
+            table_stripe_bg: rgba(0xFFFFFF05).into(),
+            quote_bg: rgba(0xFFFFFF08).into(),
+            tooltip_bg: rgb(0xECEEF2).into(),
+            tooltip_text: rgb(0x111419).into(),
+            tooltip_border: rgb(0xD2D6DF).into(),
+            action_icon: rgb(0x6E7685).into(),
+            action_hover_bg: rgb(0x21262F).into(),
+            action_hover_icon: rgb(0xECEEF2).into(),
+            action_copied: rgb(0x4BB782).into(),
+            seg_bg: rgb(0x111419).into(),
+            seg_active_bg: rgb(0x20252E).into(),
+            tile_bg: rgb(0x23272F).into(),
+            tile_border: rgba(0xFFFFFF24).into(),
+            backdrop_scrim: rgba(0x0000008C).into(),
+            shadow_color: rgba(0x00000078).into(),
+            shadow_soft_color: rgba(0x00000052).into(),
+        }
+    }
+
+    pub fn ceramic() -> Self {
+        Self {
+            canvas: rgb(0xF3F4F6).into(),
+            canvas_glow: rgb(0xFFFFFF).into(),
+            canvas_transparent: rgba(0xF3F4F600).into(),
+            surface: rgb(0xFFFFFF).into(),
+            surface_elevated: rgb(0xEAECEF).into(),
+            surface_hover: rgb(0xE3E6EB).into(),
+            surface_subtle: rgba(0x11141908).into(),
+            border: rgba(0x11141916).into(),
+            border_strong: rgba(0x11141926).into(),
+            divider: rgba(0x11141914).into(),
+            top_highlight: rgba(0xFFFFFFE6).into(),
+            composer_bg: rgb(0xFFFFFF).into(),
+            composer_border: rgba(0x11141922).into(),
+            composer_focus_border: rgba(0x11141957).into(),
+            popup_bg: rgb(0xFFFFFF).into(),
+            popup_border: rgba(0x11141922).into(),
+            text_primary: rgb(0x111419).into(),
+            text_secondary: rgb(0x525965).into(),
+            text_muted: rgb(0x848C99).into(),
+            text_placeholder: rgb(0x8A92A0).into(),
+            cta_bg: rgb(0x111419).into(),
+            cta_bg_hover: rgb(0x252A34).into(),
+            cta_fg: rgb(0xF6F7F9).into(),
+            accent: rgb(0x1E242E).into(),
+            accent_soft: rgba(0x11141912).into(),
+            accent_border: rgba(0x11141930).into(),
+            user_bubble: rgb(0xE7E9EE).into(),
+            user_bubble_border: rgba(0x1114190F).into(),
+            selection_bg: rgba(0x3B66B838).into(),
+            access_restricted_bg: rgba(0x1114190C).into(),
+            access_restricted_border: rgba(0x11141918).into(),
+            access_restricted_text: rgb(0x4D5562).into(),
+            access_full_bg: rgba(0xB4690E1A).into(),
+            access_full_border: rgba(0xB4690E47).into(),
+            access_full_text: rgb(0x9A5809).into(),
+            suggestion_bg: rgb(0xFFFFFF).into(),
+            suggestion_border: rgba(0x11141916).into(),
+            suggestion_hover: rgb(0xEAECEF).into(),
+            warning: rgb(0x9A5809).into(),
+            warning_bg: rgba(0xB4690E16).into(),
+            danger: rgb(0xC53A3A).into(),
+            danger_fg: rgb(0xFFFFFF).into(),
+            success: rgb(0x1D8653).into(),
+            code_bg: rgb(0xFAFAFB).into(),
+            code_header_bg: rgb(0xF0F2F5).into(),
+            code_border: rgba(0x11141916).into(),
+            code_inline_bg: rgba(0x11141910).into(),
+            table_head_bg: rgb(0xF5F6F8).into(),
+            table_border: rgba(0x11141916).into(),
+            table_stripe_bg: rgba(0x11141905).into(),
+            quote_bg: rgba(0x11141907).into(),
+            tooltip_bg: rgb(0x111419).into(),
+            tooltip_text: rgb(0xF6F7F9).into(),
+            tooltip_border: rgb(0x282E38).into(),
+            action_icon: rgb(0x7A8290).into(),
+            action_hover_bg: rgb(0xE3E6EB).into(),
+            action_hover_icon: rgb(0x111419).into(),
+            action_copied: rgb(0x1D8653).into(),
+            seg_bg: rgb(0xE8EAEE).into(),
+            seg_active_bg: rgb(0xFFFFFF).into(),
+            tile_bg: rgb(0xEFEFF1).into(),
+            tile_border: rgba(0x11141918).into(),
+            backdrop_scrim: rgba(0x11141942).into(),
+            shadow_color: rgba(0x11141922).into(),
+            shadow_soft_color: rgba(0x11141914).into(),
+        }
+    }
+}
+
+pub fn palette() -> ThemePalette {
+    ThemePalette::for_theme(active_theme())
+}
+
+// ── Active theme colour accessors ───────────────────────────────────────────
+
 pub fn bg_top() -> Hsla {
-    rgb(0x0E0F13).into()
+    palette().canvas
 }
-/// Bottom colour of the empty-session full-height gradient.
 pub fn gradient_end() -> Hsla {
-    rgb(0x131E3E).into()
+    palette().canvas_glow
 }
-/// Window border, 1 DIP.
+pub fn canvas_transparent() -> Hsla {
+    palette().canvas_transparent
+}
 pub fn border() -> Hsla {
-    rgb(0x2A2D36).into()
+    palette().border
 }
-/// Composer capsule background.
+pub fn border_strong() -> Hsla {
+    palette().border_strong
+}
+pub fn top_highlight() -> Hsla {
+    palette().top_highlight
+}
 pub fn composer_bg() -> Hsla {
-    rgb(0x1B1D23).into()
+    palette().composer_bg
 }
-/// Composer capsule border.
 pub fn composer_border() -> Hsla {
-    rgb(0x2F323C).into()
+    palette().composer_border
 }
-/// Composer capsule focus border.
 pub fn composer_focus_border() -> Hsla {
-    rgb(0x5272BE).into()
+    palette().composer_focus_border
 }
-/// Access-mode capsule: Restricted (low-saturation gray-blue).
 pub fn access_restricted_bg() -> Hsla {
-    rgb(0x22252E).into()
+    palette().access_restricted_bg
 }
 pub fn access_restricted_border() -> Hsla {
-    rgb(0x343948).into()
+    palette().access_restricted_border
 }
 pub fn access_restricted_text() -> Hsla {
-    rgb(0xB8C0D0).into()
+    palette().access_restricted_text
 }
-/// Access-mode capsule: FullAccess (amber).
 pub fn access_full_bg() -> Hsla {
-    rgb(0x2D2418).into()
+    palette().access_full_bg
 }
 pub fn access_full_border() -> Hsla {
-    rgb(0x8F6B32).into()
+    palette().access_full_border
 }
 pub fn access_full_text() -> Hsla {
-    rgb(0xF3C37A).into()
+    palette().access_full_text
 }
-/// Welcome suggestion pill colours.
 pub fn suggestion_bg() -> Hsla {
-    rgb(0x1B1D24).into()
+    palette().suggestion_bg
 }
 pub fn suggestion_border() -> Hsla {
-    rgb(0x2C2F3A).into()
+    palette().suggestion_border
 }
 pub fn suggestion_hover() -> Hsla {
-    rgb(0x252834).into()
+    palette().suggestion_hover
 }
-/// Capsule input background.
 pub fn surface() -> Hsla {
-    rgb(0x1B1D23).into()
+    palette().surface
 }
 pub fn surface_hover() -> Hsla {
-    rgb(0x262934).into()
+    palette().surface_hover
 }
 pub fn surface_raised() -> Hsla {
-    rgb(0x242731).into()
+    palette().surface_elevated
+}
+pub fn surface_subtle() -> Hsla {
+    palette().surface_subtle
 }
 pub fn popup_bg() -> Hsla {
-    rgb(0x1A1C22).into()
+    palette().popup_bg
 }
 pub fn popup_border() -> Hsla {
-    rgb(0x2F323C).into()
+    palette().popup_border
 }
 pub fn text_primary() -> Hsla {
-    rgb(0xF3F4F6).into()
+    palette().text_primary
 }
 pub fn text_secondary() -> Hsla {
-    rgb(0xA7ACB8).into()
+    palette().text_secondary
 }
 pub fn text_muted() -> Hsla {
-    rgb(0x7B8090).into()
+    palette().text_muted
 }
 pub fn text_placeholder() -> Hsla {
-    rgb(0x8A8F9C).into()
+    palette().text_placeholder
+}
+pub fn cta_bg() -> Hsla {
+    palette().cta_bg
+}
+pub fn cta_bg_hover() -> Hsla {
+    palette().cta_bg_hover
+}
+pub fn cta_fg() -> Hsla {
+    palette().cta_fg
 }
 pub fn accent() -> Hsla {
-    rgb(0x5B8CFF).into()
+    palette().accent
 }
 pub fn accent_soft() -> Hsla {
-    rgba(0x5B8CFF26).into()
+    palette().accent_soft
 }
 pub fn accent_border() -> Hsla {
-    rgba(0x5B8CFF80).into()
+    palette().accent_border
 }
 pub fn user_bubble() -> Hsla {
-    rgb(0x1E212B).into()
+    palette().user_bubble
 }
 pub fn user_bubble_border() -> Hsla {
-    rgb(0x2D3140).into()
+    palette().user_bubble_border
 }
 pub fn selection_bg() -> Hsla {
-    rgba(0x7BA7FF55).into()
+    palette().selection_bg
 }
 pub fn warning() -> Hsla {
-    rgb(0xF0B35B).into()
+    palette().warning
 }
 pub fn warning_bg() -> Hsla {
-    rgba(0xF0B35B1F).into()
+    palette().warning_bg
 }
 pub fn danger() -> Hsla {
-    rgb(0xF07171).into()
+    palette().danger
+}
+pub fn danger_fg() -> Hsla {
+    palette().danger_fg
+}
+pub fn success() -> Hsla {
+    palette().success
 }
 pub fn code_bg() -> Hsla {
-    rgb(0x15171B).into()
+    palette().code_bg
 }
 pub fn code_header_bg() -> Hsla {
-    rgb(0x1E2129).into()
+    palette().code_header_bg
+}
+pub fn code_border() -> Hsla {
+    palette().code_border
 }
 pub fn code_inline_bg() -> Hsla {
-    rgba(0xFFFFFF14).into()
+    palette().code_inline_bg
+}
+pub fn table_head_bg() -> Hsla {
+    palette().table_head_bg
+}
+pub fn table_border() -> Hsla {
+    palette().table_border
+}
+pub fn table_stripe_bg() -> Hsla {
+    palette().table_stripe_bg
+}
+pub fn quote_bg() -> Hsla {
+    palette().quote_bg
 }
 pub fn divider() -> Hsla {
-    rgba(0xFFFFFF14).into()
+    palette().divider
+}
+pub fn tooltip_bg() -> Hsla {
+    palette().tooltip_bg
+}
+pub fn tooltip_text() -> Hsla {
+    palette().tooltip_text
+}
+pub fn tooltip_border() -> Hsla {
+    palette().tooltip_border
+}
+pub fn action_icon() -> Hsla {
+    palette().action_icon
+}
+pub fn action_hover_bg() -> Hsla {
+    palette().action_hover_bg
+}
+pub fn action_hover_icon() -> Hsla {
+    palette().action_hover_icon
+}
+pub fn action_copied() -> Hsla {
+    palette().action_copied
+}
+pub fn seg_bg() -> Hsla {
+    palette().seg_bg
+}
+pub fn seg_active_bg() -> Hsla {
+    palette().seg_active_bg
+}
+pub fn tile_bg() -> Hsla {
+    palette().tile_bg
+}
+pub fn tile_border() -> Hsla {
+    palette().tile_border
+}
+pub fn backdrop_scrim() -> Hsla {
+    palette().backdrop_scrim
+}
+
+// ── Elevation shadow presets ────────────────────────────────────────────────
+
+pub fn shadow_composer() -> Vec<BoxShadow> {
+    let p = palette();
+    vec![BoxShadow {
+        color: p.shadow_soft_color,
+        blur_radius: px(22.0),
+        spread_radius: px(0.0),
+        offset: point(px(0.0), px(8.0)),
+    }]
+}
+
+pub fn shadow_float() -> Vec<BoxShadow> {
+    let p = palette();
+    vec![BoxShadow {
+        color: p.shadow_soft_color,
+        blur_radius: px(12.0),
+        spread_radius: px(0.0),
+        offset: point(px(0.0), px(4.0)),
+    }]
+}
+
+pub fn shadow_popup() -> Vec<BoxShadow> {
+    let p = palette();
+    vec![BoxShadow {
+        color: p.shadow_color,
+        blur_radius: px(24.0),
+        spread_radius: px(0.0),
+        offset: point(px(0.0), px(8.0)),
+    }]
 }
 
 pub fn ui_font() -> Font {
@@ -147,35 +537,6 @@ pub fn ui_font_bold() -> Font {
 }
 pub fn mono_font() -> Font {
     font(MONO_FONT)
-}
-
-/// Light, high-contrast tooltip surface (readable against the dark window).
-pub fn tooltip_bg() -> Hsla {
-    rgb(0xECEEF2).into()
-}
-/// Tooltip text colour (dark ink on the light tooltip bubble).
-pub fn tooltip_text() -> Hsla {
-    rgb(0x16181D).into()
-}
-/// Soft 1 DIP outline around the light tooltip bubble.
-pub fn tooltip_border() -> Hsla {
-    rgb(0xD2D6DF).into()
-}
-/// Message action icon resting colour.
-pub fn action_icon() -> Hsla {
-    rgb(0x8B92A5).into()
-}
-/// Message action icon hover disc.
-pub fn action_hover_bg() -> Hsla {
-    rgb(0x2A2D38).into()
-}
-/// Message action icon colour while its button is hovered.
-pub fn action_hover_icon() -> Hsla {
-    rgb(0xF2F3F5).into()
-}
-/// Short-lived success feedback (copied check mark).
-pub fn action_copied() -> Hsla {
-    rgb(0x5ED08E).into()
 }
 
 /// Small tooltip view used by top-bar and message action buttons.
@@ -192,6 +553,7 @@ impl Render for TooltipView {
             .bg(tooltip_bg())
             .border_1()
             .border_color(tooltip_border())
+            .shadow(shadow_float())
             .text_size(px(12.0))
             .text_color(tooltip_text())
             .font_family(UI_FONT)

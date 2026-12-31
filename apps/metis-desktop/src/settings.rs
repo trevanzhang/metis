@@ -17,6 +17,44 @@ use crate::platform::windows::hotkey::{DEFAULT_HOTKEY, HotkeyConfig};
 
 pub const PLACEHOLDER_MODEL_NAME: &str = "metis-echo（本地回显）";
 
+/// Persisted UI theme preference (`~/.metis/desktop/settings.json`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    /// Follow the OS appearance (`WindowAppearance`).
+    #[default]
+    System,
+    /// Metis G5 Obsidian Dark (graphite obsidian + silver ceramic accent).
+    Obsidian,
+    /// Metis G5 Ceramic Light (silver ceramic + obsidian ink accent).
+    Ceramic,
+}
+
+impl ThemePreference {
+    pub const ALL: [ThemePreference; 3] = [
+        ThemePreference::System,
+        ThemePreference::Obsidian,
+        ThemePreference::Ceramic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePreference::System => "跟随系统",
+            ThemePreference::Obsidian => "黑曜石",
+            ThemePreference::Ceramic => "银白陶瓷",
+        }
+    }
+
+    pub fn from_env_override(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "system" | "auto" => Some(ThemePreference::System),
+            "obsidian" | "dark" => Some(ThemePreference::Obsidian),
+            "ceramic" | "light" => Some(ThemePreference::Ceramic),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopSettings {
@@ -30,6 +68,9 @@ pub struct DesktopSettings {
     pub placements: BTreeMap<String, SavedPlacement>,
     /// Placeholder model name shown in the input bar (no network in Phase 1A).
     pub model_name: String,
+    /// UI appearance preference (`system`, `obsidian`, `ceramic`).
+    #[serde(default)]
+    pub theme: ThemePreference,
 }
 
 impl Default for DesktopSettings {
@@ -40,6 +81,7 @@ impl Default for DesktopSettings {
             preferred_display: None,
             placements: BTreeMap::new(),
             model_name: PLACEHOLDER_MODEL_NAME.to_string(),
+            theme: ThemePreference::default(),
         }
     }
 }

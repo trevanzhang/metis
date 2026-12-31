@@ -6,6 +6,7 @@
 //! Pinyin, etc.) composes directly into the composer.
 
 pub mod fields;
+pub mod icons;
 pub mod input;
 pub mod markdown_view;
 pub mod memory_skills;

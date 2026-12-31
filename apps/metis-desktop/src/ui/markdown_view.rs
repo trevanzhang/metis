@@ -418,7 +418,7 @@ fn table_column_widths(
 ) -> Vec<f32> {
     let columns = columns.max(1);
     let available = (wrap_width - 2.0).max(40.0);
-    let min_col = 48.0_f32.min(available / columns as f32);
+    let min_col = 72.0_f32.min(available / columns as f32);
     let mut weights = vec![4usize; columns];
     let mut consider = |row: &[Vec<StyledSpan>]| {
         for (index, cell) in row.iter().enumerate() {
@@ -499,12 +499,12 @@ fn table_cell(
             run.font.weight = gpui::FontWeight::SEMIBOLD;
         }
     }
-    let inner_width = (width - 26.0).max(24.0);
+    let inner_width = (width - 24.0).max(24.0);
     let selector = ctx.selectable(inline, font_size, line_height, inner_width);
     let cell = div()
         .flex_none()
         .w(px(width))
-        .px(px(13.0))
+        .px(px(12.0))
         .py(px(9.0))
         .flex()
         .flex_row()

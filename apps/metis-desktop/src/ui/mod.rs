@@ -90,7 +90,7 @@ use theme::{
 };
 
 const INPUT_PLACEHOLDER: &str = "输入消息，或按 / 呼出命令";
-const MODEL_CHIP_WIDTH: f32 = 132.0;
+const MODEL_CHIP_MAX_WIDTH: f32 = 176.0;
 const ACCESS_MENU_WIDTH: f32 = 240.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3240,6 +3240,9 @@ impl MetisView {
             .flex_1()
             .min_h(px(0.0))
             .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
             .child(conversation)
             .child(fade_mask);
 
@@ -4005,15 +4008,15 @@ impl MetisView {
         let model_button = div()
             .id("composer-model")
             .flex_none()
-            .w(px(MODEL_CHIP_WIDTH))
+            .max_w(px(MODEL_CHIP_MAX_WIDTH))
             .h(px(28.0))
             .px(px(8.0))
             .rounded(px(8.0))
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(4.0))
-            .text_size(px(11.0))
+            .gap(px(5.0))
+            .text_size(px(12.0))
             .font_family(UI_FONT)
             .when(model_ready, |el| {
                 el.text_color(text_secondary())
@@ -4351,7 +4354,7 @@ impl MetisView {
     }
 
     fn render_more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let menu_width = 224.0;
+        let menu_width = 256.0;
         let item = |id: &str, label: String, hint: Option<&'static str>, action: MoreMenuAction| {
             let listener = cx.listener(
                 move |this: &mut MetisView,
@@ -4436,7 +4439,7 @@ impl MetisView {
             ),
             item(
                 "theme-cycle",
-                format!("切换主题（当前：{}）", current_theme.label()),
+                format!("切换主题（{}）", current_theme.label()),
                 Some("主题"),
                 Box::new(move |this, window, cx| {
                     this.more_menu_open = false;
@@ -4449,15 +4452,6 @@ impl MetisView {
                 None,
                 Box::new(|this, _window, cx| {
                     this.open_settings_tab(SettingsTab::Model);
-                    cx.notify();
-                }),
-            ),
-            item(
-                "hotkey",
-                "快捷键设置".to_string(),
-                None,
-                Box::new(|this, _window, cx| {
-                    this.open_settings_tab(SettingsTab::General);
                     cx.notify();
                 }),
             ),
@@ -4475,7 +4469,7 @@ impl MetisView {
         if self.demo_mode {
             rows.push(item(
                 "demo",
-                format!("四态演示切换（{}）", self.demo_state.label()),
+                format!("四态演示（{}）", self.demo_state.label()),
                 Some("Ctrl+Shift+D"),
                 Box::new(move |this, _window, cx| {
                     this.more_menu_open = false;
@@ -6584,7 +6578,7 @@ impl MetisView {
             },
         );
         let card_width = (f32::from(window.viewport_size().width) - 48.0).clamp(280.0, 420.0);
-        let card_box = div()
+        let mut card_box = div()
             .id("temporary-card-box")
             .w(px(card_width))
             .max_h(px(
@@ -6605,8 +6599,10 @@ impl MetisView {
                 MouseButton::Left,
                 |_event: &MouseDownEvent, _window: &mut Window, _cx: &mut App| {},
             )
-            .child(div().flex().flex_col().gap(px(8.0)).child(body))
-            .child(
+            .child(div().flex().flex_col().gap(px(8.0)).child(body));
+
+        if card != TemporaryCard::Settings {
+            card_box = card_box.child(
                 div().flex().flex_row().justify_end().child(
                     div()
                         .id("temporary-card-close")
@@ -6626,6 +6622,7 @@ impl MetisView {
                         .child("关闭"),
                 ),
             );
+        }
 
         Some(
             div()

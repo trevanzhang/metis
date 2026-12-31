@@ -114,13 +114,14 @@ mod win32 {
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
-        GetWindowRect, GetWindowThreadProcessId, HWND_TOP, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-        IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SM_CXSMICON,
-        SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETICON,
-        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetSystemMetrics,
+        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, ICON_BIG, ICON_SMALL,
+        IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SendMessageW, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
     };
     use windows::core::{HSTRING, PCWSTR};
 
@@ -251,13 +252,15 @@ mod win32 {
         }
     }
 
-    /// Remove the taskbar / Alt-Tab button and the maximize/minimize boxes
-    /// while keeping WS_THICKFRAME so the native resize border still works.
+    /// Keep the taskbar / Alt-Tab entry while the window is visible (removing
+    /// `WS_EX_TOOLWINDOW` and setting `WS_EX_APPWINDOW`; hiding via `SW_HIDE`
+    /// automatically removes the taskbar button until the next show), and strip
+    /// maximize/minimize boxes while keeping `WS_THICKFRAME` for resizing.
     pub fn configure_floating_window(hwnd: HWND) {
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let current = WINDOW_EX_STYLE(ex as u32);
-            let updated = (current & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+            let updated = (current & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
             if updated != current {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated.0 as isize);
             }
@@ -285,6 +288,7 @@ mod win32 {
     /// placement on the first activation.
     pub fn show_and_focus(hwnd: HWND, _window: &gpui::Window) {
         unsafe {
+            apply_window_icon(hwnd);
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             } else {
@@ -336,7 +340,8 @@ mod win32 {
     }
 
     /// Bind the embedded multi-size `metis.ico` (Win32 resource ID 1) to both
-    /// small and large window icons.
+    /// small and large window & class icons so the taskbar, Alt-Tab switcher,
+    /// and window frame consistently display the Metis icon.
     pub fn apply_window_icon(hwnd: HWND) {
         if hwnd.0.is_null() {
             return;
@@ -356,26 +361,32 @@ mod win32 {
                 small_h,
                 LR_SHARED,
             ) {
+                let raw = small.0 as isize;
+                let _ = SetClassLongPtrW(hwnd, GCLP_HICONSM, raw);
                 let _ = SendMessageW(
                     hwnd,
                     WM_SETICON,
                     Some(WPARAM(ICON_SMALL as usize)),
-                    Some(LPARAM(small.0 as isize)),
+                    Some(LPARAM(raw)),
                 );
             }
+            let big_w = GetSystemMetrics(SM_CXICON).max(32);
+            let big_h = GetSystemMetrics(SM_CYICON).max(32);
             if let Ok(big) = LoadImageW(
                 Some(module.into()),
                 icon_res,
                 IMAGE_ICON,
-                0,
-                0,
+                big_w,
+                big_h,
                 LR_DEFAULTSIZE | LR_SHARED,
             ) {
+                let raw = big.0 as isize;
+                let _ = SetClassLongPtrW(hwnd, GCLP_HICON, raw);
                 let _ = SendMessageW(
                     hwnd,
                     WM_SETICON,
                     Some(WPARAM(ICON_BIG as usize)),
-                    Some(LPARAM(big.0 as isize)),
+                    Some(LPARAM(raw)),
                 );
             }
         }

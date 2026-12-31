@@ -1,6 +1,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=resources/metis.rc");
     println!("cargo:rerun-if-changed=../../assets/branding/metis.ico");
+    println!("cargo:rerun-if-changed=../../assets/branding/metis-tray-32.png");
+    println!("cargo:rerun-if-changed=../../assets/branding/metis-icon-512.png");
 
     #[cfg(target_os = "windows")]
     {

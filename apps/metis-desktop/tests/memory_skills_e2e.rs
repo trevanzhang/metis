@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{MockModelResponse, MockModelServer};
-use metis_core::{AppPaths, MessageRole, RunStatus};
+use metis_core::{AccessMode, AppPaths, MessageRole, RunStatus};
 use metis_desktop::backend::{
     Backend, BackendEvent, ModelSettingsInput, StateSnapshot, build_memory_skills_snapshot,
 };
@@ -513,4 +513,105 @@ async fn slash_skill_invocation_expands_prompt_but_persists_raw_user_text() {
         .map(|message| message.content.as_str())
         .collect();
     assert_eq!(user_messages, vec![raw], "history must keep raw user text");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_prompt_states_sovereign_identity_and_live_access_mode() {
+    let mock = MockModelServer::start(vec![
+        MockModelResponse::text("第一轮回答-RESTRICTED"),
+        MockModelResponse::text("第二轮回答-FULL"),
+    ])
+    .await;
+    let Context {
+        _dir,
+        paths: _paths,
+        shared_dir,
+        backend,
+        rx: _rx,
+    } = open_context();
+
+    let public_file = write_skill(
+        &shared_dir,
+        "public-e2e",
+        "public-e2e",
+        "公共技能端到端测试",
+        false,
+        SKILL_BODY_SENTINEL,
+    );
+    configure_model(&backend, &mock.base_url());
+
+    // Default mode is Restricted: the prompt must identify Metis as an
+    // independent agent and report the live access mode.
+    backend
+        .submit_message("第一轮问题".to_string())
+        .expect("submit first turn");
+    wait_run_succeeded(&backend, "第一轮回答-RESTRICTED").await;
+
+    assert_eq!(mock.request_count(), 1);
+    let first_prompt = request_text(&mock, 0);
+    assert!(
+        first_prompt.contains("你是 Metis（墨提斯），独立运行在本机的原生桌面端 Agent"),
+        "missing sovereign identity line: {first_prompt}"
+    );
+    assert!(
+        first_prompt.contains("你不是 Orca、Claude Code、Codex 或其他任何工具的子会话或附庸"),
+        "missing independence clause: {first_prompt}"
+    );
+    assert!(
+        first_prompt.contains("当前访问模式：限制访问（Restricted）"),
+        "missing Restricted access mode line: {first_prompt}"
+    );
+    assert!(
+        first_prompt.contains("公共技能目录 ~/.agents/skills 中的技能仅作为按需借用的外部能力参考"),
+        "missing public skill boundary line: {first_prompt}"
+    );
+    assert!(
+        first_prompt.contains("public-e2e (shared)"),
+        "public skill index must still be injected: {first_prompt}"
+    );
+    assert!(
+        first_prompt.contains(&public_file.display().to_string()),
+        "public skill path must still be injected: {first_prompt}"
+    );
+    assert!(
+        !first_prompt.contains("完全访问（FullAccess）"),
+        "Restricted turn must not report FullAccess: {first_prompt}"
+    );
+
+    // Switching access mode must be reflected on the very next turn, and the
+    // public skill stays invocable through the explicit `/<skill> <request>` form.
+    backend
+        .set_access_mode(AccessMode::FullAccess)
+        .expect("switch to full access");
+    backend
+        .submit_message("/public-e2e 请按公共技能完成请求".to_string())
+        .expect("submit second turn");
+    wait_run_succeeded(&backend, "第二轮回答-FULL").await;
+
+    assert_eq!(mock.request_count(), 2);
+    let second_prompt = request_text(&mock, 1);
+    assert!(
+        second_prompt.contains("当前访问模式：完全访问（FullAccess）"),
+        "missing FullAccess access mode line: {second_prompt}"
+    );
+    assert!(
+        second_prompt.contains("%LOCALAPPDATA%\\metis\\"),
+        "FullAccess prompt must mention the protected LOCALAPPDATA path: {second_prompt}"
+    );
+    assert!(
+        !second_prompt.contains("限制访问（Restricted）"),
+        "FullAccess turn must not report Restricted: {second_prompt}"
+    );
+    let skill_path = public_file.display().to_string();
+    assert!(
+        second_prompt.contains(&format!(
+            "请先使用 builtin__read_file 读取技能文件 `{skill_path}`（技能：public-e2e），严格按其中的说明完成以下请求："
+        )),
+        "public skill must stay invocable via /<public-skill>: {second_prompt}"
+    );
+    assert!(second_prompt.contains("请按公共技能完成请求"));
+    assert!(
+        !second_prompt.contains(SKILL_BODY_SENTINEL),
+        "the public skill body itself must not be inlined"
+    );
 }

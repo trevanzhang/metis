@@ -61,11 +61,11 @@ use crate::settings::{DesktopSettings, ThemePreference};
 use crate::state::{
     AccessModeToggle, COPY_FEEDBACK_DURATION, CopyTarget, DemoState, DisplayMessage, EnterAction,
     EscContext, EscOutcome, FICTIONAL_LONG_DRAFT, MODEL_LABEL_MAX_CHARS, MessageActionState,
-    QueueModel, ReadingState, ResumeSession, SlashMenuEntry, TextSelection, apply_stream_delta,
-    command_menu_open, fictional_resume_messages, fictional_resume_sessions,
-    fictional_running_messages, model_short_name, model_tooltip, parse_command_input,
-    resolve_enter, resolve_esc, scroll_offset_for_message_top, should_show_welcome,
-    slash_menu_entries, truncate_single_line,
+    QueueModel, ReadingState, ResumeSession, SKILLS_SETTINGS_COMMAND, SlashMenuEntry,
+    TextSelection, apply_stream_delta, command_menu_open, fictional_resume_messages,
+    fictional_resume_sessions, fictional_running_messages, model_short_name, model_tooltip,
+    parse_command_input, resolve_enter, resolve_esc, scroll_offset_for_message_top,
+    should_show_welcome, slash_menu_entries, truncate_single_line,
 };
 
 use fields::{
@@ -1768,7 +1768,14 @@ impl MetisView {
                     self.after_field_changed(FieldId::Composer, window, cx);
                     window.focus(&self.focus_handle);
                 }
-                "/memory" | "/skills" => {
+                "/skills" => {
+                    self.input.set_content("/skills ");
+                    self.command_dismissed = false;
+                    self.command_selected = 0;
+                    self.after_field_changed(FieldId::Composer, window, cx);
+                    window.focus(&self.focus_handle);
+                }
+                "/memory" => {
                     self.open_memory_skills_tab(window, cx);
                 }
                 _ => {}
@@ -1783,6 +1790,9 @@ impl MetisView {
                 self.command_selected = 0;
                 self.after_field_changed(FieldId::Composer, window, cx);
                 window.focus(&self.focus_handle);
+            }
+            SlashMenuEntry::OpenSkillsSettings => {
+                self.open_memory_skills_tab(window, cx);
             }
         }
         cx.notify();
@@ -3742,6 +3752,24 @@ impl MetisView {
                                 .child(description),
                         )
                 }
+                SlashMenuEntry::OpenSkillsSettings => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_family(UI_FONT)
+                            .text_color(accent())
+                            .child(SKILLS_SETTINGS_COMMAND.usage),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_secondary())
+                            .child(SKILLS_SETTINGS_COMMAND.description),
+                    ),
                 SlashMenuEntry::Session(session) => div()
                     .flex()
                     .flex_row()

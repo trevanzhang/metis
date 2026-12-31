@@ -6,6 +6,7 @@
 //! Pinyin, etc.) composes directly into the composer.
 
 pub mod appearance;
+mod conversation;
 pub mod fields;
 pub mod icons;
 pub mod input;
@@ -341,7 +342,7 @@ pub struct MetisView {
     selection: Option<TextSelection>,
     copied_code_key: Option<String>,
     message_actions: MessageActionState,
-    message_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    message_layout: Rc<RefCell<conversation::MessageLayout>>,
     reading: ReadingState,
     scroll_handle: ScrollHandle,
 
@@ -443,7 +444,7 @@ impl MetisView {
             selection: None,
             copied_code_key: None,
             message_actions: MessageActionState::new(),
-            message_bounds: Rc::new(RefCell::new(Vec::new())),
+            message_layout: Default::default(),
             reading: ReadingState::default(),
             scroll_handle: ScrollHandle::new(),
             command_dismissed: false,
@@ -957,11 +958,15 @@ impl MetisView {
                 .active_run
                 .as_ref()
                 .map(|run| format!("assistant-{}", run.id));
-            self.messages = current
+            let messages: Vec<_> = current
                 .messages
                 .iter()
                 .map(|message| chat_message_to_display(message, active_assistant.as_deref()))
                 .collect();
+            self.message_layout
+                .borrow_mut()
+                .reconcile(&self.messages, &messages);
+            self.messages = messages;
             self.busy = current.active_run.is_some();
             self.active_run_id = current.active_run.as_ref().map(|run| run.id.clone());
             self.active_assistant_id = active_assistant;
@@ -983,7 +988,7 @@ impl MetisView {
             if session_changed {
                 self.selection = None;
                 self.message_actions.clear();
-                self.message_bounds.borrow_mut().clear();
+                self.message_layout.borrow_mut().clear();
                 self.command_dismissed = false;
                 self.command_selected = 0;
                 self.tool_steps_expanded = false;
@@ -1039,7 +1044,7 @@ impl MetisView {
             self.messages.clear();
             self.selection = None;
             self.message_actions.clear();
-            self.message_bounds.borrow_mut().clear();
+            self.message_layout.borrow_mut().clear();
             self.busy = false;
             self.active_run_id = None;
             self.active_assistant_id = None;
@@ -1145,11 +1150,16 @@ impl MetisView {
         }
         if let AppEventKind::TextDelta { delta } = event.kind
             && let Some(id) = self.active_assistant_id.as_deref()
-            && self
+        {
+            if self.messages.last().is_some_and(|m| m.id != id) {
+                self.message_layout.borrow_mut().clear();
+            }
+            if self
                 .stream_refresh
                 .chat_delta(&mut self.messages, id, &delta)
-        {
-            cx.notify();
+            {
+                cx.notify();
+            }
         }
     }
 
@@ -1382,7 +1392,7 @@ impl MetisView {
                         self.messages.clear();
                         self.markdown_cache.clear();
                         self.message_actions.clear();
-                        self.message_bounds.borrow_mut().clear();
+                        self.message_layout.borrow_mut().clear();
                         self.queue = QueueModel::new();
                         self.session_title = None;
                         self.is_new_session = true;
@@ -1966,6 +1976,14 @@ impl MetisView {
         }
     }
 
+    fn demo_message_mut(&mut self, id: &str) -> Option<&mut DisplayMessage> {
+        // Multiple local echoes can overlap while the user submits again.
+        if self.messages.last().is_some_and(|m| m.id != id) {
+            self.message_layout.borrow_mut().clear();
+        }
+        self.messages.iter_mut().find(|m| m.id == id)
+    }
+
     fn stop_active_run(&mut self, cx: &mut Context<Self>) {
         if self.demo_mode {
             self.sim_generation += 1;
@@ -1973,7 +1991,7 @@ impl MetisView {
             self.busy = false;
             self.tool_status = Some("本地演示 · 已停止生成".into());
             if let Some(id) = self.active_assistant_id.take()
-                && let Some(message) = self.messages.iter_mut().find(|m| m.id == id)
+                && let Some(message) = self.demo_message_mut(&id)
             {
                 message.streaming = false;
             }
@@ -2004,7 +2022,7 @@ impl MetisView {
         self.messages.clear();
         self.markdown_cache.clear();
         self.message_actions.clear();
-        self.message_bounds.borrow_mut().clear();
+        self.message_layout.borrow_mut().clear();
         self.busy = false;
         self.active_run_id = None;
         self.active_assistant_id = None;
@@ -2085,8 +2103,7 @@ impl MetisView {
                         }
                         let selection = view.selection.clone();
                         apply_stream_delta(&mut view.messages, &selection, &target_id, &chunk);
-                        if let Some(message) = view.messages.iter_mut().find(|m| m.id == target_id)
-                        {
+                        if let Some(message) = view.demo_message_mut(&target_id) {
                             message.streaming = index + 1 < total;
                         }
                         view.tool_status = Some(format!(
@@ -2109,7 +2126,7 @@ impl MetisView {
                 if view.sim_generation == generation
                     && matches!(view.demo_state, DemoState::Running)
                 {
-                    if let Some(message) = view.messages.iter_mut().find(|m| m.id == target_id) {
+                    if let Some(message) = view.demo_message_mut(&target_id) {
                         message.streaming = false;
                         message.sources = vec![SourceLink {
                             title: "Phase 1A 本地回显说明（示例链接）".into(),
@@ -2151,7 +2168,7 @@ impl MetisView {
             self.messages.clear();
             self.markdown_cache.clear();
             self.message_actions.clear();
-            self.message_bounds.borrow_mut().clear();
+            self.message_layout.borrow_mut().clear();
             self.busy = false;
             self.active_run_id = None;
             self.active_assistant_id = None;
@@ -2199,7 +2216,7 @@ impl MetisView {
             self.messages = messages_for_session(&session.id);
             self.markdown_cache.clear();
             self.message_actions.clear();
-            self.message_bounds.borrow_mut().clear();
+            self.message_layout.borrow_mut().clear();
             self.busy = false;
             self.active_run_id = None;
             self.active_assistant_id = None;
@@ -2341,7 +2358,7 @@ impl MetisView {
                     if view.sim_generation != generation {
                         return false;
                     }
-                    if let Some(message) = view.messages.iter_mut().find(|m| m.id == assistant_id) {
+                    if let Some(message) = view.demo_message_mut(&assistant_id) {
                         message.content.push_str(&chunk);
                     }
                     cx.notify();
@@ -2352,7 +2369,7 @@ impl MetisView {
                 }
             }
             let _ = weak.update(cx, |view, cx| {
-                if let Some(message) = view.messages.iter_mut().find(|m| m.id == assistant_id) {
+                if let Some(message) = view.demo_message_mut(&assistant_id) {
                     message.streaming = false;
                 }
                 cx.notify();
@@ -2669,14 +2686,8 @@ impl MetisView {
         let viewport_height = f32::from(container.size.height).max(0.0);
         let max_scroll = f32::from(self.scroll_handle.max_offset().height).max(0.0);
         let content_height = viewport_height + max_scroll;
-        let scroll_y = f32::from(self.scroll_handle.offset().y);
-        let message_top = {
-            let bounds = self.message_bounds.borrow();
-            let Some(item_bounds) = bounds.get(index) else {
-                return;
-            };
-            // Prepainted child bounds include the current scroll offset.
-            f32::from(item_bounds.top() - container.top()) - scroll_y
+        let Some(message_top) = self.message_layout.borrow().top(index) else {
+            return;
         };
         let offset = scroll_offset_for_message_top(message_top, content_height, viewport_height);
         self.scroll_handle.set_offset(point(px(0.0), px(offset)));
@@ -3551,14 +3562,36 @@ impl MetisView {
             .into_any_element()
     }
 
-    fn render_conversation(&mut self, conv_width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_conversation(
+        &mut self,
+        conv_width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let view = cx.entity();
         let selection = self.selection.clone();
         let copied_key = self.copied_code_key.clone();
         let now_local = Local::now();
         let now_instant = Instant::now();
         let mut rendered: Vec<AnyElement> = Vec::new();
-        for message in &self.messages {
+        let geometry = conversation::Geometry {
+            width: conv_width,
+            scale: window.scale_factor(),
+        };
+        let plan = self.message_layout.borrow().plan(
+            geometry,
+            self.messages.len(),
+            -f32::from(self.scroll_handle.offset().y),
+            f32::from(window.viewport_size().height),
+            selection.as_ref().is_some_and(|s| s.dragging),
+        );
+        for index in plan.indices() {
+            if index == plan.tail.start
+                && let Some(height) = plan.spacer
+            {
+                rendered.push(div().flex_none().h(px(height)).into_any_element());
+            }
+            let message = &self.messages[index];
             let group_name = SharedString::from(format!("msg-{}", message.id));
             let timestamp =
                 message_actions::format_message_timestamp(message.created_at, now_local);
@@ -3714,7 +3747,8 @@ impl MetisView {
         }
 
         let scroll = self.scroll_handle.clone();
-        let message_bounds = self.message_bounds.clone();
+        let layout = self.message_layout.clone();
+        let measured_scroll = scroll.clone();
         let conversation = div()
             .id("conversation-scroll")
             .flex_1()
@@ -3727,13 +3761,21 @@ impl MetisView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(20.0))
+                    .gap(px(conversation::GAP))
                     .w_full()
                     .px(px(OUTER_PADDING))
-                    .pt(px(16.0))
+                    .pt(px(plan.padding))
                     .pb(px(32.0))
                     .on_children_prepainted(move |children, _window, _cx| {
-                        *message_bounds.borrow_mut() = children;
+                        if plan.full {
+                            // Child bounds include GPUI's final, clamped scroll offset.
+                            let origin =
+                                measured_scroll.bounds().top() + measured_scroll.offset().y;
+                            layout.borrow_mut().measure(
+                                geometry,
+                                children.iter().map(|b| f32::from(b.top() - origin)),
+                            );
+                        }
                     })
                     .children(rendered),
             );
@@ -3894,6 +3936,7 @@ impl MetisView {
                       _window: &mut Window,
                       cx: &mut Context<MetisView>| {
                     this.message_actions.toggle_sources(&sources_message_id);
+                    this.message_layout.borrow_mut().clear();
                     cx.notify();
                 },
             );
@@ -7550,7 +7593,7 @@ impl MetisView {
                         this.messages.clear();
                         this.markdown_cache.clear();
                         this.message_actions.clear();
-                        this.message_bounds.borrow_mut().clear();
+                        this.message_layout.borrow_mut().clear();
                         this.queue = QueueModel::new();
                         this.session_title = None;
                         this.is_new_session = true;
@@ -7927,7 +7970,7 @@ impl Render for MetisView {
         let main_content: AnyElement = if show_welcome {
             self.render_welcome(cx)
         } else {
-            self.render_conversation(conv_width, cx)
+            self.render_conversation(conv_width, window, cx)
         };
         let main_stage = div()
             .relative()

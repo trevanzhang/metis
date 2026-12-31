@@ -776,6 +776,11 @@ impl JobStdioTransport {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         apply_sanitized_env(&mut cmd, env, inherit_env);
         let mut child = cmd.spawn().map_err(|e| {
             McpError::Transport(format!("failed to spawn stdio MCP server '{command}': {e}"))

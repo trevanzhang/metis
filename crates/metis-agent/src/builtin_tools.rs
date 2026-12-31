@@ -906,6 +906,9 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
 fn build_shell_command(shell: &str, command: &str) -> Command {
     let script = format!("{PS_UTF8_PREFIX}{command}");
     let mut cmd = Command::new(shell);
@@ -917,6 +920,9 @@ fn build_shell_command(shell: &str, command: &str) -> Command {
         "-Command",
         &script,
     ]);
+    // GUI hosts (`windows_subsystem = "windows"`) have no console attached;
+    // suppress spawning a visible terminal window for every shell invocation.
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 

@@ -1,31 +1,39 @@
 //! Markdown rendering for conversation messages.
 //!
-//! Blocks are parsed with `crate::markdown` and painted with a custom
-//! `SelectableText` element so text can be selected with the mouse while
-//! streaming continues to append to the same or a later message. Selections
-//! are stored per message/block in `MetisView`; only explicit user actions
-//! clear them.
+//! Blocks are parsed with `crate::markdown` (pulldown-cmark GFM AST) and
+//! painted with a custom `SelectableText` element so text can be selected with
+//! the mouse while streaming continues to append to the same or a later
+//! message. Selections are stored per message/block in `MetisView`; only
+//! explicit user actions clear them.
+//!
+//! Every `SelectableText` consumes one `block_index`. `markdown_plain_blocks`
+//! walks the same block tree in the same order (paragraph, heading, code,
+//! list item blocks recursively, table cells row by row, quote blocks
+//! recursively), so copied selections always match the rendered text.
 
 use std::ops::Range;
 
 use gpui::{
     AnyElement, App, Bounds, DispatchPhase, Element, ElementId, Entity, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window, div,
-    fill, point, prelude::*, px, rgba,
+    MouseUpEvent, Pixels, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
+    UnderlineStyle, Window, div, fill, point, prelude::*, px, rgba,
 };
 
-use super::super::markdown::{Block, Inline, parse_markdown};
+use super::super::markdown::{Block, StyledSpan, TableAlignment, parse_markdown};
 use super::super::state::TextSelection;
 use super::super::ui::theme::{
-    MONO_FONT, accent, code_bg, code_header_bg, code_inline_bg, divider, mono_font, selection_bg,
-    surface_hover, text_muted, text_primary, text_secondary, ui_font, ui_font_bold,
+    MONO_FONT, accent, accent_border, code_bg, code_header_bg, code_inline_bg, divider, mono_font,
+    selection_bg, surface_hover, text_muted, text_primary, text_secondary, ui_font,
 };
 use super::MetisView;
 use super::text_layout::{MultiLineLayout, layout_text};
 
 pub const BODY_FONT_SIZE: f32 = 15.0;
 pub const BODY_LINE_HEIGHT: f32 = 23.0;
+
+const TABLE_FONT_SIZE: f32 = 14.0;
+const TABLE_LINE_HEIGHT: f32 = 21.0;
 
 #[derive(Debug, Clone)]
 pub struct LinkRange {
@@ -47,11 +55,11 @@ fn push_run(
     color: Hsla,
     background_color: Option<Hsla>,
     underline: Option<UnderlineStyle>,
+    strikethrough: Option<StrikethroughStyle>,
 ) {
     if text.is_empty() {
         return;
     }
-    let start = out.text.len();
     out.text.push_str(text);
     out.runs.push(TextRun {
         len: text.len(),
@@ -59,67 +67,79 @@ fn push_run(
         color,
         background_color,
         underline,
-        strikethrough: None,
+        strikethrough,
     });
-    let _ = start;
 }
 
-/// Convert inline Markdown nodes into styled runs covering the full text.
-pub fn build_inline_runs(inlines: &[Inline], base_size: Pixels, bold_base: bool) -> InlineRuns {
+/// Convert flattened styled spans into GPUI runs covering the full text.
+/// Bold/italic combine into weight BOLD + FontStyle::Italic, strikethrough,
+/// inline code and safe links all map to real GPUI text decorations.
+pub fn build_inline_runs_with_color(
+    spans: &[StyledSpan],
+    base_size: Pixels,
+    bold_base: bool,
+    base_color: Hsla,
+) -> InlineRuns {
     let _ = base_size;
     let mut out = InlineRuns::default();
-    let base_font = if bold_base { ui_font_bold() } else { ui_font() };
-    for inline in inlines {
-        match inline {
-            Inline::Text(text) => push_run(
-                &mut out,
-                text,
-                base_font.clone(),
-                text_primary(),
-                None,
-                None,
-            ),
-            Inline::Bold(text) => {
-                push_run(&mut out, text, ui_font_bold(), text_primary(), None, None)
-            }
-            Inline::Code(text) => push_run(
-                &mut out,
-                text,
-                mono_font(),
-                text_primary(),
-                Some(code_inline_bg()),
-                None,
-            ),
-            Inline::Link { text, url } => {
-                let start = out.text.len();
-                push_run(
-                    &mut out,
-                    text,
-                    ui_font(),
-                    accent(),
-                    None,
-                    Some(UnderlineStyle {
-                        color: Some(accent()),
-                        thickness: px(1.0),
-                        wavy: false,
-                    }),
-                );
-                out.links.push(LinkRange {
-                    range: start..out.text.len(),
-                    url: url.clone(),
-                });
-            }
-            Inline::LineBreak => push_run(
-                &mut out,
-                "\n",
-                base_font.clone(),
-                text_primary(),
-                None,
-                None,
-            ),
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        let mut font = if span.code { mono_font() } else { ui_font() };
+        if span.bold || (bold_base && !span.code) {
+            font = font.bold();
+        }
+        if span.italic {
+            font = font.italic();
+        }
+        let is_link = span.link.is_some();
+        let color = if is_link { accent() } else { base_color };
+        let background = if span.code {
+            Some(code_inline_bg())
+        } else {
+            None
+        };
+        let underline = if is_link {
+            Some(UnderlineStyle {
+                color: Some(accent()),
+                thickness: px(1.0),
+                wavy: false,
+            })
+        } else {
+            None
+        };
+        let strikethrough = if span.strikethrough {
+            Some(StrikethroughStyle {
+                thickness: px(1.0),
+                color: Some(text_muted()),
+            })
+        } else {
+            None
+        };
+        let start = out.text.len();
+        push_run(
+            &mut out,
+            &span.text,
+            font,
+            color,
+            background,
+            underline,
+            strikethrough,
+        );
+        if let Some(url) = &span.link {
+            out.links.push(LinkRange {
+                range: start..out.text.len(),
+                url: url.clone(),
+            });
         }
     }
     out
+}
+
+/// Convert inline spans using the primary text colour (top-level text).
+pub fn build_inline_runs(spans: &[StyledSpan], base_size: Pixels, bold_base: bool) -> InlineRuns {
+    build_inline_runs_with_color(spans, base_size, bold_base, text_primary())
 }
 
 fn code_block_runs(code: &str) -> InlineRuns {
@@ -138,16 +158,66 @@ fn code_block_runs(code: &str) -> InlineRuns {
     out
 }
 
-fn inline_plain_text(inlines: &[Inline]) -> String {
+fn inline_plain_text(spans: &[StyledSpan]) -> String {
     let mut out = String::new();
-    for inline in inlines {
-        match inline {
-            Inline::Text(text) | Inline::Bold(text) | Inline::Code(text) => out.push_str(text),
-            Inline::Link { text, .. } => out.push_str(text),
-            Inline::LineBreak => out.push('\n'),
-        }
+    for span in spans {
+        out.push_str(&span.text);
     }
     out
+}
+
+fn table_columns(
+    alignments: &[TableAlignment],
+    headers: &[Vec<StyledSpan>],
+    rows: &[Vec<Vec<StyledSpan>>],
+) -> usize {
+    let row_columns = rows.iter().map(|row| row.len()).max().unwrap_or(0);
+    alignments.len().max(headers.len()).max(row_columns).max(1)
+}
+
+fn collect_plain_blocks(block: &Block, out: &mut Vec<String>) {
+    match block {
+        Block::Paragraph(spans) => out.push(inline_plain_text(spans)),
+        Block::Heading { content, .. } => out.push(inline_plain_text(content)),
+        Block::CodeBlock { code, .. } => out.push(code.clone()),
+        Block::List { items, .. } => {
+            for item in items {
+                for nested in &item.blocks {
+                    collect_plain_blocks(nested, out);
+                }
+            }
+        }
+        Block::Table {
+            alignments,
+            headers,
+            rows,
+        } => {
+            let columns = table_columns(alignments, headers, rows);
+            for col in 0..columns {
+                out.push(
+                    headers
+                        .get(col)
+                        .map(|cell| inline_plain_text(cell))
+                        .unwrap_or_default(),
+                );
+            }
+            for row in rows {
+                for col in 0..columns {
+                    out.push(
+                        row.get(col)
+                            .map(|cell| inline_plain_text(cell))
+                            .unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        Block::BlockQuote(blocks) => {
+            for nested in blocks {
+                collect_plain_blocks(nested, out);
+            }
+        }
+        Block::ThematicBreak => {}
+    }
 }
 
 /// Plain text of every selectable block, in the exact order the renderer
@@ -155,16 +225,7 @@ fn inline_plain_text(inlines: &[Inline]) -> String {
 pub fn markdown_plain_blocks(content: &str) -> Vec<String> {
     let mut blocks_out = Vec::new();
     for block in parse_markdown(content) {
-        match block {
-            Block::Paragraph(inlines) => blocks_out.push(inline_plain_text(&inlines)),
-            Block::Heading { content, .. } => blocks_out.push(inline_plain_text(&content)),
-            Block::List { items, .. } => {
-                for item in items {
-                    blocks_out.push(inline_plain_text(&item));
-                }
-            }
-            Block::CodeBlock { code, .. } => blocks_out.push(code),
-        }
+        collect_plain_blocks(&block, &mut blocks_out);
     }
     blocks_out
 }
@@ -341,10 +402,488 @@ impl Element for SelectableText {
     }
 }
 
-/// Render a Markdown document as a column of GPUI elements.
+/// Estimate column widths for a GFM table from cell display widths.
+/// CJK/full-width characters count as two units; every column gets a minimum
+/// width and remaining space is distributed proportionally so the table never
+/// exceeds `wrap_width`.
+fn table_column_widths(
+    headers: &[Vec<StyledSpan>],
+    rows: &[Vec<Vec<StyledSpan>>],
+    columns: usize,
+    wrap_width: f32,
+) -> Vec<f32> {
+    let columns = columns.max(1);
+    let available = (wrap_width - 2.0).max(40.0);
+    let min_col = 48.0_f32.min(available / columns as f32);
+    let mut weights = vec![4usize; columns];
+    let mut consider = |row: &[Vec<StyledSpan>]| {
+        for (index, cell) in row.iter().enumerate() {
+            if index < columns {
+                let units: usize = inline_plain_text(cell)
+                    .chars()
+                    .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                    .sum();
+                weights[index] = weights[index].max(units.clamp(4, 48));
+            }
+        }
+    };
+    consider(headers);
+    for row in rows {
+        consider(row);
+    }
+
+    let mut widths = vec![0.0f32; columns];
+    let mut remaining = available;
+    let mut pending: Vec<usize> = (0..columns).collect();
+    while !pending.is_empty() {
+        let total: f32 = pending.iter().map(|&index| weights[index] as f32).sum();
+        if total <= 0.0 {
+            let share = remaining / pending.len() as f32;
+            for &index in &pending {
+                widths[index] = share.max(0.0);
+            }
+            break;
+        }
+        let below_min: Vec<usize> = pending
+            .iter()
+            .copied()
+            .filter(|&index| remaining * weights[index] as f32 / total < min_col)
+            .collect();
+        if below_min.is_empty() {
+            for &index in &pending {
+                widths[index] = remaining * weights[index] as f32 / total;
+            }
+            break;
+        }
+        for &index in &below_min {
+            widths[index] = min_col;
+            remaining = (remaining - min_col).max(0.0);
+        }
+        pending.retain(|index| !below_min.contains(index));
+        if remaining <= 0.0 {
+            for &index in &pending {
+                widths[index] = min_col;
+            }
+            break;
+        }
+    }
+    widths
+}
+
+fn table_cell(
+    ctx: &mut RenderCtx<'_>,
+    spans: &[StyledSpan],
+    width: f32,
+    align: TableAlignment,
+    header: bool,
+    is_last_column: bool,
+    base_color: Hsla,
+) -> AnyElement {
+    let inline = build_inline_runs_with_color(
+        spans,
+        px(TABLE_FONT_SIZE),
+        header,
+        if header { text_primary() } else { base_color },
+    );
+    let inner_width = (width - 16.0).max(24.0);
+    let selector = ctx.selectable(inline, TABLE_FONT_SIZE, TABLE_LINE_HEIGHT, inner_width);
+    let cell = div()
+        .flex_none()
+        .w(px(width))
+        .px(px(8.0))
+        .py(px(6.0))
+        .flex()
+        .flex_row()
+        .items_start();
+    let cell = match align {
+        TableAlignment::Center => cell.justify_center(),
+        TableAlignment::Right => cell.justify_end(),
+        _ => cell.justify_start(),
+    };
+    let cell = if is_last_column {
+        cell
+    } else {
+        cell.border_r_1().border_color(rgba(0xFFFFFF10))
+    };
+    cell.child(selector).into_any_element()
+}
+
+struct RenderCtx<'a> {
+    view: &'a Entity<MetisView>,
+    message_id: &'a str,
+    selection: Option<&'a TextSelection>,
+    copied_key: Option<&'a str>,
+    block_index: usize,
+}
+
+impl RenderCtx<'_> {
+    fn next_index(&mut self) -> usize {
+        let index = self.block_index;
+        self.block_index += 1;
+        index
+    }
+
+    fn selectable(
+        &mut self,
+        inline: InlineRuns,
+        font_size: f32,
+        line_height: f32,
+        wrap_width: f32,
+    ) -> AnyElement {
+        let block_index = self.next_index();
+        SelectableText {
+            view: self.view.clone(),
+            message_id: self.message_id.to_string().into(),
+            block_index,
+            inline,
+            font_size: px(font_size),
+            line_height: px(line_height),
+            wrap_width: px(wrap_width.max(1.0)),
+            selection: self.selection.cloned(),
+        }
+        .into_any_element()
+    }
+}
+
+fn render_blocks(
+    ctx: &mut RenderCtx<'_>,
+    blocks: &[Block],
+    wrap_width: f32,
+    base_color: Hsla,
+    list_depth: usize,
+) -> Vec<AnyElement> {
+    blocks
+        .iter()
+        .filter_map(|block| render_block(ctx, block, wrap_width, base_color, list_depth))
+        .collect()
+}
+
+fn render_block(
+    ctx: &mut RenderCtx<'_>,
+    block: &Block,
+    wrap_width: f32,
+    base_color: Hsla,
+    list_depth: usize,
+) -> Option<AnyElement> {
+    match block {
+        Block::Paragraph(spans) => {
+            let inline = build_inline_runs_with_color(spans, px(BODY_FONT_SIZE), false, base_color);
+            Some(ctx.selectable(inline, BODY_FONT_SIZE, BODY_LINE_HEIGHT, wrap_width))
+        }
+        Block::Heading { level, content } => {
+            let (font_size, line_height) = match level {
+                1 => (20.0, 28.0),
+                2 => (18.0, 26.0),
+                3 => (17.0, 25.0),
+                _ => (16.0, 24.0),
+            };
+            let inline = build_inline_runs_with_color(content, px(font_size), true, text_primary());
+            Some(ctx.selectable(inline, font_size, line_height, wrap_width))
+        }
+        Block::CodeBlock { language, code } => {
+            let block_index = ctx.next_index();
+            let key = format!("{}:{}", ctx.message_id, block_index);
+            let copied = ctx.copied_key.is_some_and(|k| k == key);
+            let copy_key = key.clone();
+            let copy_code = code.clone();
+            let copy_view = ctx.view.clone();
+            let lang_label = language
+                .clone()
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| "code".to_string());
+            let code_preview_key = format!("code-block-{key}");
+            let card_width = wrap_width.max(80.0);
+            let selector = SelectableText {
+                view: ctx.view.clone(),
+                message_id: ctx.message_id.to_string().into(),
+                block_index,
+                inline: code_block_runs(code),
+                font_size: px(13.0),
+                line_height: px(20.0),
+                wrap_width: px((card_width - 24.0).max(60.0)),
+                selection: ctx.selection.cloned(),
+            };
+            Some(
+                div()
+                    .id(gpui::ElementId::Name(code_preview_key.into()))
+                    .flex()
+                    .flex_col()
+                    .w(px(card_width))
+                    .rounded(px(8.0))
+                    .bg(code_bg())
+                    .border_1()
+                    .border_color(divider())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .bg(code_header_bg())
+                            .border_b_1()
+                            .border_color(divider())
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(text_muted())
+                                    .font_family(MONO_FONT)
+                                    .child(lang_label),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0xFFFFFF0D))
+                                    .text_size(px(11.0))
+                                    .text_color(if copied { accent() } else { text_secondary() })
+                                    .hover(|style| style.bg(surface_hover()))
+                                    .cursor_pointer()
+                                    .id(gpui::ElementId::Name(
+                                        format!("copy-code-{}-{block_index}", ctx.message_id)
+                                            .into(),
+                                    ))
+                                    .on_click(move |_event, _window, cx| {
+                                        let key = copy_key.clone();
+                                        let code = copy_code.clone();
+                                        copy_view.update(cx, |view, cx| {
+                                            view.copy_code_block(key, code, cx);
+                                        });
+                                    })
+                                    .child(if copied { "已复制" } else { "复制" }),
+                            ),
+                    )
+                    .child(div().px(px(12.0)).py(px(9.0)).child(selector))
+                    .into_any_element(),
+            )
+        }
+        Block::List {
+            ordered,
+            start,
+            items,
+        } => {
+            let marker_width = if *ordered {
+                let digits = (start + items.len().saturating_sub(1) as u64)
+                    .to_string()
+                    .len();
+                (digits as f32 * 8.0 + 4.0).max(20.0)
+            } else {
+                14.0
+            };
+            let gap = 6.0;
+            let content_width = (wrap_width - marker_width - gap).max(60.0);
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                let marker: AnyElement = if let Some(checked) = item.checked {
+                    let (box_bg, box_border, mark_color): (Hsla, Hsla, Hsla) = if checked {
+                        (accent(), accent(), text_primary())
+                    } else {
+                        (rgba(0x00000000).into(), text_muted(), text_muted())
+                    };
+                    div()
+                        .flex_none()
+                        .w(px(marker_width))
+                        .pt(px(4.5))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(3.5))
+                                .border_1()
+                                .border_color(box_border)
+                                .bg(box_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .text_color(mark_color)
+                                .font_family("Microsoft YaHei UI")
+                                .child(if checked { "✓" } else { "" }),
+                        )
+                        .into_any_element()
+                } else {
+                    let marker_text = if *ordered {
+                        format!("{}.", start + index as u64)
+                    } else {
+                        match list_depth % 3 {
+                            0 => "•".to_string(),
+                            1 => "◦".to_string(),
+                            _ => "▪".to_string(),
+                        }
+                    };
+                    div()
+                        .flex_none()
+                        .w(px(marker_width))
+                        .text_size(px(BODY_FONT_SIZE - 1.0))
+                        .line_height(px(BODY_LINE_HEIGHT))
+                        .text_color(text_secondary())
+                        .font_family("Microsoft YaHei UI")
+                        .child(marker_text)
+                        .into_any_element()
+                };
+                let content_children =
+                    render_blocks(ctx, &item.blocks, content_width, base_color, list_depth + 1);
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(3.0))
+                    .children(content_children);
+                rows.push(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(gap))
+                        .child(marker)
+                        .child(content)
+                        .into_any_element(),
+                );
+            }
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .w(px(wrap_width.max(80.0)))
+                    .children(rows)
+                    .into_any_element(),
+            )
+        }
+        Block::Table {
+            alignments,
+            headers,
+            rows,
+        } => {
+            let columns = table_columns(alignments, headers, rows);
+            let widths = table_column_widths(headers, rows, columns, wrap_width);
+            let table_width: f32 = widths.iter().sum::<f32>() + 2.0;
+            let header_cells: Vec<AnyElement> = (0..columns)
+                .map(|col| {
+                    let spans: &[StyledSpan] =
+                        headers.get(col).map(|cell| cell.as_slice()).unwrap_or(&[]);
+                    let align = alignments
+                        .get(col)
+                        .copied()
+                        .unwrap_or(TableAlignment::Default);
+                    table_cell(
+                        ctx,
+                        spans,
+                        widths[col],
+                        align,
+                        true,
+                        col + 1 == columns,
+                        base_color,
+                    )
+                })
+                .collect();
+            let header_row = div()
+                .flex()
+                .flex_row()
+                .w(px(table_width))
+                .bg(rgba(0xFFFFFF0D))
+                .border_b_1()
+                .border_color(rgba(0xFFFFFF1C))
+                .children(header_cells);
+            let mut row_elements: Vec<AnyElement> = Vec::new();
+            for (row_index, row) in rows.iter().enumerate() {
+                let cells: Vec<AnyElement> = (0..columns)
+                    .map(|col| {
+                        let spans: &[StyledSpan] =
+                            row.get(col).map(|cell| cell.as_slice()).unwrap_or(&[]);
+                        let align = alignments
+                            .get(col)
+                            .copied()
+                            .unwrap_or(TableAlignment::Default);
+                        table_cell(
+                            ctx,
+                            spans,
+                            widths[col],
+                            align,
+                            false,
+                            col + 1 == columns,
+                            base_color,
+                        )
+                    })
+                    .collect();
+                let row_div = div().flex().flex_row().w(px(table_width)).children(cells);
+                let row_div = if row_index % 2 == 1 {
+                    row_div.bg(rgba(0xFFFFFF05))
+                } else {
+                    row_div
+                };
+                let row_div = if row_index + 1 == rows.len() {
+                    row_div
+                } else {
+                    row_div.border_b_1().border_color(rgba(0xFFFFFF10))
+                };
+                row_elements.push(row_div.into_any_element());
+            }
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(table_width))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF1C))
+                    .bg(rgba(0xFFFFFF05))
+                    .overflow_hidden()
+                    .child(header_row)
+                    .children(row_elements)
+                    .into_any_element(),
+            )
+        }
+        Block::BlockQuote(blocks) => {
+            let bar_gap = 13.0;
+            let inner_width = (wrap_width - bar_gap).max(60.0);
+            let inner = render_blocks(ctx, blocks, inner_width, text_secondary(), list_depth);
+            Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .w(px(wrap_width.max(80.0)))
+                    .child(
+                        div()
+                            .w(px(3.0))
+                            .flex_none()
+                            .rounded(px(2.0))
+                            .bg(accent_border()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(4.0))
+                            .py(px(2.0))
+                            .children(inner),
+                    )
+                    .into_any_element(),
+            )
+        }
+        Block::ThematicBreak => Some(
+            div()
+                .w(px(wrap_width.max(40.0)))
+                .py(px(4.0))
+                .child(div().w_full().h(px(1.0)).bg(divider()))
+                .into_any_element(),
+        ),
+    }
+}
+
+/// Render a markdown document as a column of GPUI elements.
 ///
 /// `wrap_width` is the available content width for paragraphs and headings.
-/// `copied_key` is the code block key currently showing "已复制".
+/// `copied_key` is the code block key currently showing "复制成功".
 pub fn render_markdown_blocks(
     view: &Entity<MetisView>,
     message_id: &str,
@@ -354,186 +893,14 @@ pub fn render_markdown_blocks(
     copied_key: Option<&str>,
 ) -> AnyElement {
     let blocks = parse_markdown(content);
-    let mut block_index = 0usize;
-    let mut children: Vec<AnyElement> = Vec::new();
-
-    for block in blocks {
-        match block {
-            Block::Paragraph(inlines) => {
-                let inline = build_inline_runs(&inlines, px(BODY_FONT_SIZE), false);
-                children.push(
-                    SelectableText {
-                        view: view.clone(),
-                        message_id: message_id.to_string().into(),
-                        block_index,
-                        inline,
-                        font_size: px(BODY_FONT_SIZE),
-                        line_height: px(BODY_LINE_HEIGHT),
-                        wrap_width: px(wrap_width),
-                        selection: selection.cloned(),
-                    }
-                    .into_any_element(),
-                );
-                block_index += 1;
-            }
-            Block::Heading { level, content } => {
-                let (font_size, line_height) = match level {
-                    1 => (20.0, 28.0),
-                    2 => (18.0, 26.0),
-                    _ => (16.0, 24.0),
-                };
-                let inline = build_inline_runs(&content, px(font_size), true);
-                children.push(
-                    SelectableText {
-                        view: view.clone(),
-                        message_id: message_id.to_string().into(),
-                        block_index,
-                        inline,
-                        font_size: px(font_size),
-                        line_height: px(line_height),
-                        wrap_width: px(wrap_width),
-                        selection: selection.cloned(),
-                    }
-                    .into_any_element(),
-                );
-                block_index += 1;
-            }
-            Block::List { ordered, items } => {
-                let marker_width = if ordered { 24.0 } else { 14.0 };
-                let item_wrap = (wrap_width - marker_width - 6.0).max(60.0);
-                let mut rows: Vec<AnyElement> = Vec::new();
-                for (index, item) in items.into_iter().enumerate() {
-                    let inline = build_inline_runs(&item, px(BODY_FONT_SIZE), false);
-                    let marker = if ordered {
-                        format!("{}.", index + 1)
-                    } else {
-                        "•".to_string()
-                    };
-                    let selector = SelectableText {
-                        view: view.clone(),
-                        message_id: message_id.to_string().into(),
-                        block_index,
-                        inline,
-                        font_size: px(BODY_FONT_SIZE),
-                        line_height: px(BODY_LINE_HEIGHT),
-                        wrap_width: px(item_wrap),
-                        selection: selection.cloned(),
-                    };
-                    rows.push(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(marker_width))
-                                    .text_size(px(BODY_FONT_SIZE - 1.0))
-                                    .line_height(px(BODY_LINE_HEIGHT))
-                                    .text_color(text_secondary())
-                                    .font_family("Microsoft YaHei UI")
-                                    .child(marker),
-                            )
-                            .child(selector)
-                            .into_any_element(),
-                    );
-                    block_index += 1;
-                }
-                children.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .children(rows)
-                        .into_any_element(),
-                );
-            }
-            Block::CodeBlock { language, code } => {
-                let key = format!("{message_id}:{block_index}");
-                let copied = copied_key.is_some_and(|k| k == key);
-                let copy_key = key.clone();
-                let copy_code = code.clone();
-                let copy_view = view.clone();
-                let lang_label = language
-                    .clone()
-                    .filter(|l| !l.trim().is_empty())
-                    .unwrap_or_else(|| "code".to_string());
-                let code_preview_key = format!("code-block-{key}");
-                let selector = SelectableText {
-                    view: view.clone(),
-                    message_id: message_id.to_string().into(),
-                    block_index,
-                    inline: code_block_runs(&code),
-                    font_size: px(13.0),
-                    line_height: px(20.0),
-                    wrap_width: px((wrap_width - 24.0).max(60.0)),
-                    selection: selection.cloned(),
-                };
-                children.push(
-                    div()
-                        .id(gpui::ElementId::Name(code_preview_key.into()))
-                        .flex()
-                        .flex_col()
-                        .w(px(wrap_width.max(80.0)))
-                        .rounded(px(8.0))
-                        .bg(code_bg())
-                        .border_1()
-                        .border_color(divider())
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .bg(code_header_bg())
-                                .border_b_1()
-                                .border_color(divider())
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(text_muted())
-                                        .font_family(MONO_FONT)
-                                        .child(lang_label),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgba(0xFFFFFF0D))
-                                        .text_size(px(11.0))
-                                        .text_color(if copied {
-                                            accent()
-                                        } else {
-                                            text_secondary()
-                                        })
-                                        .hover(|style| style.bg(surface_hover()))
-                                        .cursor_pointer()
-                                        .id(gpui::ElementId::Name(
-                                            format!("copy-code-{message_id}-{block_index}").into(),
-                                        ))
-                                        .on_click(move |_event, _window, cx| {
-                                            let key = copy_key.clone();
-                                            let code = copy_code.clone();
-                                            copy_view.update(cx, |view, cx| {
-                                                view.copy_code_block(key, code, cx);
-                                            });
-                                        })
-                                        .child(if copied { "已复制" } else { "复制" }),
-                                ),
-                        )
-                        .child(div().px(px(12.0)).py(px(9.0)).child(selector))
-                        .into_any_element(),
-                );
-                block_index += 1;
-            }
-        }
-    }
-
+    let mut ctx = RenderCtx {
+        view,
+        message_id,
+        selection,
+        copied_key,
+        block_index: 0,
+    };
+    let mut children = render_blocks(&mut ctx, &blocks, wrap_width.max(40.0), text_primary(), 0);
     if children.is_empty() {
         children.push(
             div()
@@ -543,7 +910,6 @@ pub fn render_markdown_blocks(
                 .into_any_element(),
         );
     }
-
     div()
         .flex()
         .flex_col()
@@ -557,23 +923,64 @@ pub fn render_markdown_blocks(
 mod tests {
     use super::*;
 
-    #[test]
-    fn inline_runs_cover_every_byte_and_track_links() {
-        let inlines = parse_markdown("你好 **世界** `code` [链接](https://example.com/a)")
+    fn paragraph_spans(content: &str) -> Vec<StyledSpan> {
+        parse_markdown(content)
             .into_iter()
             .next()
             .map(|block| match block {
-                Block::Paragraph(inlines) => inlines,
+                Block::Paragraph(spans) => spans,
                 _ => panic!("expected paragraph"),
             })
-            .unwrap();
-        let runs = build_inline_runs(&inlines, px(15.0), false);
-        let total: usize = runs.runs.iter().map(|run| run.len).sum();
-        assert_eq!(total, runs.text.len());
+            .unwrap()
+    }
+
+    fn run_for_text<'a>(runs: &'a InlineRuns, text: &str) -> &'a TextRun {
+        let mut cursor = 0usize;
+        for run in &runs.runs {
+            let end = cursor + run.len;
+            if runs.text.get(cursor..end) == Some(text) {
+                return run;
+            }
+            cursor = end;
+        }
+        panic!("no run for {text:?} in {:?}", runs.text);
+    }
+
+    #[test]
+    fn inline_runs_cover_every_byte_and_track_links() {
+        let spans = paragraph_spans("你好 **世界** `code` [链接](https://example.com/a)");
+        let runs = build_inline_runs(&spans, px(15.0), false);
+        let run_total: usize = runs.runs.iter().map(|run| run.len).sum();
+        assert_eq!(run_total, runs.text.len());
         assert_eq!(runs.text, "你好 世界 code 链接");
         assert_eq!(runs.links.len(), 1);
         assert_eq!(&runs.text[runs.links[0].range.clone()], "链接");
         assert!(runs.links[0].url.starts_with("https://example.com"));
+    }
+
+    #[test]
+    fn inline_runs_carry_italic_bold_strike_and_code_decorations() {
+        let spans = paragraph_spans("*斜体* **加粗** ***粗斜*** ~~删除~~ `code`");
+        let runs = build_inline_runs(&spans, px(15.0), false);
+        let italic = run_for_text(&runs, "斜体");
+        assert_eq!(italic.font.style, gpui::FontStyle::Italic);
+        assert_ne!(italic.font.weight, gpui::FontWeight::BOLD);
+        assert!(italic.strikethrough.is_none());
+
+        let bold = run_for_text(&runs, "加粗");
+        assert_eq!(bold.font.weight, gpui::FontWeight::BOLD);
+        assert_eq!(bold.font.style, gpui::FontStyle::Normal);
+
+        let bold_italic = run_for_text(&runs, "粗斜");
+        assert_eq!(bold_italic.font.weight, gpui::FontWeight::BOLD);
+        assert_eq!(bold_italic.font.style, gpui::FontStyle::Italic);
+
+        let strike = run_for_text(&runs, "删除");
+        assert!(strike.strikethrough.is_some());
+
+        let code = run_for_text(&runs, "code");
+        assert_eq!(code.font.family.as_ref(), MONO_FONT);
+        assert!(code.background_color.is_some());
     }
 
     #[test]
@@ -585,5 +992,91 @@ mod tests {
             blocks,
             vec!["段落", "标题", "第一项", "第二项", "let a = 1;"]
         );
+    }
+
+    #[test]
+    fn plain_blocks_cover_nested_lists_quotes_tables_and_dividers() {
+        let source = "\
+开头 **加粗**
+
+## 标题
+
+1. 第一步
+   - 嵌套 A
+   - 嵌套 B
+2. 第二步
+
+> 引用内容
+>
+> - 引用列表项
+
+| 列一 | 列二 |
+| :--- | ---: |
+| **甲** | `乙` |
+
+---
+
+结尾";
+        let blocks = markdown_plain_blocks(source);
+        assert_eq!(
+            blocks,
+            vec![
+                "开头 加粗",
+                "标题",
+                "第一步",
+                "嵌套 A",
+                "嵌套 B",
+                "第二步",
+                "引用内容",
+                "引用列表项",
+                "列一",
+                "列二",
+                "甲",
+                "乙",
+                "结尾",
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_blocks_include_task_list_items_and_code_inside_items() {
+        let source = "- [x] 完成\n- [ ] 未完成\n- 带代码\n\n  ```sh\n  echo ok\n  ```";
+        let blocks = markdown_plain_blocks(source);
+        assert_eq!(blocks, vec!["完成", "未完成", "带代码", "echo ok"]);
+    }
+
+    #[test]
+    fn table_column_widths_are_positive_bounded_and_favour_long_columns() {
+        let headers = vec![
+            vec![StyledSpan {
+                text: "短".into(),
+                strikethrough: false,
+                bold: false,
+                italic: false,
+                code: false,
+                link: None,
+            }],
+            vec![StyledSpan {
+                text: "很长的说明列内容".into(),
+                strikethrough: false,
+                bold: false,
+                italic: false,
+                code: false,
+                link: None,
+            }],
+        ];
+        let rows: Vec<Vec<Vec<StyledSpan>>> = Vec::new();
+        let widths = table_column_widths(&headers, &rows, 2, 400.0);
+        assert_eq!(widths.len(), 2);
+        assert!(widths.iter().all(|w| *w >= 48.0));
+        assert!(widths[1] > widths[0]);
+        assert!((widths.iter().sum::<f32>() - 398.0).abs() < 1.0);
+
+        // Many columns at a narrow width still stay positive and sum to the
+        // available width.
+        let widths = table_column_widths(&headers, &rows, 6, 200.0);
+        assert_eq!(widths.len(), 6);
+        assert!(widths.iter().all(|w| *w > 0.0));
+        assert!(widths.iter().sum::<f32>() <= 198.5);
     }
 }

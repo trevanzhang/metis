@@ -25,6 +25,7 @@ tray-icon = "=0.24.1"
 tokio = { version = "=1.55.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 unicode-segmentation = "=1.14.0"
 raw-window-handle = "=0.6.2"
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

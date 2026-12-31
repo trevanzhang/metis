@@ -1,347 +1,474 @@
-//! Minimal Markdown parser used by the message renderer.
+//! GFM Markdown parser used by the message renderer.
 //!
-//! Supported constructs (Phase 1A baseline):
-//! - paragraphs and soft line breaks
-//! - `#` .. `######` headings
-//! - unordered (`-`, `*`, `+`) and ordered (`1.`) lists
-//! - fenced code blocks with optional language tag
-//! - inline code, `**bold**`, `[label](url)`, `<url>` and bare `http(s)://` links
+//! Parsing is delegated to `pulldown-cmark` with the GitHub Flavored Markdown
+//! extensions we need (`ENABLE_TABLES`, `ENABLE_STRIKETHROUGH`,
+//! `ENABLE_TASKLISTS`). Smart punctuation stays disabled so model output such
+//! as code snippets, quotes and `--` flags is never rewritten.
 //!
-//! The parser is deliberately small and dependency-free so the resulting AST
-//! can be rendered directly with GPUI elements and unit tested without a window.
+//! The parser builds a small, renderer-friendly AST:
+//! - block nodes cover paragraphs, headings (H1-H6), fenced/indented code
+//!   blocks, ordered/unordered lists with arbitrary nested blocks per item,
+//!   GFM tables (alignments + inline-formatted cells), block quotes and
+//!   thematic breaks;
+//! - inline content is flattened into [`StyledSpan`] runs carrying `bold`,
+//!   `italic`, `strikethrough`, `code` and safe `link` flags. Flattening lets
+//!   the GPUI renderer emit exactly one `TextRun` per span while arbitrary
+//!   combinations such as bold-italic links or struck-through code work.
+//!
+//! Bare `http(s)://` URLs are linkified after parsing (restricted to
+//! `http://` / `https://`), and `<https://...>` autolinks are emitted by
+//! `pulldown-cmark` natively. Malformed or still-streaming Markdown (for
+//! example an unclosed fence or a half-written table) never panics: it
+//! degrades to the closest valid block.
+
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+/// Text alignment of a GFM table column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlignment {
+    Default,
+    Left,
+    Center,
+    Right,
+}
+
+/// A single styled inline run. Adjacent runs with identical styling are
+/// merged by the parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub strikethrough: bool,
+    pub code: bool,
+    /// Present only for safe `http://` / `https://` links.
+    pub link: Option<String>,
+}
+
+impl StyledSpan {
+    #[cfg(test)]
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            bold: false,
+            italic: false,
+            strikethrough: false,
+            code: false,
+            link: None,
+        }
+    }
+}
+
+/// One item of a list, optionally a GFM task item and containing any number of
+/// nested blocks (multiple paragraphs, nested lists, code blocks, quotes...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListItem {
+    /// `Some(true)` for `- [x]`, `Some(false)` for `- [ ]`, `None` otherwise.
+    pub checked: Option<bool>,
+    pub blocks: Vec<Block>,
+}
 
 /// Block-level Markdown node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
-    Paragraph(Vec<Inline>),
+    Paragraph(Vec<StyledSpan>),
     Heading {
         level: u8,
-        content: Vec<Inline>,
+        content: Vec<StyledSpan>,
     },
     List {
         ordered: bool,
-        items: Vec<Vec<Inline>>,
+        start: u64,
+        items: Vec<ListItem>,
     },
+    Table {
+        alignments: Vec<TableAlignment>,
+        headers: Vec<Vec<StyledSpan>>,
+        rows: Vec<Vec<Vec<StyledSpan>>>,
+    },
+    BlockQuote(Vec<Block>),
+    ThematicBreak,
     CodeBlock {
         language: Option<String>,
         code: String,
     },
 }
 
-/// Inline Markdown node.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Inline {
-    Text(String),
-    Bold(String),
-    Code(String),
-    Link { text: String, url: String },
-    LineBreak,
+struct CodeBlockBuf {
+    language: Option<String>,
+    code: String,
+}
+
+enum Frame {
+    BlockQuote {
+        blocks: Vec<Block>,
+    },
+    List {
+        ordered: bool,
+        start: u64,
+        items: Vec<ListItem>,
+    },
+    Item {
+        checked: Option<bool>,
+        blocks: Vec<Block>,
+    },
+    Table {
+        alignments: Vec<TableAlignment>,
+        headers: Vec<Vec<Vec<StyledSpan>>>,
+        rows: Vec<Vec<Vec<StyledSpan>>>,
+    },
+}
+
+#[derive(Default)]
+struct ParserState {
+    frames: Vec<Frame>,
+    doc: Vec<Block>,
+    spans: Vec<StyledSpan>,
+    bold_depth: usize,
+    italic_depth: usize,
+    strike_depth: usize,
+    link: Option<String>,
+    heading_level: Option<u8>,
+    code_block: Option<CodeBlockBuf>,
+    table_row: Vec<Vec<StyledSpan>>,
+}
+
+impl ParserState {
+    fn push_span(&mut self, text: &str, code: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let span = StyledSpan {
+            text: text.to_string(),
+            bold: self.bold_depth > 0,
+            italic: self.italic_depth > 0,
+            strikethrough: self.strike_depth > 0,
+            code,
+            link: self.link.clone(),
+        };
+        if let Some(last) = self.spans.last_mut()
+            && last.bold == span.bold
+            && last.italic == span.italic
+            && last.strikethrough == span.strikethrough
+            && last.code == span.code
+            && last.link == span.link
+        {
+            last.text.push_str(&span.text);
+            return;
+        }
+        self.spans.push(span);
+    }
+
+    fn emit_block(&mut self, block: Block) {
+        match self.frames.last_mut() {
+            Some(Frame::Item { blocks, .. }) => blocks.push(block),
+            Some(Frame::BlockQuote { blocks }) => blocks.push(block),
+            Some(Frame::List { .. } | Frame::Table { .. }) => {
+                // Defensive: lists only accept items and tables only accept
+                // cells; never drop content if pulldown emits something odd.
+                self.doc.push(block);
+            }
+            None => self.doc.push(block),
+        }
+    }
+
+    /// Flush buffered inline spans as a paragraph into the current block
+    /// container (this is how tight list items and HTML blocks are captured).
+    fn flush_pending_paragraph(&mut self) {
+        if self.spans.is_empty() {
+            return;
+        }
+        let spans = linkify_spans(std::mem::take(&mut self.spans));
+        if !spans.is_empty() {
+            self.emit_block(Block::Paragraph(spans));
+        }
+    }
+
+    fn finish_item(&mut self) {
+        self.flush_pending_paragraph();
+        let Some(Frame::Item { checked, blocks }) = self.frames.pop() else {
+            return;
+        };
+        let item = ListItem { checked, blocks };
+        if let Some(Frame::List { items, .. }) = self.frames.last_mut() {
+            items.push(item);
+        }
+    }
+}
+
+fn heading_level_u8(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+fn table_alignment(alignment: Alignment) -> TableAlignment {
+    match alignment {
+        Alignment::None => TableAlignment::Default,
+        Alignment::Left => TableAlignment::Left,
+        Alignment::Center => TableAlignment::Center,
+        Alignment::Right => TableAlignment::Right,
+    }
+}
+
+fn code_language(kind: &CodeBlockKind<'_>) -> Option<String> {
+    match kind {
+        CodeBlockKind::Fenced(info) => info
+            .split_whitespace()
+            .next()
+            .map(|lang| lang.trim_matches('`').to_string())
+            .filter(|lang| !lang.is_empty()),
+        CodeBlockKind::Indented => None,
+    }
 }
 
 /// Parse a Markdown document into blocks.
 pub fn parse_markdown(input: &str) -> Vec<Block> {
-    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let mut blocks = Vec::new();
-    let mut paragraph: Vec<&str> = Vec::new();
-    let mut list: Option<(bool, Vec<Vec<Inline>>)> = None;
+    let first = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(first, options);
+    let mut state = ParserState::default();
 
-    let flush_paragraph = |paragraph: &mut Vec<&str>, blocks: &mut Vec<Block>| {
-        if !paragraph.is_empty() {
-            let text = paragraph.join("\n");
-            let inlines = parse_inlines(&text);
-            if !inlines.is_empty() {
-                blocks.push(Block::Paragraph(inlines));
-            }
-            paragraph.clear();
-        }
-    };
-    let flush_list = |list: &mut Option<(bool, Vec<Vec<Inline>>)>, blocks: &mut Vec<Block>| {
-        if let Some((ordered, items)) = list.take()
-            && !items.is_empty()
-        {
-            blocks.push(Block::List { ordered, items });
-        }
-    };
-
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed_start = line.trim_start();
-
-        // Fenced code block.
-        if let Some(fence) = code_fence(trimmed_start) {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            flush_list(&mut list, &mut blocks);
-            let language = fence.language;
-            i += 1;
-            let mut code_lines = Vec::new();
-            while i < lines.len() {
-                if is_closing_fence(lines[i].trim_start(), fence.marker) {
-                    i += 1;
-                    break;
+    for event in parser {
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Paragraph => {
+                    state.flush_pending_paragraph();
                 }
-                code_lines.push(lines[i]);
-                i += 1;
-            }
-            blocks.push(Block::CodeBlock {
-                language,
-                code: code_lines.join("\n"),
-            });
-            continue;
-        }
-
-        // Blank line ends paragraph/list.
-        if line.trim().is_empty() {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            flush_list(&mut list, &mut blocks);
-            i += 1;
-            continue;
-        }
-
-        // Heading (`#` .. `######` followed by space).
-        if let Some((level, rest)) = heading(line) {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            flush_list(&mut list, &mut blocks);
-            blocks.push(Block::Heading {
-                level,
-                content: parse_inlines(rest),
-            });
-            i += 1;
-            continue;
-        }
-
-        // List item.
-        if let Some((ordered, item_text)) = list_item(line) {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            match list.as_mut() {
-                Some((list_ordered, items)) if *list_ordered == ordered => {
-                    items.push(parse_inlines(item_text));
+                Tag::Heading { level, .. } => {
+                    state.flush_pending_paragraph();
+                    state.heading_level = Some(heading_level_u8(level));
                 }
-                Some(_) => {
-                    flush_list(&mut list, &mut blocks);
-                    list = Some((ordered, vec![parse_inlines(item_text)]));
+                Tag::BlockQuote(_) => {
+                    state.flush_pending_paragraph();
+                    state.frames.push(Frame::BlockQuote { blocks: Vec::new() });
                 }
-                None => {
-                    list = Some((ordered, vec![parse_inlines(item_text)]));
+                Tag::CodeBlock(kind) => {
+                    state.flush_pending_paragraph();
+                    state.code_block = Some(CodeBlockBuf {
+                        language: code_language(&kind),
+                        code: String::new(),
+                    });
                 }
-            }
-            i += 1;
-            continue;
-        }
-
-        // Continuation line for a list item (indented), only when a list is open.
-        if list.is_some() && line.starts_with("  ") {
-            if let Some((_, items)) = list.as_mut()
-                && let Some(last) = items.last_mut()
-            {
-                let continuation = parse_inlines(line.trim());
-                append_inlines(last, continuation);
-            }
-            i += 1;
-            continue;
-        }
-
-        // Anything else ends a list and starts/continues a paragraph.
-        flush_list(&mut list, &mut blocks);
-        paragraph.push(line);
-        i += 1;
-    }
-
-    flush_paragraph(&mut paragraph, &mut blocks);
-    flush_list(&mut list, &mut blocks);
-    blocks
-}
-
-struct CodeFence {
-    marker: char,
-    language: Option<String>,
-}
-
-fn code_fence(trimmed_start: &str) -> Option<CodeFence> {
-    let marker = trimmed_start.chars().next()?;
-    if marker != '`' && marker != '~' {
-        return None;
-    }
-    let count = trimmed_start.chars().take_while(|c| *c == marker).count();
-    if count < 3 {
-        return None;
-    }
-    let info = trimmed_start[count..].trim();
-    let language = info
-        .split_whitespace()
-        .next()
-        .map(|s| s.trim_matches('`').to_string())
-        .filter(|s| !s.is_empty());
-    Some(CodeFence { marker, language })
-}
-
-fn is_closing_fence(trimmed_start: &str, marker: char) -> bool {
-    let count = trimmed_start.chars().take_while(|c| *c == marker).count();
-    count >= 3 && trimmed_start[count..].trim().is_empty()
-}
-
-fn heading(line: &str) -> Option<(u8, &str)> {
-    let hashes = line.chars().take_while(|c| *c == '#').count();
-    if hashes == 0 || hashes > 6 {
-        return None;
-    }
-    let rest = &line[hashes..];
-    if let Some(after_space) = rest.strip_prefix(' ') {
-        Some((hashes as u8, after_space.trim()))
-    } else if rest.is_empty() {
-        Some((hashes as u8, ""))
-    } else {
-        None
-    }
-}
-
-fn list_item(line: &str) -> Option<(bool, &str)> {
-    // Unordered: `- `, `* `, `+ ` with no leading whitespace (single level).
-    for marker in ["- ", "* ", "+ "] {
-        if let Some(rest) = line.strip_prefix(marker) {
-            return Some((false, rest));
-        }
-    }
-    // Ordered: digits followed by `. `.
-    let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits > 0 && line[digits..].starts_with(". ") {
-        return Some((true, &line[digits + 2..]));
-    }
-    None
-}
-
-fn append_inlines(target: &mut Vec<Inline>, addition: Vec<Inline>) {
-    if !target.is_empty() && !addition.is_empty() {
-        target.push(Inline::Text(" ".to_string()));
-    }
-    target.extend(addition);
-}
-
-/// Parse inline formatting within a block of text.
-pub fn parse_inlines(text: &str) -> Vec<Inline> {
-    let mut out = Vec::new();
-    let mut text_buf = String::new();
-    let mut i = 0;
-    let len = text.len();
-
-    let flush_text = |buf: &mut String, out: &mut Vec<Inline>| {
-        if !buf.is_empty() {
-            out.push(Inline::Text(std::mem::take(buf)));
-        }
-    };
-
-    while i < len {
-        let rest = &text[i..];
-
-        if rest.starts_with('\n') {
-            flush_text(&mut text_buf, &mut out);
-            out.push(Inline::LineBreak);
-            i += 1;
-            continue;
-        }
-
-        if rest.starts_with('`')
-            && let Some(end_rel) = rest[1..].find('`')
-        {
-            let content = &rest[1..1 + end_rel];
-            if !content.is_empty() {
-                flush_text(&mut text_buf, &mut out);
-                out.push(Inline::Code(content.to_string()));
-                i += 1 + end_rel + 1;
-                continue;
-            }
-        }
-
-        if rest.starts_with("**")
-            && let Some(end_rel) = rest[2..].find("**")
-        {
-            let content = &rest[2..2 + end_rel];
-            if !content.is_empty() {
-                flush_text(&mut text_buf, &mut out);
-                out.push(Inline::Bold(content.to_string()));
-                i += 2 + end_rel + 2;
-                continue;
-            }
-        }
-
-        if rest.starts_with('[')
-            && let Some((label, url, consumed)) = parse_link(rest)
-        {
-            flush_text(&mut text_buf, &mut out);
-            out.push(Inline::Link {
-                text: label.to_string(),
-                url: url.to_string(),
-            });
-            i += consumed;
-            continue;
-        }
-
-        if rest.starts_with('<')
-            && let Some(end_rel) = rest[1..].find('>')
-        {
-            let inside = &rest[1..1 + end_rel];
-            if is_safe_link(inside) {
-                flush_text(&mut text_buf, &mut out);
-                out.push(Inline::Link {
-                    text: inside.to_string(),
-                    url: inside.to_string(),
-                });
-                i += 1 + end_rel + 1;
-                continue;
-            }
-        }
-
-        if rest.starts_with("http://") || rest.starts_with("https://") {
-            let end = rest
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '<' | '>' | '"' | '，' | '。' | '；')
-                })
-                .unwrap_or(rest.len());
-            let mut url = &rest[..end];
-            while let Some(last) = url.chars().last() {
-                if matches!(last, '.' | ',' | ')' | ']' | ';' | ':' | '!' | '?') {
-                    url = &url[..url.len() - last.len_utf8()];
+                Tag::List(start) => {
+                    state.flush_pending_paragraph();
+                    state.frames.push(Frame::List {
+                        ordered: start.is_some(),
+                        start: start.unwrap_or(1),
+                        items: Vec::new(),
+                    });
+                }
+                Tag::Item => {
+                    state.flush_pending_paragraph();
+                    state.frames.push(Frame::Item {
+                        checked: None,
+                        blocks: Vec::new(),
+                    });
+                }
+                Tag::Table(alignments) => {
+                    state.flush_pending_paragraph();
+                    state.frames.push(Frame::Table {
+                        alignments: alignments.into_iter().map(table_alignment).collect(),
+                        headers: Vec::new(),
+                        rows: Vec::new(),
+                    });
+                }
+                Tag::TableHead => {
+                    state.table_row.clear();
+                }
+                Tag::TableRow => {
+                    state.table_row.clear();
+                }
+                Tag::TableCell => {
+                    state.spans.clear();
+                }
+                Tag::Emphasis => state.italic_depth += 1,
+                Tag::Strong => state.bold_depth += 1,
+                Tag::Strikethrough => state.strike_depth += 1,
+                Tag::Link { dest_url, .. } => {
+                    state.link = if is_safe_link(&dest_url) {
+                        Some(dest_url.to_string())
+                    } else {
+                        None
+                    };
+                }
+                Tag::Image { .. } => {
+                    // Render the alt text as plain text (no remote fetch, no
+                    // link generated from an untrusted image URL).
+                    state.link = None;
+                }
+                Tag::HtmlBlock
+                | Tag::FootnoteDefinition(_)
+                | Tag::MetadataBlock(_)
+                | Tag::DefinitionList
+                | Tag::DefinitionListTitle
+                | Tag::DefinitionListDefinition
+                | Tag::Superscript
+                | Tag::Subscript => {}
+            },
+            Event::End(end) => match end {
+                TagEnd::Paragraph => state.flush_pending_paragraph(),
+                TagEnd::Heading(_) => {
+                    let level = state.heading_level.take().unwrap_or(1);
+                    let spans = linkify_spans(std::mem::take(&mut state.spans));
+                    if !spans.is_empty() {
+                        state.emit_block(Block::Heading {
+                            level,
+                            content: spans,
+                        });
+                    }
+                }
+                TagEnd::BlockQuote(_) => {
+                    state.flush_pending_paragraph();
+                    if let Some(Frame::BlockQuote { blocks }) = state.frames.pop() {
+                        state.emit_block(Block::BlockQuote(blocks));
+                    }
+                }
+                TagEnd::CodeBlock => {
+                    if let Some(buf) = state.code_block.take() {
+                        let code = buf.code.strip_suffix('\n').unwrap_or(&buf.code).to_string();
+                        state.emit_block(Block::CodeBlock {
+                            language: buf.language,
+                            code,
+                        });
+                    }
+                }
+                TagEnd::List(_) => {
+                    if let Some(Frame::List {
+                        ordered,
+                        start,
+                        items,
+                    }) = state.frames.pop()
+                        && !items.is_empty()
+                    {
+                        state.emit_block(Block::List {
+                            ordered,
+                            start,
+                            items,
+                        });
+                    }
+                }
+                TagEnd::Item => state.finish_item(),
+                TagEnd::Table => {
+                    if let Some(Frame::Table {
+                        alignments,
+                        headers,
+                        rows,
+                    }) = state.frames.pop()
+                    {
+                        let headers = headers.into_iter().next().unwrap_or_default();
+                        state.emit_block(Block::Table {
+                            alignments,
+                            headers,
+                            rows,
+                        });
+                    }
+                }
+                TagEnd::TableHead => {
+                    let header = std::mem::take(&mut state.table_row);
+                    if let Some(Frame::Table { headers, .. }) = state.frames.last_mut() {
+                        headers.push(header);
+                    }
+                }
+                TagEnd::TableRow => {
+                    let row = std::mem::take(&mut state.table_row);
+                    if let Some(Frame::Table { rows, .. }) = state.frames.last_mut() {
+                        rows.push(row);
+                    }
+                }
+                TagEnd::TableCell => {
+                    let cell = linkify_spans(std::mem::take(&mut state.spans));
+                    state.table_row.push(cell);
+                }
+                TagEnd::Emphasis => state.italic_depth = state.italic_depth.saturating_sub(1),
+                TagEnd::Strong => state.bold_depth = state.bold_depth.saturating_sub(1),
+                TagEnd::Strikethrough => state.strike_depth = state.strike_depth.saturating_sub(1),
+                TagEnd::Link => state.link = None,
+                TagEnd::Image => state.link = None,
+                TagEnd::HtmlBlock => state.flush_pending_paragraph(),
+                TagEnd::FootnoteDefinition
+                | TagEnd::MetadataBlock(_)
+                | TagEnd::DefinitionList
+                | TagEnd::DefinitionListTitle
+                | TagEnd::DefinitionListDefinition
+                | TagEnd::Superscript
+                | TagEnd::Subscript => {}
+            },
+            Event::Text(text) => {
+                if let Some(code) = state.code_block.as_mut() {
+                    code.code.push_str(&text);
                 } else {
-                    break;
+                    state.push_span(&text, false);
                 }
             }
-            if url.len() > "https://".len() {
-                flush_text(&mut text_buf, &mut out);
-                out.push(Inline::Link {
-                    text: url.to_string(),
-                    url: url.to_string(),
-                });
-                i += url.len();
-                continue;
+            Event::Code(code) => state.push_span(&code, true),
+            Event::InlineMath(math) | Event::DisplayMath(math) => state.push_span(&math, true),
+            Event::Html(html) | Event::InlineHtml(html) => state.push_span(&html, false),
+            Event::FootnoteReference(label) => {
+                state.push_span(&format!("[{label}]"), false);
+            }
+            Event::SoftBreak | Event::HardBreak => state.push_span("\n", false),
+            Event::Rule => {
+                state.flush_pending_paragraph();
+                state.emit_block(Block::ThematicBreak);
+            }
+            Event::TaskListMarker(checked) => {
+                if let Some(Frame::Item { checked: slot, .. }) = state
+                    .frames
+                    .iter_mut()
+                    .rev()
+                    .find(|frame| matches!(frame, Frame::Item { .. }))
+                {
+                    *slot = Some(checked);
+                }
             }
         }
-
-        // Advance one UTF-8 character.
-        let ch = rest.chars().next().unwrap();
-        let ch_len = ch.len_utf8();
-        text_buf.push(ch);
-        i += ch_len;
     }
 
-    flush_text(&mut text_buf, &mut out);
-    out
-}
-
-/// Parses `[label](url)` at the start of `s`; returns `(label, url, bytes_consumed)`.
-fn parse_link(s: &str) -> Option<(&str, &str, usize)> {
-    let close_label = s[1..].find(']')? + 1;
-    if s.as_bytes().get(close_label + 1) != Some(&b'(') {
-        return None;
+    state.flush_pending_paragraph();
+    // Defensive: close any frames left open by an unexpected event stream.
+    while let Some(frame) = state.frames.pop() {
+        match frame {
+            Frame::Item { checked, blocks } => {
+                if let Some(Frame::List { items, .. }) = state.frames.last_mut() {
+                    items.push(ListItem { checked, blocks });
+                }
+            }
+            Frame::List {
+                ordered,
+                start,
+                items,
+            } => {
+                if !items.is_empty() {
+                    state.emit_block(Block::List {
+                        ordered,
+                        start,
+                        items,
+                    });
+                }
+            }
+            Frame::BlockQuote { blocks } => state.emit_block(Block::BlockQuote(blocks)),
+            Frame::Table {
+                alignments,
+                headers,
+                rows,
+            } => {
+                let headers = headers.into_iter().next().unwrap_or_default();
+                state.emit_block(Block::Table {
+                    alignments,
+                    headers,
+                    rows,
+                });
+            }
+        }
     }
-    let label = &s[1..close_label];
-    let url_start = close_label + 2;
-    let close_url = s[url_start..].find(')')?;
-    let url = &s[url_start..url_start + close_url];
-    if label.is_empty() || url.is_empty() {
-        return None;
-    }
-    Some((label, url, url_start + close_url + 1))
+    state.doc
 }
 
 /// Only http(s) links are opened externally; everything else is rendered as text.
@@ -351,6 +478,134 @@ pub fn is_safe_link(url: &str) -> bool {
         && !lower.contains(char::is_whitespace)
 }
 
+/// Linkify bare `http(s)://` URLs inside plain spans. Spans that are already
+/// code or already inside a link are left untouched. The URL stops at
+/// whitespace or CJK/ASCII delimiters and drops trailing ASCII punctuation
+/// that is far more likely to be sentence punctuation than part of the URL.
+fn linkify_spans(spans: Vec<StyledSpan>) -> Vec<StyledSpan> {
+    let mut out: Vec<StyledSpan> = Vec::with_capacity(spans.len());
+    let mut push = |span: StyledSpan| {
+        if span.text.is_empty() {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && last.bold == span.bold
+            && last.italic == span.italic
+            && last.strikethrough == span.strikethrough
+            && last.code == span.code
+            && last.link == span.link
+        {
+            last.text.push_str(&span.text);
+            return;
+        }
+        out.push(span);
+    };
+    for span in spans {
+        if span.code || span.link.is_some() {
+            push(span);
+            continue;
+        }
+        let text = span.text.as_str();
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            let Some(rel) = find_url_start(rest) else {
+                push(StyledSpan {
+                    text: rest.to_string(),
+                    ..span.clone()
+                });
+                break;
+            };
+            if rel > 0 {
+                push(StyledSpan {
+                    text: rest[..rel].to_string(),
+                    ..span.clone()
+                });
+            }
+            let url_start = &rest[rel..];
+            let scheme_len = if url_start.starts_with("https://") {
+                "https://".len()
+            } else {
+                "http://".len()
+            };
+            let end = url_start
+                .find(|c: char| is_url_terminator(c))
+                .unwrap_or(url_start.len());
+            let mut url = &url_start[..end];
+            while let Some(last) = url.chars().last() {
+                if matches!(last, '.' | ',' | ')' | ']' | ';' | ':' | '!' | '?') {
+                    url = &url[..url.len() - last.len_utf8()];
+                } else {
+                    break;
+                }
+            }
+            if url.len() > scheme_len {
+                push(StyledSpan {
+                    text: url.to_string(),
+                    link: Some(url.to_string()),
+                    ..span.clone()
+                });
+                cursor += rel + url.len();
+            } else {
+                // Not a usable URL; keep the scheme text verbatim and keep
+                // scanning right after it.
+                let keep = rel + scheme_len;
+                push(StyledSpan {
+                    text: rest[..keep].to_string(),
+                    ..span.clone()
+                });
+                cursor += keep;
+            }
+        }
+    }
+    out
+}
+
+fn find_url_start(text: &str) -> Option<usize> {
+    let http = text.find("http://");
+    let https = text.find("https://");
+    match (http, https) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn is_url_terminator(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '<' | '>'
+                | '"'
+                | '`'
+                | '\''
+                | '，'
+                | '。'
+                | '；'
+                | '、'
+                | '！'
+                | '？'
+                | '：'
+                | '）'
+                | '】'
+                | '》'
+                | '」'
+                | '』'
+                | '”'
+                | '’'
+                | '…'
+        )
+}
+
+fn spans_plain_text(spans: &[StyledSpan]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        out.push_str(&span.text);
+    }
+    out
+}
+
 /// Flatten blocks to plain text (used for copy/selection and tests).
 pub fn plain_text(blocks: &[Block]) -> String {
     let mut out = String::new();
@@ -358,85 +613,119 @@ pub fn plain_text(blocks: &[Block]) -> String {
         if block_idx > 0 {
             out.push('\n');
         }
-        match block {
-            Block::Paragraph(inlines)
-            | Block::Heading {
-                content: inlines, ..
-            } => {
-                out.push_str(&inlines_plain_text(inlines));
-            }
-            Block::List { items, .. } => {
-                for (idx, item) in items.iter().enumerate() {
-                    if idx > 0 {
-                        out.push('\n');
-                    }
-                    out.push_str(&inlines_plain_text(item));
-                }
-            }
-            Block::CodeBlock { code, .. } => out.push_str(code),
-        }
+        out.push_str(&block_plain_text(block));
     }
     out
 }
 
-fn inlines_plain_text(inlines: &[Inline]) -> String {
-    let mut out = String::new();
-    for inline in inlines {
-        match inline {
-            Inline::Text(s) | Inline::Bold(s) | Inline::Code(s) => out.push_str(s),
-            Inline::Link { text, .. } => out.push_str(text),
-            Inline::LineBreak => out.push('\n'),
+fn block_plain_text(block: &Block) -> String {
+    match block {
+        Block::Paragraph(spans) | Block::Heading { content: spans, .. } => spans_plain_text(spans),
+        Block::List { items, .. } => {
+            let mut out = String::new();
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                for (block_idx, nested) in item.blocks.iter().enumerate() {
+                    if block_idx > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(&block_plain_text(nested));
+                }
+            }
+            out
         }
+        Block::Table { headers, rows, .. } => {
+            let mut out = String::new();
+            let mut first = true;
+            for row in std::iter::once(headers).chain(rows) {
+                if !first {
+                    out.push('\n');
+                }
+                first = false;
+                for (cell_idx, cell) in row.iter().enumerate() {
+                    if cell_idx > 0 {
+                        out.push('\t');
+                    }
+                    out.push_str(&spans_plain_text(cell));
+                }
+            }
+            out
+        }
+        Block::BlockQuote(blocks) => plain_text(blocks),
+        Block::ThematicBreak => String::new(),
+        Block::CodeBlock { code, .. } => code.clone(),
     }
-    out
 }
 
 /// Collect every external link in document order.
 pub fn extract_links(blocks: &[Block]) -> Vec<String> {
     let mut links = Vec::new();
-    let collect = |inlines: &[Inline], links: &mut Vec<String>| {
-        for inline in inlines {
-            if let Inline::Link { url, .. } = inline {
+    collect_links(blocks, &mut links);
+    links
+}
+
+fn collect_links(blocks: &[Block], links: &mut Vec<String>) {
+    fn collect_spans(spans: &[StyledSpan], links: &mut Vec<String>) {
+        for span in spans {
+            if let Some(url) = &span.link {
                 links.push(url.clone());
             }
         }
-    };
+    }
     for block in blocks {
         match block {
-            Block::Paragraph(inlines)
-            | Block::Heading {
-                content: inlines, ..
-            } => collect(inlines, &mut links),
+            Block::Paragraph(spans) | Block::Heading { content: spans, .. } => {
+                collect_spans(spans, links)
+            }
             Block::List { items, .. } => {
                 for item in items {
-                    collect(item, &mut links);
+                    collect_links(&item.blocks, links);
                 }
             }
-            Block::CodeBlock { .. } => {}
+            Block::Table { headers, rows, .. } => {
+                for cell in headers {
+                    collect_spans(cell, links);
+                }
+                for row in rows {
+                    for cell in row {
+                        collect_spans(cell, links);
+                    }
+                }
+            }
+            Block::BlockQuote(blocks) => collect_links(blocks, links),
+            Block::ThematicBreak | Block::CodeBlock { .. } => {}
         }
     }
-    links
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn paragraph_text(blocks: &[Block]) -> Vec<String> {
+        blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Paragraph(spans) => Some(spans_plain_text(spans)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn paragraphs_are_split_by_blank_lines() {
+    fn paragraphs_are_split_by_blank_lines_and_soft_breaks_kept() {
         let blocks = parse_markdown("第一段\n继续\n\n第二段");
         assert_eq!(blocks.len(), 2);
-        assert_eq!(
-            blocks[0],
-            Block::Paragraph(vec![
-                Inline::Text("第一段".into()),
-                Inline::LineBreak,
-                Inline::Text("继续".into()),
-            ])
-        );
+        let Block::Paragraph(inlines) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(inlines.len(), 1);
+        assert_eq!(inlines[0].text, "第一段\n继续");
         assert_eq!(
             blocks[1],
-            Block::Paragraph(vec![Inline::Text("第二段".into())])
+            Block::Paragraph(vec![StyledSpan::plain("第二段")])
         );
     }
 
@@ -447,13 +736,44 @@ mod tests {
         let Block::Paragraph(inlines) = &blocks[0] else {
             panic!("expected paragraph");
         };
-        assert!(inlines.contains(&Inline::Bold("重点".into())));
-        assert!(inlines.contains(&Inline::Code("code()".into())));
-        assert!(inlines.contains(&Inline::Link {
-            text: "文档".into(),
-            url: "https://example.com/doc".into()
+        assert!(
+            inlines
+                .iter()
+                .any(|span| span.text == "重点" && span.bold && !span.italic)
+        );
+        assert!(
+            inlines
+                .iter()
+                .any(|span| span.text == "code()" && span.code)
+        );
+        assert!(inlines.iter().any(|span| {
+            span.text == "文档" && span.link.as_deref() == Some("https://example.com/doc")
         }));
         assert_eq!(extract_links(&blocks), vec!["https://example.com/doc"]);
+    }
+
+    #[test]
+    fn parses_italic_bold_italic_and_strikethrough_combinations() {
+        let blocks = parse_markdown("*斜体* **加粗** ***粗斜*** ~~删除~~ **粗~~删~~**");
+        let Block::Paragraph(inlines) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let find = |text: &str| {
+            inlines
+                .iter()
+                .find(|span| span.text == text)
+                .unwrap_or_else(|| panic!("missing span {text:?} in {inlines:?}"))
+        };
+        let italic = find("斜体");
+        assert!(italic.italic && !italic.bold && !italic.strikethrough);
+        let bold = find("加粗");
+        assert!(bold.bold && !bold.italic);
+        let both = find("粗斜");
+        assert!(both.bold && both.italic);
+        let strike = find("删除");
+        assert!(strike.strikethrough && !strike.bold);
+        let bold_strike = find("删");
+        assert!(bold_strike.bold && bold_strike.strikethrough);
     }
 
     #[test]
@@ -468,7 +788,7 @@ mod tests {
                 code: "fn main() {\n    let x = **not bold**;\n}".into(),
             }
         );
-        assert!(blocks[2] == Block::Paragraph(vec![Inline::Text("后文".into())]));
+        assert!(blocks[2] == Block::Paragraph(vec![StyledSpan::plain("后文")]));
     }
 
     #[test]
@@ -491,9 +811,16 @@ mod tests {
             blocks[0],
             Block::List {
                 ordered: false,
+                start: 1,
                 items: vec![
-                    vec![Inline::Text("问个问题".into())],
-                    vec![Inline::Text("翻译文本".into())]
+                    ListItem {
+                        checked: None,
+                        blocks: vec![Block::Paragraph(vec![StyledSpan::plain("问个问题")])]
+                    },
+                    ListItem {
+                        checked: None,
+                        blocks: vec![Block::Paragraph(vec![StyledSpan::plain("翻译文本")])]
+                    }
                 ]
             }
         );
@@ -501,10 +828,172 @@ mod tests {
             blocks[1],
             Block::List {
                 ordered: true,
+                start: 1,
                 items: vec![
-                    vec![Inline::Text("第一".into())],
-                    vec![Inline::Text("第二".into())]
+                    ListItem {
+                        checked: None,
+                        blocks: vec![Block::Paragraph(vec![StyledSpan::plain("第一")])]
+                    },
+                    ListItem {
+                        checked: None,
+                        blocks: vec![Block::Paragraph(vec![StyledSpan::plain("第二")])]
+                    }
                 ]
+            }
+        );
+    }
+
+    #[test]
+    fn parses_ordered_start_number() {
+        let blocks = parse_markdown("3. 第三\n4. 第四");
+        let Block::List { ordered, start, .. } = &blocks[0] else {
+            panic!("expected list");
+        };
+        assert!(*ordered);
+        assert_eq!(*start, 3);
+    }
+
+    #[test]
+    fn parses_nested_lists_with_multiple_levels() {
+        let source = "1. 第一步\n   - 子项 A\n   - 子项 B\n     1. 孙项 i\n2. 第二步";
+        let blocks = parse_markdown(source);
+        assert_eq!(blocks.len(), 1);
+        let Block::List { ordered, items, .. } = &blocks[0] else {
+            panic!("expected ordered list");
+        };
+        assert!(*ordered);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].blocks.len(), 2);
+        assert!(matches!(items[0].blocks[0], Block::Paragraph(_)));
+        let Block::List {
+            ordered: nested_ordered,
+            items: nested_items,
+            ..
+        } = &items[0].blocks[1]
+        else {
+            panic!("expected nested unordered list");
+        };
+        assert!(!*nested_ordered);
+        assert_eq!(nested_items.len(), 2);
+        assert!(matches!(
+            nested_items[1].blocks.last(),
+            Some(Block::List { ordered: true, .. })
+        ));
+        assert_eq!(items[1].blocks.len(), 1);
+    }
+
+    #[test]
+    fn parses_task_list_items() {
+        let blocks = parse_markdown("- [ ] 待办\n- [x] 已完成\n- 普通项");
+        let Block::List { items, .. } = &blocks[0] else {
+            panic!("expected list");
+        };
+        assert_eq!(items[0].checked, Some(false));
+        assert_eq!(items[1].checked, Some(true));
+        assert_eq!(items[2].checked, None);
+        assert_eq!(
+            items[0].blocks,
+            vec![Block::Paragraph(vec![StyledSpan::plain("待办")])]
+        );
+    }
+
+    #[test]
+    fn parses_gfm_table_with_alignment_and_inline_styles() {
+        let source = "\
+| 项目 | 配置 | 说明 |
+| :--- | :---: | ---: |
+| **模型** | `gpt-5` | *快速* |
+|  | [文档](https://example.com) | ~~旧~~ |
+";
+        let blocks = parse_markdown(source);
+        assert_eq!(blocks.len(), 1);
+        let Block::Table {
+            alignments,
+            headers,
+            rows,
+        } = &blocks[0]
+        else {
+            panic!("expected table, got {blocks:?}");
+        };
+        assert_eq!(
+            alignments,
+            &[
+                TableAlignment::Left,
+                TableAlignment::Center,
+                TableAlignment::Right
+            ]
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .map(|c| spans_plain_text(c))
+                .collect::<Vec<_>>(),
+            vec!["项目", "配置", "说明"]
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0]
+                .iter()
+                .map(|c| spans_plain_text(c))
+                .collect::<Vec<_>>(),
+            vec!["模型", "gpt-5", "快速"]
+        );
+        assert!(rows[0][0].iter().any(|s| s.bold && s.text == "模型"));
+        assert!(rows[0][1].iter().any(|s| s.code && s.text == "gpt-5"));
+        assert!(rows[0][2].iter().any(|s| s.italic && s.text == "快速"));
+        assert!(rows[1][0].is_empty(), "empty cell preserved");
+        assert!(
+            rows[1][1]
+                .iter()
+                .any(|s| s.link.as_deref() == Some("https://example.com"))
+        );
+        assert!(rows[1][2].iter().any(|s| s.strikethrough && s.text == "旧"));
+    }
+
+    #[test]
+    fn incomplete_streaming_table_degrades_to_paragraph() {
+        let blocks = parse_markdown("| 项目 | 配置 |\n| 模型 |");
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(blocks[0], Block::Paragraph(_)));
+        assert!(plain_text(&blocks).contains("项目"));
+        assert!(plain_text(&blocks).contains("模型"));
+
+        // Header + delimiter without body rows is still a valid table.
+        let blocks = parse_markdown("| 项目 | 配置 |\n| --- | --- |");
+        assert!(matches!(blocks[0], Block::Table { .. }));
+    }
+
+    #[test]
+    fn parses_block_quotes_and_thematic_breaks() {
+        let source = "> 引用 **重点**\n>\n> - 项一\n\n---\n\n后文";
+        let blocks = parse_markdown(source);
+        assert_eq!(blocks.len(), 3);
+        let Block::BlockQuote(inner) = &blocks[0] else {
+            panic!("expected blockquote");
+        };
+        assert_eq!(inner.len(), 2);
+        assert!(matches!(inner[0], Block::Paragraph(_)));
+        assert!(matches!(inner[1], Block::List { .. }));
+        assert_eq!(blocks[1], Block::ThematicBreak);
+        assert_eq!(blocks[2], Block::Paragraph(vec![StyledSpan::plain("后文")]));
+    }
+
+    #[test]
+    fn list_item_contains_multiple_blocks_including_code() {
+        let source = "- 第一段\n\n  第二段\n\n  ```bash\n  echo hi\n  ```\n";
+        let blocks = parse_markdown(source);
+        let Block::List { items, .. } = &blocks[0] else {
+            panic!("expected list");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].blocks.len(), 3);
+        assert!(matches!(items[0].blocks[0], Block::Paragraph(_)));
+        assert!(matches!(items[0].blocks[1], Block::Paragraph(_)));
+        assert_eq!(
+            items[0].blocks[2],
+            Block::CodeBlock {
+                language: Some("bash".into()),
+                code: "echo hi".into()
             }
         );
     }
@@ -516,21 +1005,26 @@ mod tests {
             blocks[0],
             Block::Heading {
                 level: 2,
-                content: vec![Inline::Text("标题".into())]
+                content: vec![StyledSpan::plain("标题")]
             }
         );
+        assert_eq!(blocks[1], Block::Paragraph(vec![StyledSpan::plain("正文")]));
+
+        let heading = parse_markdown("###### 六级");
         assert_eq!(
-            blocks[1],
-            Block::Paragraph(vec![Inline::Text("正文".into())])
+            heading[0],
+            Block::Heading {
+                level: 6,
+                content: vec![StyledSpan::plain("六级")]
+            }
         );
     }
 
     #[test]
     fn unclosed_inline_markers_stay_literal() {
-        let inlines = parse_inlines("a **b and `c");
-        let text: String = plain_text(&[Block::Paragraph(inlines.clone())]);
+        let blocks = parse_markdown("a **b and `c");
+        let text = plain_text(&blocks);
         assert_eq!(text, "a **b and `c");
-        assert!(matches!(inlines[0], Inline::Text(_)));
     }
 
     #[test]
@@ -548,12 +1042,28 @@ mod tests {
     }
 
     #[test]
+    fn bare_url_inside_formatted_text_keeps_style() {
+        let blocks = parse_markdown("**看 https://example.com/x.**");
+        let Block::Paragraph(spans) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let link = spans.iter().find(|s| s.link.is_some()).expect("link span");
+        assert_eq!(link.text, "https://example.com/x");
+        assert!(link.bold);
+        assert_eq!(extract_links(&blocks), vec!["https://example.com/x"]);
+    }
+
+    #[test]
     fn only_http_links_are_safe() {
         assert!(is_safe_link("https://example.com"));
         assert!(is_safe_link("HTTP://example.com"));
         assert!(!is_safe_link("javascript:alert(1)"));
         assert!(!is_safe_link("file:///C:/Windows"));
         assert!(!is_safe_link("https://example.com/a b"));
+
+        let blocks = parse_markdown("[点我](javascript:alert(1))");
+        assert!(extract_links(&blocks).is_empty());
+        assert_eq!(plain_text(&blocks), "点我");
     }
 
     #[test]
@@ -571,5 +1081,6 @@ mod tests {
         assert!(text.contains("先检索"));
         assert!(text.contains("cargo test -p metis-desktop"));
         assert_eq!(extract_links(&blocks), vec!["https://example.com"]);
+        assert_eq!(paragraph_text(&blocks)[0], "结论：可以分两步。");
     }
 }

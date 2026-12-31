@@ -813,24 +813,20 @@ impl Backend {
         let sessions = store
             .list_sessions()
             .map_err(|error| format!("加载会话列表失败：{error}"))?;
-        for session in &sessions {
-            coordinator.register_session(session.clone());
-            let queue_items = store
-                .list_queued_messages(&session.id)
-                .map_err(|error| format!("加载队列失败：{error}"))?;
-            let paused = store.queue_is_paused(&session.id).unwrap_or(false)
-                || !queue_items.is_empty() && recovery.paused_sessions.contains(&session.id);
-            coordinator
-                .restore_queue(
-                    &session.id,
-                    if paused {
-                        QueueState::Paused
-                    } else {
-                        QueueState::Active
-                    },
-                    queue_items,
-                )
-                .map_err(|error| format!("恢复队列失败：{error}"))?;
+        let mut queues = store
+            .load_queues()
+            .map_err(|error| format!("加载队列失败：{error}"))?;
+        for session in sessions {
+            let saved = queues.remove_entry(&session.id);
+            coordinator.register_session(session);
+            if let Some((id, (mut state, items))) = saved {
+                if !items.is_empty() && recovery.paused_sessions.binary_search(&id).is_ok() {
+                    state = QueueState::Paused;
+                }
+                coordinator
+                    .restore_queue(&id, state, items)
+                    .map_err(|error| format!("恢复队列失败：{error}"))?;
+            }
         }
         match store
             .get_active_session_id()

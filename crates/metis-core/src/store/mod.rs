@@ -23,7 +23,7 @@ use crate::contracts::{
     ChatMessage, HistoryChange, MessageRole, RunId, RunStatus, SessionId, SourceLink, ToolCallId,
     ToolPhase, ToolPolicyDecision,
 };
-use crate::queue::QueuedMessage;
+use crate::queue::{QueueState, QueuedMessage};
 use crate::run::{RunState, ToolCallRecord};
 use crate::session::{Draft, SessionInfo};
 
@@ -881,6 +881,61 @@ impl Store {
         .map_err(|source| db_err("insert queued message", source))?;
         tx.commit()
             .map_err(|source| db_err("commit enqueue", source))
+    }
+
+    /// Restore non-empty and explicitly paused queues in two scans. A saved
+    /// app_state value overrides legacy per-row flags just like queue_is_paused.
+    /// Sessions missing from the result start with an empty active queue.
+    pub fn load_queues(
+        &self,
+    ) -> Result<HashMap<SessionId, (QueueState, Vec<QueuedMessage>)>, StoreError> {
+        let conn = self.lock_conn();
+        let mut queues = HashMap::new();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, position, content, created_at, paused = 1
+             FROM queued_messages ORDER BY session_id, position",
+            )
+            .map_err(|e| db_err("prepare startup queues", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((read_queued_raw(row)?, row.get::<_, bool>(5)?))
+            })
+            .map_err(|e| db_err("query startup queues", e))?;
+        for row in rows {
+            let (raw, paused) = row.map_err(|e| db_err("collect startup queues", e))?;
+            let item = parse_queued_raw(raw)?;
+            let (state, items) = queues
+                .entry(item.session_id.clone())
+                .or_insert_with(|| (QueueState::Active, Vec::new()));
+            if paused {
+                *state = QueueState::Paused;
+            }
+            items.push(item);
+        }
+        let mut flags = conn
+            .prepare("SELECT key, value FROM app_state WHERE key GLOB ?1")
+            .map_err(|e| db_err("prepare startup queue flags", e))?;
+        let rows = flags
+            .query_map([format!("{QUEUE_PAUSED_KEY_PREFIX}*")], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| db_err("query startup queue flags", e))?;
+        for row in rows {
+            let (key, value) = row.map_err(|e| db_err("collect startup queue flags", e))?;
+            let Some(id) = key.strip_prefix(QUEUE_PAUSED_KEY_PREFIX) else {
+                continue;
+            };
+            if value == "true" || value == "1" {
+                queues
+                    .entry(id.to_owned())
+                    .or_insert_with(|| (QueueState::Paused, Vec::new()))
+                    .0 = QueueState::Paused;
+            } else if let Some((state, _)) = queues.get_mut(id) {
+                *state = QueueState::Active;
+            }
+        }
+        Ok(queues)
     }
 
     pub fn list_queued_messages(&self, session_id: &str) -> Result<Vec<QueuedMessage>, StoreError> {
@@ -2631,6 +2686,50 @@ mod tests {
         assert!(second.unverified_run_ids.is_empty());
         assert!(second.unknown_tool_call_ids.is_empty());
         assert!(second.paused_sessions.is_empty());
+    }
+
+    #[test]
+    fn startup_queues_match_single_session_reads_including_legacy_flags() {
+        let store = Store::open_in_memory().unwrap();
+        for id in ["empty", "paused", "legacy", "override", "mixed"] {
+            store
+                .insert_session(&SessionInfo::with_id(id, id, Utc::now()))
+                .unwrap();
+        }
+        store.set_queue_paused("paused", true).unwrap();
+        for session in ["legacy", "override", "mixed"] {
+            for position in [9, 2, 4] {
+                store
+                    .insert_queued_message(
+                        &QueuedMessage {
+                            id: format!("{session}-{position}"),
+                            session_id: session.into(),
+                            position,
+                            content: format!("text-{position}"),
+                            created_at: Utc::now(),
+                        },
+                        position == 4,
+                    )
+                    .unwrap();
+            }
+        }
+        store
+            .set_app_state(&queue_paused_key("override"), Some("false"))
+            .unwrap();
+        store
+            .set_app_state(&queue_paused_key("mixed"), Some("1"))
+            .unwrap();
+        let mut restored = store.load_queues().unwrap();
+        assert!(!restored.contains_key("empty"));
+        for id in ["paused", "legacy", "override", "mixed"] {
+            let (state, items) = restored.remove(id).unwrap();
+            assert_eq!(items, store.list_queued_messages(id).unwrap());
+            assert_eq!(
+                state == QueueState::Paused,
+                store.queue_is_paused(id).unwrap()
+            );
+        }
+        assert!(restored.is_empty());
     }
 
     #[test]

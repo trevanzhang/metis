@@ -80,6 +80,14 @@ pub struct ChatMessage {
     pub created_at: DateTime<Utc>,
 }
 
+/// Persisted parts of one session that changed since the previous UI snapshot.
+/// Every entry also invalidates the session's summary (including draft state).
+#[derive(Default, Debug)]
+pub struct HistoryChange {
+    pub messages: bool,
+    pub runs: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {

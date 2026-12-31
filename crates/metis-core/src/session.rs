@@ -607,6 +607,17 @@ impl SessionCoordinator {
         Ok(queue.remove(message_id)?)
     }
 
+    /// Read the live queue lengths in a single lock without copying queued text.
+    pub fn nonempty_queue_lengths(&self) -> HashMap<SessionId, usize> {
+        let inner = self.lock();
+        inner
+            .queues
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(id, q)| (id.clone(), q.len()))
+            .collect()
+    }
+
     pub fn queued_messages(
         &self,
         session_id: &str,

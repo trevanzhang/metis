@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::contracts::{
-    ChatMessage, MessageRole, RunId, RunStatus, SessionId, SourceLink, ToolCallId, ToolPhase,
-    ToolPolicyDecision,
+    ChatMessage, HistoryChange, MessageRole, RunId, RunStatus, SessionId, SourceLink, ToolCallId,
+    ToolPhase, ToolPolicyDecision,
 };
 use crate::queue::QueuedMessage;
 use crate::run::{RunState, ToolCallRecord};
@@ -112,7 +112,14 @@ impl RecoveryReport {
     }
 }
 
+#[derive(Default)]
+struct HistoryTracker {
+    data_version: Option<i64>,
+    pending: HashMap<SessionId, HistoryChange>,
+}
+
 pub struct Store {
+    history: Mutex<HistoryTracker>,
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
     is_memory: bool,
@@ -189,6 +196,7 @@ impl Store {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            history: Mutex::default(),
             path: Some(path),
             is_memory: false,
         })
@@ -204,6 +212,7 @@ impl Store {
         migrations::apply_migrations(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            history: Mutex::default(),
             path: None,
             is_memory: true,
         })
@@ -226,6 +235,45 @@ impl Store {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // ---- snapshot invalidation ---------------------------------------------
+
+    // Record committed writes before releasing the connection lock. Always
+    // lock conn before history, including when draining changes. Keep only a
+    // small set of IDs, never message contents or credentials.
+    fn mark_history(&self, id: &str, messages: bool, runs: bool) {
+        let mut tracker = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        if tracker.data_version.is_none() {
+            return;
+        }
+        if tracker.pending.len() >= 32 {
+            *tracker = HistoryTracker::default();
+            return;
+        }
+        let change = tracker.pending.entry(id.to_owned()).or_default();
+        change.messages |= messages;
+        change.runs |= runs;
+    }
+
+    fn reset_history_tracker(&self) {
+        *self.history.lock().unwrap_or_else(|e| e.into_inner()) = HistoryTracker::default();
+    }
+
+    /// Single consumer per Store. None requires a full reload (first use,
+    /// bulk writes, clear, recovery, or a commit by another connection).
+    /// SQLite data_version only detects *other* connections, so local changes
+    /// are tracked above. Queue lengths and live buffers are read separately.
+    pub fn take_history_changes(
+        &self,
+    ) -> Result<Option<HashMap<SessionId, HistoryChange>>, StoreError> {
+        let conn = self.lock_conn();
+        let version: i64 = conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|e| db_err("read history data version", e))?;
+        let mut tracker = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let changes = std::mem::take(&mut tracker.pending);
+        Ok((tracker.data_version.replace(version) == Some(version)).then_some(changes))
     }
 
     // ---- app state ----------------------------------------------------------
@@ -277,6 +325,7 @@ impl Store {
             ],
         )
         .map_err(|source| db_err("insert session", source))?;
+        self.mark_history(&session.id, false, false);
         Ok(())
     }
 
@@ -323,6 +372,7 @@ impl Store {
         if changed == 0 {
             return Err(StoreError::SessionNotFound(session_id.to_string()));
         }
+        self.mark_history(session_id, false, false);
         Ok(())
     }
 
@@ -357,6 +407,7 @@ impl Store {
         touch_session(&tx, session_id, now)?;
         tx.commit()
             .map_err(|source| db_err("commit save draft", source))?;
+        self.mark_history(session_id, false, false);
         Ok(Draft::new(session_id, content, now))
     }
 
@@ -391,6 +442,9 @@ impl Store {
         let deleted = conn
             .execute("DELETE FROM drafts WHERE session_id = ?1", [session_id])
             .map_err(|source| db_err("delete draft", source))?;
+        if deleted > 0 {
+            self.mark_history(session_id, false, false);
+        }
         Ok(deleted > 0)
     }
 
@@ -459,7 +513,11 @@ impl Store {
         }
         set_active_session_in(&tx, Some(to_session_id))?;
         tx.commit()
-            .map_err(|source| db_err("commit switch session", source))
+            .map_err(|source| db_err("commit switch session", source))?;
+        if let Some((id, _)) = outgoing_draft {
+            self.mark_history(id, false, false);
+        }
+        Ok(())
     }
 
     // ---- messages -----------------------------------------------------------
@@ -530,6 +588,7 @@ impl Store {
         touch_session(&tx, &message.session_id, message.created_at)?;
         tx.commit()
             .map_err(|source| db_err("commit message", source))?;
+        self.mark_history(&message.session_id, true, false);
         u64::try_from(next_seq).map_err(|_| StoreError::CorruptRow {
             table: "messages",
             detail: format!("invalid allocated seq {next_seq}"),
@@ -548,15 +607,16 @@ impl Store {
             StoreError::InvalidData(format!("failed to encode message sources: {source}"))
         })?;
         let conn = self.lock_conn();
-        let changed = conn
-            .execute(
-                "UPDATE messages SET content = ?1, sources_json = ?2 WHERE id = ?3",
+        let session_id: String = conn
+            .query_one(
+                "UPDATE messages SET content = ?1, sources_json = ?2 WHERE id = ?3 RETURNING session_id",
                 params![content, &sources_json, message_id],
+                |row| row.get(0),
             )
-            .map_err(|source| db_err("update message", source))?;
-        if changed == 0 {
-            return Err(StoreError::NotFound(format!("message {message_id}")));
-        }
+            .optional()
+            .map_err(|source| db_err("update message", source))?
+            .ok_or_else(|| StoreError::NotFound(format!("message {message_id}")))?;
+        self.mark_history(&session_id, true, false);
         Ok(())
     }
 
@@ -703,6 +763,7 @@ impl Store {
         touch_session(&tx, session_id, Utc::now())?;
         tx.commit()
             .map_err(|source| db_err("commit regenerate truncate", source))?;
+        self.mark_history(session_id, true, true);
 
         let remaining_messages: Vec<ChatMessage> = messages[..assistant_index]
             .iter()
@@ -728,14 +789,14 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|source| db_err("begin run transaction", source))?;
         ensure_session_exists(&tx, &run.session_id)?;
-        tx.execute(
+        let owner: String = tx.query_one(
             "INSERT INTO runs(id, session_id, status, last_seq, error_message, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 last_seq = excluded.last_seq,
                 error_message = excluded.error_message,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at RETURNING session_id",
             params![
                 &run.id,
                 &run.session_id,
@@ -745,10 +806,16 @@ impl Store {
                 format_ts(run.created_at),
                 format_ts(run.updated_at)
             ],
+            |row| row.get(0),
         )
         .map_err(|source| db_err("upsert run", source))?;
         touch_session(&tx, &run.session_id, run.updated_at)?;
-        tx.commit().map_err(|source| db_err("commit run", source))
+        tx.commit().map_err(|source| db_err("commit run", source))?;
+        self.mark_history(&owner, false, true);
+        if owner != run.session_id {
+            self.mark_history(&run.session_id, false, false);
+        }
+        Ok(())
     }
 
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunState>, StoreError> {
@@ -969,7 +1036,9 @@ impl Store {
         .map_err(|source| db_err("upsert tool call", source))?;
         touch_session(&tx, &record.session_id, record.updated_at)?;
         tx.commit()
-            .map_err(|source| db_err("commit tool call", source))
+            .map_err(|source| db_err("commit tool call", source))?;
+        self.mark_history(&record.session_id, false, false);
+        Ok(())
     }
 
     pub fn get_tool_call(&self, tool_call_id: &str) -> Result<Option<ToolCallRecord>, StoreError> {
@@ -1008,52 +1077,68 @@ impl Store {
 
     // ---- history search -----------------------------------------------------
 
+    /// Same projection as an empty search, restricted to the changed IDs.
+    /// An empty slice selects all sessions.
+    pub fn history_hits(&self, ids: &[SessionId]) -> Result<Vec<SessionSearchHit>, StoreError> {
+        let conn = self.lock_conn();
+        let filter = if ids.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "WHERE s.id IN ({})",
+                std::iter::repeat_n("?", ids.len())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        let sql = format!(
+            "SELECT s.id, s.title, s.scroll_anchor, s.created_at, s.updated_at,
+                        (SELECT m.content FROM messages m
+                          WHERE m.session_id = s.id ORDER BY m.seq DESC LIMIT 1),
+                        (SELECT r.status FROM runs r
+                          WHERE r.session_id = s.id
+                          ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                     FROM sessions s {filter}
+                     ORDER BY s.updated_at DESC, s.id DESC",
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|source| db_err("prepare list sessions search", source))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(ids), |row| {
+                Ok((
+                    read_session_raw(row)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })
+            .map_err(|source| db_err("query history search", source))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|source| db_err("collect history search", source))?;
+        rows.into_iter()
+            .map(|(session, snippet, latest_status)| {
+                Ok(SessionSearchHit {
+                    session: parse_session_raw(session)?,
+                    matched_title: false,
+                    matched_messages: 0,
+                    snippet,
+                    latest_run_status: parse_optional_run_status(latest_status)?,
+                })
+            })
+            .collect()
+    }
+
     /// Local history search ordered by most recent activity.
     ///
     /// An empty query lists all sessions by recent activity. A non-empty query
     /// matches the title and message bodies with a literal substring (SQL
     /// `LIKE` wildcards in the query are escaped).
     pub fn search_sessions(&self, query: &str) -> Result<Vec<SessionSearchHit>, StoreError> {
-        let conn = self.lock_conn();
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT s.id, s.title, s.scroll_anchor, s.created_at, s.updated_at,
-                        (SELECT m.content FROM messages m
-                          WHERE m.session_id = s.id ORDER BY m.seq DESC LIMIT 1),
-                        (SELECT r.status FROM runs r
-                          WHERE r.session_id = s.id
-                          ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
-                     FROM sessions s
-                     ORDER BY s.updated_at DESC, s.id DESC",
-                )
-                .map_err(|source| db_err("prepare list sessions search", source))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        read_session_raw(row)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                })
-                .map_err(|source| db_err("query history search", source))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|source| db_err("collect history search", source))?;
-            return rows
-                .into_iter()
-                .map(|(session, snippet, latest_status)| {
-                    Ok(SessionSearchHit {
-                        session: parse_session_raw(session)?,
-                        matched_title: false,
-                        matched_messages: 0,
-                        snippet,
-                        latest_run_status: parse_optional_run_status(latest_status)?,
-                    })
-                })
-                .collect();
+            return self.history_hits(&[]);
         }
-
+        let conn = self.lock_conn();
         let pattern = format!("%{}%", escape_like(trimmed));
         let mut stmt = conn
             .prepare(
@@ -1230,6 +1315,7 @@ impl Store {
 
         tx.commit()
             .map_err(|source| db_err("commit recovery", source))?;
+        self.reset_history_tracker();
 
         Ok(RecoveryReport {
             unverified_run_ids,
@@ -1271,6 +1357,7 @@ impl Store {
             .map_err(|source| db_err("delete history rows", source))?;
             tx.commit()
                 .map_err(|source| db_err("commit clear history", source))?;
+            self.reset_history_tracker();
             summary
         };
         vacuum_locked(&conn, self.is_memory)?;
@@ -2544,6 +2631,50 @@ mod tests {
         assert!(second.unverified_run_ids.is_empty());
         assert!(second.unknown_tool_call_ids.is_empty());
         assert!(second.paused_sessions.is_empty());
+    }
+
+    #[test]
+    fn snapshot_changes_are_coalesced_and_reset_after_bulk_writes_and_clear() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.create_session("first").unwrap().id;
+        let other = store.create_session("other").unwrap().id;
+        assert!(store.take_history_changes().unwrap().is_none());
+        store
+            .switch_active_session(&other, Some((&id, "draft")))
+            .unwrap();
+        store.update_session_title(&id, "edited").unwrap();
+        let changes = store.take_history_changes().unwrap().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert!(!changes[&id].messages && !changes[&id].runs);
+        assert!(store.update_message("absent", "oops", &[]).is_err());
+        store.set_scroll_anchor(&id, Some("20")).unwrap();
+        assert!(store.take_history_changes().unwrap().unwrap().is_empty());
+
+        let now = Utc::now();
+        store
+            .commit_message(&user_message(&id, "u", "test", now))
+            .unwrap();
+        store
+            .append_message(&assistant_message(&id, "a", "echo", now))
+            .unwrap();
+        store
+            .upsert_run(&RunState::with_id("run", &id, now))
+            .unwrap();
+        let changes = store.take_history_changes().unwrap().unwrap();
+        assert!(changes[&id].messages && changes[&id].runs);
+        store.update_message("a", "echo2", &[]).unwrap();
+        let changes = store.take_history_changes().unwrap().unwrap();
+        assert!(changes[&id].messages && !changes[&id].runs);
+        store.truncate_for_regenerate(&id, "a").unwrap();
+        let changes = store.take_history_changes().unwrap().unwrap();
+        assert!(changes[&id].messages && changes[&id].runs);
+
+        for _ in 0..40 {
+            store.create_session("bulk").unwrap();
+        }
+        assert!(store.take_history_changes().unwrap().is_none());
+        store.clear_history().unwrap();
+        assert!(store.take_history_changes().unwrap().is_none());
     }
 
     #[test]

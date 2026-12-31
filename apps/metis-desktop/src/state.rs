@@ -355,6 +355,233 @@ pub fn filter_resume_sessions(sessions: &[ResumeSession], query: &str) -> Vec<Re
         .collect()
 }
 
+/// Which directory a discovered skill was loaded from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillSourceKind {
+    MetisHome,
+    SharedAgents,
+    Custom,
+}
+
+impl SkillSourceKind {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::MetisHome => "Metis",
+            Self::SharedAgents => "~/.agents",
+            Self::Custom => "自定义",
+        }
+    }
+}
+
+/// One discovered skill shown in the slash menu and Settings panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillMenuItem {
+    pub name: String,
+    pub description: String,
+    pub source: SkillSourceKind,
+    pub skill_file: String,
+}
+
+/// One long-term memory fact parsed from `MEMORY.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryFactItem {
+    pub raw_line: String,
+    pub date: Option<String>,
+    pub text: String,
+}
+
+/// One reversible entry from the memory change history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryHistoryItem {
+    pub id: String,
+    pub time_label: String,
+    pub actor_label: String,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub undoable: bool,
+}
+
+/// Complete view-model snapshot rendered by the Settings "记忆与技能" panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemorySkillsSnapshot {
+    pub skills: Vec<SkillMenuItem>,
+    pub metis_skills_dir: String,
+    pub shared_skills_dir: Option<String>,
+    pub memory_facts: Vec<MemoryFactItem>,
+    pub topic_files: Vec<String>,
+    pub has_soul: bool,
+    pub soul_path: String,
+    pub memory_path: String,
+    pub memory_dir: String,
+    pub history: Vec<MemoryHistoryItem>,
+}
+
+/// Static commands for the memory and skills panels.
+pub const MEMORY_SKILL_COMMANDS: [LocalCommandSpec; 2] = [
+    LocalCommandSpec {
+        name: "/memory",
+        usage: "/memory",
+        description: "查看与管理长期记忆",
+    },
+    LocalCommandSpec {
+        name: "/skills",
+        usage: "/skills",
+        description: "查看已发现的技能目录",
+    },
+];
+
+/// A row in the unified slash menu: built-in command, matching session or skill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashMenuEntry {
+    Command(LocalCommandSpec),
+    Session(ResumeSession),
+    Skill(SkillMenuItem),
+}
+
+/// Filter built-in commands, `/resume` sessions and discovered skills for the
+/// current composer draft.
+///
+/// Ordering:
+/// - bare `/` lists built-in commands first, then every discovered skill
+/// - `/resume ...` keeps the classic `command_menu_entries` behavior
+/// - other drafts list prefix-matching commands, then skills whose name starts
+///   with the typed token, then skills whose description contains it
+pub fn slash_menu_entries(
+    input: &str,
+    sessions: &[ResumeSession],
+    skills: &[SkillMenuItem],
+) -> Vec<SlashMenuEntry> {
+    if !input.starts_with('/') {
+        return Vec::new();
+    }
+    if is_resume_command_input(input) {
+        return command_menu_entries(input, sessions)
+            .into_iter()
+            .map(|entry| match entry {
+                CommandEntry::Command(spec) => SlashMenuEntry::Command(spec),
+                CommandEntry::Session(session) => SlashMenuEntry::Session(session),
+            })
+            .collect();
+    }
+    let trimmed = input.trim();
+    if trimmed == "/" {
+        let mut entries: Vec<SlashMenuEntry> = LOCAL_COMMANDS
+            .iter()
+            .chain(MEMORY_SKILL_COMMANDS.iter())
+            .copied()
+            .map(SlashMenuEntry::Command)
+            .collect();
+        entries.extend(skills.iter().cloned().map(SlashMenuEntry::Skill));
+        return entries;
+    }
+    let remainder = input[1..].trim_start();
+    let mut tokens = remainder.splitn(2, char::is_whitespace);
+    let raw_name = tokens.next().unwrap_or("");
+    if raw_name.is_empty() {
+        return Vec::new();
+    }
+    let typed = raw_name.to_lowercase();
+    let mut entries = Vec::new();
+    for spec in LOCAL_COMMANDS.iter().chain(MEMORY_SKILL_COMMANDS.iter()) {
+        let command_name = spec.name.trim_start_matches('/');
+        if command_name.to_lowercase().starts_with(&typed) {
+            entries.push(SlashMenuEntry::Command(*spec));
+        }
+    }
+    let mut name_matched: BTreeSet<&str> = BTreeSet::new();
+    for skill in skills {
+        if skill.name.to_lowercase().starts_with(&typed) {
+            name_matched.insert(skill.name.as_str());
+            entries.push(SlashMenuEntry::Skill(skill.clone()));
+        }
+    }
+    for skill in skills {
+        if name_matched.contains(skill.name.as_str()) {
+            continue;
+        }
+        if skill.description.to_lowercase().contains(&typed) {
+            entries.push(SlashMenuEntry::Skill(skill.clone()));
+        }
+    }
+    entries
+}
+
+fn is_resume_command_input(input: &str) -> bool {
+    let Some(rest) = input.strip_prefix("/resume") else {
+        return false;
+    };
+    rest.chars().next().is_none_or(char::is_whitespace)
+}
+
+/// Recognize a `/skill-name [request]` invocation at the start of the input.
+///
+/// Built-in command names always win over a skill with the same name, `//`
+/// escapes the slash, and mid-sentence slashes never trigger.
+pub fn parse_skill_invocation<'a>(
+    input: &'a str,
+    skills: &'a [SkillMenuItem],
+) -> Option<(&'a SkillMenuItem, &'a str)> {
+    let trimmed = input.trim_start();
+    if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+        return None;
+    }
+    let body = &trimmed[1..];
+    let (raw_name, rest) = match body.find(char::is_whitespace) {
+        Some(index) => (&body[..index], &body[index..]),
+        None => (body, ""),
+    };
+    if raw_name.is_empty() {
+        return None;
+    }
+    let lower = raw_name.to_lowercase();
+    let builtin_conflict = LOCAL_COMMANDS
+        .iter()
+        .chain(MEMORY_SKILL_COMMANDS.iter())
+        .any(|spec| spec.name.trim_start_matches('/').to_lowercase() == lower);
+    if builtin_conflict {
+        return None;
+    }
+    let skill = skills
+        .iter()
+        .find(|skill| skill.name.to_lowercase() == lower)?;
+    Some((skill, rest.trim()))
+}
+
+/// Build the user message sent when a `/skill` invocation is submitted.
+pub fn format_skill_invocation_prompt(skill: &SkillMenuItem, user_request: &str) -> String {
+    let request = user_request.trim();
+    let skill_file = skill.skill_file.trim();
+    let name = skill.name.trim();
+    if request.is_empty() {
+        format!(
+            "请先使用 builtin__read_file 读取技能文件 `{skill_file}`（技能：{name}），然后说明该技能的作用以及如何应用。"
+        )
+    } else {
+        format!(
+            "请先使用 builtin__read_file 读取技能文件 `{skill_file}`（技能：{name}），严格按其中的说明完成以下请求：\n\n{request}"
+        )
+    }
+}
+
+/// Collapse whitespace and newlines into single spaces, then truncate to at
+/// most `max_chars` characters with a trailing `…`.
+pub fn truncate_single_line(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let max_chars = max_chars.max(1);
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut short: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    short.push('…');
+    short
+}
+
 /// Four visual preview states selectable from the "more" menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemoState {
@@ -1220,5 +1447,221 @@ mod tests {
         assert_eq!(DemoState::from_cli_arg("running"), Some(DemoState::Running));
         assert_eq!(DemoState::from_cli_arg("nope"), None);
         assert_eq!(FICTIONAL_LONG_DRAFT.lines().count(), 11);
+    }
+
+    fn sample_skills() -> Vec<SkillMenuItem> {
+        vec![
+            SkillMenuItem {
+                name: "pdf-tools".into(),
+                description: "Extract tables from PDF files".into(),
+                source: SkillSourceKind::MetisHome,
+                skill_file: "/home/.metis/skills/pdf-tools/SKILL.md".into(),
+            },
+            SkillMenuItem {
+                name: "docx".into(),
+                description: "Create and convert PDF or Word documents".into(),
+                source: SkillSourceKind::SharedAgents,
+                skill_file: "/home/.agents/skills/docx/SKILL.md".into(),
+            },
+            SkillMenuItem {
+                name: "resume-helper".into(),
+                description: "Polish a resume".into(),
+                source: SkillSourceKind::Custom,
+                skill_file: "/tmp/skills/resume-helper/SKILL.md".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn skill_source_badges_and_default_snapshot() {
+        assert_eq!(SkillSourceKind::MetisHome.badge_label(), "Metis");
+        assert_eq!(SkillSourceKind::SharedAgents.badge_label(), "~/.agents");
+        assert_eq!(SkillSourceKind::Custom.badge_label(), "自定义");
+        let snapshot = MemorySkillsSnapshot::default();
+        assert!(snapshot.skills.is_empty());
+        assert!(snapshot.memory_facts.is_empty());
+        assert!(snapshot.history.is_empty());
+        assert!(!snapshot.has_soul);
+        assert_eq!(MEMORY_SKILL_COMMANDS.len(), 2);
+        assert_eq!(MEMORY_SKILL_COMMANDS[0].name, "/memory");
+        assert_eq!(MEMORY_SKILL_COMMANDS[0].description, "查看与管理长期记忆");
+        assert_eq!(MEMORY_SKILL_COMMANDS[1].name, "/skills");
+        assert_eq!(MEMORY_SKILL_COMMANDS[1].description, "查看已发现的技能目录");
+    }
+
+    #[test]
+    fn slash_menu_bare_slash_lists_builtin_commands_then_all_skills() {
+        let sessions = fictional_resume_sessions();
+        let skills = sample_skills();
+        let entries = slash_menu_entries("/", &sessions, &skills);
+        assert_eq!(entries.len(), 4 + skills.len());
+        assert!(matches!(&entries[0], SlashMenuEntry::Command(c) if c.name == "/new"));
+        assert!(matches!(&entries[1], SlashMenuEntry::Command(c) if c.name == "/resume"));
+        assert!(matches!(&entries[2], SlashMenuEntry::Command(c) if c.name == "/memory"));
+        assert!(matches!(&entries[3], SlashMenuEntry::Command(c) if c.name == "/skills"));
+        assert!(matches!(&entries[4], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
+        assert!(matches!(&entries[5], SlashMenuEntry::Skill(s) if s.name == "docx"));
+        assert!(matches!(&entries[6], SlashMenuEntry::Skill(s) if s.name == "resume-helper"));
+        // Bare slash with trailing whitespace behaves the same.
+        assert_eq!(slash_menu_entries("/  ", &sessions, &skills), entries);
+    }
+
+    #[test]
+    fn slash_menu_filters_builtin_commands_by_prefix() {
+        let sessions = fictional_resume_sessions();
+        let skills = sample_skills();
+
+        let new_only = slash_menu_entries("/ne", &sessions, &skills);
+        assert_eq!(new_only.len(), 1);
+        assert!(matches!(&new_only[0], SlashMenuEntry::Command(c) if c.name == "/new"));
+
+        let memory_only = slash_menu_entries("/mem", &sessions, &skills);
+        assert_eq!(memory_only.len(), 1);
+        assert!(matches!(&memory_only[0], SlashMenuEntry::Command(c) if c.name == "/memory"));
+
+        let skills_only = slash_menu_entries("/skills", &sessions, &skills);
+        assert_eq!(skills_only.len(), 1);
+        assert!(matches!(&skills_only[0], SlashMenuEntry::Command(c) if c.name == "/skills"));
+
+        assert!(slash_menu_entries("/zzz", &sessions, &skills).is_empty());
+        assert!(slash_menu_entries("普通消息 /memory", &sessions, &skills).is_empty());
+        assert!(slash_menu_entries(" /memory", &sessions, &skills).is_empty());
+    }
+
+    #[test]
+    fn slash_menu_orders_name_prefix_before_description_matches() {
+        let sessions = fictional_resume_sessions();
+        let skills = sample_skills();
+
+        let entries = slash_menu_entries("/pdf", &sessions, &skills);
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(&entries[0], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
+        assert!(matches!(&entries[1], SlashMenuEntry::Skill(s) if s.name == "docx"));
+
+        // The exact name match is not duplicated by the description pass.
+        let exact = slash_menu_entries("/docx", &sessions, &skills);
+        assert_eq!(exact.len(), 1);
+        assert!(matches!(&exact[0], SlashMenuEntry::Skill(s) if s.name == "docx"));
+
+        // Description matching is case-insensitive.
+        let upper = slash_menu_entries("/TABLES", &sessions, &skills);
+        assert_eq!(upper.len(), 1);
+        assert!(matches!(&upper[0], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
+
+        // Name matching is case-insensitive too.
+        let mixed = slash_menu_entries("/PDF-T", &sessions, &skills);
+        assert_eq!(mixed.len(), 1);
+        assert!(matches!(&mixed[0], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
+    }
+
+    #[test]
+    fn slash_menu_resume_keeps_command_menu_behavior() {
+        let sessions = fictional_resume_sessions();
+        let skills = sample_skills();
+
+        let all = slash_menu_entries("/resume", &sessions, &skills);
+        assert_eq!(all.len(), 1 + sessions.len());
+        assert!(matches!(&all[0], SlashMenuEntry::Command(c) if c.name == "/resume"));
+        assert!(
+            all[1..]
+                .iter()
+                .all(|entry| matches!(entry, SlashMenuEntry::Session(_)))
+        );
+
+        let search = slash_menu_entries("/resume FOF", &sessions, &skills);
+        assert_eq!(search.len(), 1);
+        assert!(matches!(&search[0], SlashMenuEntry::Session(s) if s.id == "session-fof"));
+
+        assert!(slash_menu_entries("/resume 不存在", &sessions, &skills).is_empty());
+
+        // A skill whose name merely starts with "resume" still completes normally.
+        let skill_entry = slash_menu_entries("/resume-helper", &sessions, &skills);
+        assert_eq!(skill_entry.len(), 1);
+        assert!(matches!(&skill_entry[0], SlashMenuEntry::Skill(s) if s.name == "resume-helper"));
+    }
+
+    #[test]
+    fn parse_skill_invocation_matches_name_and_rest() {
+        let skills = sample_skills();
+
+        let (skill, rest) = parse_skill_invocation("/pdf-tools extract tables", &skills).unwrap();
+        assert_eq!(skill.name, "pdf-tools");
+        assert_eq!(rest, "extract tables");
+
+        let (skill, rest) = parse_skill_invocation("  /PDF-TOOLS", &skills).unwrap();
+        assert_eq!(skill.name, "pdf-tools");
+        assert_eq!(rest, "");
+
+        let (skill, rest) = parse_skill_invocation("/Docx 合并  两个文档 \n", &skills).unwrap();
+        assert_eq!(skill.name, "docx");
+        assert_eq!(rest, "合并  两个文档");
+    }
+
+    #[test]
+    fn parse_skill_invocation_rejects_builtins_and_non_invocations() {
+        let skills = vec![
+            SkillMenuItem {
+                name: "memory".into(),
+                description: "fake memory skill".into(),
+                source: SkillSourceKind::Custom,
+                skill_file: "/tmp/memory/SKILL.md".into(),
+            },
+            SkillMenuItem {
+                name: "pdf-tools".into(),
+                description: "Extract tables from PDF files".into(),
+                source: SkillSourceKind::MetisHome,
+                skill_file: "/home/.metis/skills/pdf-tools/SKILL.md".into(),
+            },
+        ];
+
+        assert!(parse_skill_invocation("/new hello", &skills).is_none());
+        assert!(parse_skill_invocation("/resume", &skills).is_none());
+        assert!(parse_skill_invocation("/memory list", &skills).is_none());
+        assert!(parse_skill_invocation("/skills", &skills).is_none());
+        assert!(parse_skill_invocation("/unknown args", &skills).is_none());
+        assert!(parse_skill_invocation("hello /pdf-tools", &skills).is_none());
+        assert!(parse_skill_invocation("//pdf-tools", &skills).is_none());
+        assert!(parse_skill_invocation("/", &skills).is_none());
+        assert!(parse_skill_invocation("", &skills).is_none());
+    }
+
+    #[test]
+    fn format_skill_invocation_prompt_reads_file_first() {
+        let skills = sample_skills();
+        let skill = &skills[0];
+
+        let prompt = format_skill_invocation_prompt(skill, "  提取第三页表格  ");
+        assert!(prompt.contains("builtin__read_file"));
+        assert!(prompt.contains(skill.skill_file.as_str()));
+        assert!(prompt.contains("提取第三页表格"));
+        assert!(prompt.contains(skill.name.as_str()));
+
+        let empty = format_skill_invocation_prompt(skill, "   ");
+        assert!(empty.contains("builtin__read_file"));
+        assert!(empty.contains(skill.skill_file.as_str()));
+        assert!(!empty.contains("提取第三页表格"));
+    }
+
+    #[test]
+    fn truncate_single_line_collapses_whitespace_and_truncates_safely() {
+        assert_eq!(truncate_single_line("", 10), "");
+        assert_eq!(truncate_single_line("   \n\t  ", 10), "");
+        assert_eq!(
+            truncate_single_line("  第一行\n\n第二行\t 第三列  ", 40),
+            "第一行 第二行 第三列"
+        );
+        assert_eq!(truncate_single_line("short text", 20), "short text");
+        assert_eq!(truncate_single_line("exactly ten", 11), "exactly ten");
+
+        let cut = truncate_single_line("abcdefghij", 5);
+        assert_eq!(cut, "abcd…");
+        assert_eq!(cut.chars().count(), 5);
+
+        // Multi-byte characters never panic and stay on a char boundary.
+        let cjk = truncate_single_line("记忆与技能面板测试文字", 4);
+        assert_eq!(cjk, "记忆与…");
+        assert_eq!(cjk.chars().count(), 4);
+        assert_eq!(truncate_single_line("记忆与技能", 1), "…");
+        assert_eq!(truncate_single_line("abc def", 0), "…");
     }
 }

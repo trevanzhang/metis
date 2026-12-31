@@ -8,6 +8,7 @@
 pub mod fields;
 pub mod input;
 pub mod markdown_view;
+mod memory_skills;
 pub mod message_actions;
 pub mod text_layout;
 pub mod theme;

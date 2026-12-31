@@ -298,7 +298,7 @@ pub struct MetisView {
     demo_mode: bool,
     loaded_session_id: Option<String>,
     last_loaded_draft: String,
-    pending_scroll_restore: Option<f32>,
+    history_start: usize,
     session_epoch: u64,
     request_counter: u64,
     resume_search: ResumeSearchState,
@@ -403,7 +403,7 @@ impl MetisView {
             demo_mode,
             loaded_session_id: Some("__uninitialized__".into()),
             last_loaded_draft: String::new(),
-            pending_scroll_restore: None,
+            history_start: 0,
             session_epoch: 0,
             request_counter: 0,
             resume_search: ResumeSearchState::default(),
@@ -580,7 +580,6 @@ impl MetisView {
         if let Some(ms) = self.bench.cold_trace().input_focused_ms() {
             self.bench.record_cold_sample(ms);
         }
-        self.schedule_pending_scroll(window, cx);
         let weak = cx.entity().downgrade();
         window.on_next_frame(move |_window, cx| {
             let _ = weak.update(cx, |view, _cx| {
@@ -778,7 +777,7 @@ impl MetisView {
             PlatformEvent::SecondInstanceWake => {
                 self.show_window("second-instance", window, cx);
             }
-            PlatformEvent::Backend(event) => self.handle_backend_event(event, window, cx),
+            PlatformEvent::Backend(event) => self.handle_backend_event(event, cx),
             PlatformEvent::Ui(event) => self.handle_ui_event(event, window, cx),
         }
     }
@@ -935,6 +934,7 @@ impl MetisView {
                 .as_ref()
                 .is_some_and(|s| s.messages.len() < self.messages.len())
         {
+            self.history_start = 0;
             self.markdown_cache.clear();
             self.stream_refresh = StreamRefresh::default();
         }
@@ -988,6 +988,7 @@ impl MetisView {
                 }
             }
             if session_changed {
+                self.scroll_handle = ScrollHandle::new();
                 self.selection = None;
                 self.message_actions.clear();
                 self.message_layout.borrow_mut().clear();
@@ -1010,18 +1011,17 @@ impl MetisView {
                     }
                 } else {
                     self.session_epoch = self.session_epoch.wrapping_add(1);
-                    if let Some(anchor) = current
-                        .scroll_anchor
-                        .as_deref()
-                        .and_then(|value| value.parse::<f32>().ok())
-                    {
-                        self.pending_scroll_restore = Some(anchor);
+                    let (first, offset) =
+                        conversation::restore(&self.messages, current.scroll_anchor.as_deref());
+                    self.history_start = first;
+                    if let Some(y) = offset {
+                        self.scroll_handle.set_offset(point(px(0.), px(y)));
                         self.reading = ReadingState {
                             at_bottom: false,
                             user_reading_history: true,
                         };
                     } else {
-                        self.pending_scroll_restore = Some(-1.0);
+                        self.scroll_handle.scroll_to_bottom();
                         self.reading = ReadingState::default();
                     }
                     self.input.set_content(current.draft.clone());
@@ -1044,6 +1044,7 @@ impl MetisView {
             self.session_title = None;
             self.is_new_session = true;
             self.messages.clear();
+            self.history_start = 0;
             self.selection = None;
             self.message_actions.clear();
             self.message_layout.borrow_mut().clear();
@@ -1055,7 +1056,7 @@ impl MetisView {
             self.composer_before_edit = None;
             self.input.set_content("");
             self.last_loaded_draft.clear();
-            self.pending_scroll_restore = Some(0.0);
+            self.scroll_handle = ScrollHandle::new();
             self.reading = ReadingState::default();
             if self.temporary_card.is_none() {
                 self.active_field = FieldId::Composer;
@@ -1087,41 +1088,13 @@ impl MetisView {
         cx.notify();
     }
 
-    fn schedule_pending_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self.pending_scroll_restore.take() else {
-            return;
-        };
-        cx.spawn_in(window, async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(35))
-                .await;
-            let _ = weak.update_in(cx, |view, _window, cx| {
-                if target < 0.0 {
-                    if view.reading.should_auto_scroll() {
-                        view.scroll_handle.scroll_to_bottom();
-                    }
-                } else {
-                    view.scroll_handle.set_offset(point(px(0.0), px(target)));
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn handle_backend_event(
-        &mut self,
-        event: BackendEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_backend_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
         if self.demo_mode {
             return;
         }
         match event {
             BackendEvent::Snapshot(snapshot) => {
                 self.apply_snapshot(*snapshot, cx);
-                self.schedule_pending_scroll(window, cx);
             }
             BackendEvent::App(event) => self.handle_app_event(event, cx),
             BackendEvent::Translation(event) => self.handle_translation_event(event, cx),
@@ -1391,6 +1364,7 @@ impl MetisView {
                 OperationKind::ClearHistory => match result {
                     Ok(()) => {
                         self.messages.clear();
+                        self.history_start = 0;
                         self.markdown_cache.clear();
                         self.message_actions.clear();
                         self.message_layout.borrow_mut().clear();
@@ -2021,6 +1995,7 @@ impl MetisView {
         self.demo_state = state;
         self.resume_sessions = self.fictional_sessions.clone();
         self.messages.clear();
+        self.history_start = 0;
         self.markdown_cache.clear();
         self.message_actions.clear();
         self.message_layout.borrow_mut().clear();
@@ -2153,9 +2128,23 @@ impl MetisView {
             return;
         }
         let y = f32::from(self.scroll_handle.offset().y);
-        let _ = self
-            .runtime
-            .queue_scroll_anchor(session_id, Some(format!("{y:.2}")));
+        let anchor = if self.reading.should_auto_scroll()
+            && (f32::from(self.scroll_handle.max_offset().height) + y).abs() <= 1.0
+        {
+            None
+        } else if self.history_start == 0 && self.messages.len() <= conversation::PAGE {
+            Some(format!("{y:.2}"))
+        } else {
+            let Some(anchor) = self
+                .message_layout
+                .borrow()
+                .anchor(&self.messages[self.history_start..], y)
+            else {
+                return;
+            };
+            Some(anchor)
+        };
+        let _ = self.runtime.queue_scroll_anchor(session_id, anchor);
     }
 
     fn new_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2167,6 +2156,7 @@ impl MetisView {
             self.session_title = None;
             self.is_new_session = true;
             self.messages.clear();
+            self.history_start = 0;
             self.markdown_cache.clear();
             self.message_actions.clear();
             self.message_layout.borrow_mut().clear();
@@ -2610,15 +2600,22 @@ impl MetisView {
         cx: &mut Context<Self>,
     ) {
         let weak = cx.entity().downgrade();
+        let epoch = self.session_epoch;
         window.on_next_frame(move |_window, cx| {
             let _ = weak.update(cx, |view, cx| {
+                if view.session_epoch != epoch {
+                    return;
+                }
                 let offset = view.scroll_handle.offset();
                 let max = view.scroll_handle.max_offset();
                 let distance = f32::from(max.height + offset.y).max(0.0);
                 let before = view.reading;
                 view.reading.on_user_scroll(distance);
                 view.save_current_scroll_anchor();
-                if view.reading != before {
+                if view.reading != before
+                    || (view.history_start > 0
+                        && -offset.y <= view.scroll_handle.bounds().size.height)
+                {
                     cx.notify();
                 }
             });
@@ -2687,7 +2684,10 @@ impl MetisView {
         let viewport_height = f32::from(container.size.height).max(0.0);
         let max_scroll = f32::from(self.scroll_handle.max_offset().height).max(0.0);
         let content_height = viewport_height + max_scroll;
-        let Some(message_top) = self.message_layout.borrow().top(index) else {
+        let Some(message_top) = index
+            .checked_sub(self.history_start)
+            .and_then(|i| self.message_layout.borrow().top(i))
+        else {
             return;
         };
         let offset = scroll_offset_for_message_top(message_top, content_height, viewport_height);
@@ -3579,15 +3579,45 @@ impl MetisView {
             width: conv_width,
             scale: window.scale_factor(),
         };
+        let height = f32::from(window.viewport_size().height);
+        let scroll_y = -f32::from(self.scroll_handle.offset().y);
+        // Re-pin when the hidden startup window changes to its final size.
+        // A wheel already moved the offset before the next-frame callback.
+        let pinned = self.reading.should_auto_scroll()
+            && (f32::from(self.scroll_handle.max_offset().height) - scroll_y).abs() <= 1.;
+        if pinned {
+            self.scroll_handle.scroll_to_bottom();
+            // Even empty rows are separated by GAP. Cover tall windows too.
+            let minimum = (height / conversation::GAP).ceil() as usize + 2;
+            self.history_start = self
+                .history_start
+                .min(self.messages.len().saturating_sub(minimum));
+        }
+        let first = self
+            .history_start
+            .min(self.messages.len().saturating_sub(1));
+        // Request older messages before reaching the edge. The current first
+        // row stays in the plan even when it would normally be virtualized.
+        let added = if !self.reading.should_auto_scroll() && scroll_y <= height {
+            first.min(conversation::PAGE)
+        } else {
+            0
+        };
+        self.history_start = first - added;
         let plan = self.message_layout.borrow().plan(
             geometry,
-            self.messages.len(),
-            -f32::from(self.scroll_handle.offset().y),
-            f32::from(window.viewport_size().height),
+            self.messages.len() - first,
+            if added > 0 { 0. } else { scroll_y },
+            if added > 0 {
+                height + scroll_y.max(0.)
+            } else {
+                height
+            },
             selection.as_ref().is_some_and(|s| s.dragging),
         );
-        for index in plan.indices() {
-            if index == plan.tail.start
+        let indices = (self.history_start..first).chain(plan.indices().map(|i| i + first));
+        for index in indices {
+            if index == plan.tail.start + first
                 && let Some(height) = plan.spacer
             {
                 rendered.push(div().flex_none().h(px(height)).into_any_element());
@@ -3749,7 +3779,14 @@ impl MetisView {
 
         let scroll = self.scroll_handle.clone();
         let layout = self.message_layout.clone();
+        let pin = (added > 0)
+            .then(|| conversation::pin_previous_first(&mut rendered, added, scroll.clone()));
         let measured_scroll = scroll.clone();
+        // A legacy pixel offset can resolve to the bottom. Check against the
+        // first layout, before the startup window changes to its final size.
+        let restoring = (!self.reading.should_auto_scroll()
+            && scroll.bounds().size.height == px(0.))
+        .then(|| (cx.entity().downgrade(), self.session_epoch));
         let conversation = div()
             .id("conversation-scroll")
             .flex_1()
@@ -3767,15 +3804,26 @@ impl MetisView {
                     .px(px(OUTER_PADDING))
                     .pt(px(plan.padding))
                     .pb(px(32.0))
-                    .on_children_prepainted(move |children, _window, _cx| {
+                    .on_children_prepainted(move |children, _window, cx| {
+                        if let Some((weak, epoch)) = restoring.clone()
+                            && measured_scroll.bounds().size.height > px(0.)
+                            && measured_scroll.max_offset().height + measured_scroll.offset().y
+                                <= px(1.)
+                        {
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    if view.session_epoch == epoch {
+                                        view.jump_to_bottom(cx);
+                                    }
+                                });
+                            });
+                        }
+                        let origin = measured_scroll.bounds().top() + measured_scroll.offset().y;
+                        let tops = children.iter().map(|b| f32::from(b.top() - origin));
                         if plan.full {
-                            // Child bounds include GPUI's final, clamped scroll offset.
-                            let origin =
-                                measured_scroll.bounds().top() + measured_scroll.offset().y;
-                            layout.borrow_mut().measure(
-                                geometry,
-                                children.iter().map(|b| f32::from(b.top() - origin)),
-                            );
+                            layout.borrow_mut().measure(geometry, tops);
+                        } else if added > 0 {
+                            layout.borrow_mut().prepend(tops.take(added + 1).collect());
                         }
                     })
                     .children(rendered),
@@ -3801,6 +3849,7 @@ impl MetisView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .children(pin)
             .child(conversation)
             .child(fade_mask);
 
@@ -7593,6 +7642,7 @@ impl MetisView {
                 |this, _window, cx| {
                     if this.demo_mode {
                         this.messages.clear();
+                        this.history_start = 0;
                         this.markdown_cache.clear();
                         this.message_actions.clear();
                         this.message_layout.borrow_mut().clear();

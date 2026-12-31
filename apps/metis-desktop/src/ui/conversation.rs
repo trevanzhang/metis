@@ -1,13 +1,133 @@
-//! Keep the existing GPUI scroll container and pixel anchors. Measure an
-//! unfamiliar conversation once, then omit contiguous runs of history using
-//! actual row positions. Never estimate a Markdown block's height.
-use std::ops::Range;
+//! Measure recent messages first, then prepend older pages as needed.
+//! Virtualize measured rows using their actual positions in the GPUI scroll
+//! container. Never estimate a Markdown block's height.
+use std::{cell::Cell, ops::Range, rc::Rc};
+
+use gpui::{
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
+    Pixels, ScrollHandle, Window, canvas, point, prelude::*, px,
+};
 
 use crate::state::DisplayMessage;
 use metis_core::{ChatMessage, MessageRole};
 
 pub(super) const GAP: f32 = 20.0;
 const TOP: f32 = 16.0;
+
+// Only the element tree is paged. The complete conversation stays available
+// to selection, message actions and the backend.
+pub(super) const PAGE: usize = 48;
+
+/// Old anchors are signed GPUI offsets from the start of the entire history.
+/// With an unmeasured prefix use a message ID and a displacement from its top.
+pub(super) fn restore(messages: &[DisplayMessage], anchor: Option<&str>) -> (usize, Option<f32>) {
+    if let Some(anchor) = anchor {
+        if let Ok(y) = anchor.parse::<f32>()
+            && y.is_finite()
+        {
+            return (0, Some(y.min(0.0)));
+        }
+        if let Some((delta, id)) = anchor.strip_prefix("row:").and_then(|s| s.split_once(':'))
+            && let Ok(delta) = delta.parse::<f32>()
+            && delta.is_finite()
+            && let Some(index) = messages.iter().position(|m| m.id == id)
+        {
+            return (index, Some(-TOP - delta));
+        }
+    }
+    (messages.len().saturating_sub(PAGE), None)
+}
+
+/// A transparent layout probe. The scroll container needs the exact position
+/// of the former first row before GPUI clamps the scroll offset in prepaint.
+struct AnchorRow {
+    row: AnyElement,
+    layout: Rc<Cell<Option<LayoutId>>>,
+}
+
+impl IntoElement for AnchorRow {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for AnchorRow {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let id = self.row.request_layout(window, cx);
+        self.layout.set(Some(id));
+        (id, ())
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.row.prepaint(window, cx);
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.row.paint(window, cx);
+    }
+}
+
+/// Mount this non-interactive canvas immediately before the scroll container.
+/// No delayed callback can move a different session or override a later wheel.
+pub(super) fn pin_previous_first(
+    rows: &mut Vec<AnyElement>,
+    added: usize,
+    scroll: ScrollHandle,
+) -> AnyElement {
+    let layout = Rc::new(Cell::new(None));
+    let row = rows.remove(added);
+    rows.insert(
+        added,
+        AnchorRow {
+            row,
+            layout: layout.clone(),
+        }
+        .into_any_element(),
+    );
+    canvas(
+        move |bounds, window, _| {
+            if let Some(id) = layout.get() {
+                let shift = window.layout_bounds(id).top() - bounds.top() - px(TOP);
+                let offset = scroll.offset();
+                scroll.set_offset(point(offset.x, offset.y - shift));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top(px(0.))
+    .into_any_element()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Geometry {
@@ -89,6 +209,22 @@ impl MessageLayout {
         self.geometry = Some(geometry);
         self.tops.clear();
         self.tops.extend(tops);
+    }
+
+    pub fn prepend(&mut self, mut tops: Vec<f32>) {
+        // Last entry is the former first row, measured in this frame.
+        let shift = tops.pop().expect("anchor row") - TOP;
+        tops.extend(self.tops.iter().map(|&top| top + shift));
+        self.tops = tops;
+    }
+
+    pub fn anchor(&self, rows: &[DisplayMessage], offset: f32) -> Option<String> {
+        let index = self
+            .tops
+            .partition_point(|&top| top <= -offset)
+            .saturating_sub(1);
+        let delta = -offset - self.top(index)?;
+        Some(format!("row:{delta:.2}:{}", rows.get(index)?.id))
     }
 
     pub fn top(&self, index: usize) -> Option<f32> {
@@ -180,6 +316,39 @@ mod tests {
             }),
         );
         layout
+    }
+
+    #[test]
+    fn cold_history_restores_signed_offsets_and_defaults_to_the_latest_page() {
+        let rows: Vec<_> = (0..1000)
+            .map(|i| DisplayMessage::assistant(format!("id:{i}"), "hello"))
+            .collect();
+        assert_eq!(restore(&rows[..10], None), (0, None));
+        for anchor in [
+            None,
+            Some("NaN"),
+            Some("row:inf:id:4"),
+            Some("row:2:deleted"),
+        ] {
+            assert_eq!(restore(&rows, anchor), (952, None));
+        }
+        assert_eq!(restore(&rows, Some("-3500.00")), (0, Some(-3500.)));
+        assert_eq!(restore(&rows, Some("-1")), (0, Some(-1.)));
+        assert_eq!(restore(&rows, Some("0")), (0, Some(0.)));
+    }
+
+    #[test]
+    fn prepending_history_keeps_the_same_message_and_pixel_displacement() {
+        let rows: Vec<_> = (0..1000)
+            .map(|i| DisplayMessage::assistant(format!("id:{i}"), "hello"))
+            .collect();
+        let mut layout = measured(48);
+        let y = -layout.top(6).unwrap() - 3.;
+        let anchor = layout.anchor(&rows[952..], y).unwrap();
+        assert_eq!(restore(&rows, Some(&anchor)), (958, Some(-19.)));
+        layout.prepend(vec![16., 50., 116.]);
+        assert_eq!(layout.top(8), Some(-y - 3. + 100.));
+        assert_eq!(layout.anchor(&rows[950..], y - 100.), Some(anchor));
     }
 
     #[test]

@@ -473,6 +473,35 @@ impl SessionCoordinator {
         self.lock().runs.get(run_id).cloned()
     }
 
+    /// Drop in-memory run, tool-call, and pending-approval state for runs
+    /// whose durable messages were truncated (for example by a regenerate).
+    ///
+    /// The caller must ensure no run is active for the session; active runs are
+    /// always skipped so in-flight work can never be discarded accidentally.
+    pub fn discard_runs(
+        &self,
+        session_id: &str,
+        run_ids: &[RunId],
+    ) -> Result<(), CoordinatorError> {
+        let mut inner = self.lock();
+        inner.ensure_session(session_id)?;
+        for run_id in run_ids {
+            let is_active = inner
+                .active_runs
+                .get(session_id)
+                .is_some_and(|active| active == run_id);
+            if is_active {
+                continue;
+            }
+            inner.runs.remove(run_id);
+            inner.tool_calls.retain(|_, call| call.run_id != *run_id);
+            inner
+                .waiting_approvals
+                .retain(|_, waiting_run| waiting_run != run_id);
+        }
+        Ok(())
+    }
+
     pub fn runs_for_session(&self, session_id: &str) -> Result<Vec<RunState>, CoordinatorError> {
         let inner = self.lock();
         inner.ensure_session(session_id)?;
@@ -1348,6 +1377,32 @@ mod tests {
         assert_eq!(results.iter().filter(|result| result.is_some()).count(), 1);
         assert_eq!(coordinator.queued_messages(&session.id).unwrap().len(), 7);
         assert!(coordinator.active_run(&session.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn discard_runs_removes_finished_run_state_and_skips_active_runs() {
+        let coordinator = SessionCoordinator::new();
+        let session = coordinator.create_session("discard");
+        let first = started_run_id(coordinator.submit_message(&session.id, "first").unwrap());
+        coordinator
+            .handle_event(finished(&session.id, &first.id, 1, RunStatus::Succeeded))
+            .unwrap();
+        let second = started_run_id(coordinator.submit_message(&session.id, "second").unwrap());
+
+        coordinator
+            .discard_runs(&session.id, &[first.id.clone(), second.id.clone()])
+            .unwrap();
+        assert!(coordinator.run(&first.id).is_none());
+        // The active run is never discarded.
+        assert!(coordinator.run(&second.id).is_some());
+        assert_eq!(
+            coordinator.active_run(&session.id).unwrap().unwrap().id,
+            second.id
+        );
+        assert!(matches!(
+            coordinator.discard_runs("missing", std::slice::from_ref(&first.id)),
+            Err(CoordinatorError::SessionNotFound(_))
+        ));
     }
 
     #[test]

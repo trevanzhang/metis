@@ -6,7 +6,7 @@
 //! GPUI so the full Phase 2 flow can be exercised end-to-end in tests with
 //! loopback mock servers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -504,6 +504,9 @@ struct BackendInner {
     startup_notice: Mutex<Option<Notice>>,
     pending_approvals: Mutex<HashMap<(String, String), PendingApproval>>,
     access_mode: Arc<RwLock<AccessMode>>,
+    /// Serializes run finalization with regenerate truncation so a finishing
+    /// run can never resurrect truncated rows or touch the replacement run.
+    lifecycle_lock: Mutex<()>,
 }
 
 /// Cheap cloneable handle to the backend runtime.
@@ -623,6 +626,7 @@ impl Backend {
             startup_notice: Mutex::new(startup_notice),
             pending_approvals: Mutex::new(HashMap::new()),
             access_mode,
+            lifecycle_lock: Mutex::new(()),
         });
         let backend = Self { inner };
         backend.inner.apply_mcp_runtime(&config);
@@ -1304,6 +1308,108 @@ impl Backend {
             .start_agent_run(&config, &api_key, session_id, run, prompt, history)?;
         self.inner.emit_snapshot();
         Ok(())
+    }
+
+    /// Regenerate an assistant answer in place.
+    ///
+    /// Validation happens before any destructive work: an unconfigured model,
+    /// missing API key, or an active run in the session rejects the request
+    /// without touching durable history. On success the target answer and every
+    /// later message are truncated atomically, residual failure/approval state
+    /// is cleared, and a fresh streaming run starts from the preceding user
+    /// prompt with the remaining prior history. The new assistant reply is the
+    /// only row written to SQLite; the user prompt is never duplicated.
+    pub fn regenerate_message(
+        &self,
+        session_id: &str,
+        assistant_message_id: &str,
+    ) -> Result<String, String> {
+        let _lifecycle = lock(&self.inner.lifecycle_lock);
+        let config = self.config();
+        if !config.is_model_configured() {
+            return Err("模型尚未配置：请先完成模型设置后再重做".to_string());
+        }
+        let api_key = self
+            .inner
+            .model_api_key(&config)
+            .ok_or_else(|| "尚未保存 API Key：请先在模型设置中填写".to_string())?;
+        if let Err(error) = ProviderConfig::new(
+            config.model.endpoint.trim(),
+            config.model.model_name.trim(),
+            &api_key,
+        ) {
+            return Err(format!("模型配置无效：{error}"));
+        }
+
+        if self.inner.coordinator.session(session_id).is_none() {
+            match self.inner.store.get_session(session_id) {
+                Ok(Some(session)) => self.inner.coordinator.register_session(session),
+                Ok(None) => return Err(format!("会话不存在：{session_id}")),
+                Err(error) => return Err(format!("读取会话失败：{error}")),
+            }
+        }
+
+        let coordinator_active = self
+            .inner
+            .coordinator
+            .active_run(session_id)
+            .map_err(|error| format!("读取运行状态失败：{error}"))?
+            .is_some();
+        if coordinator_active {
+            return Err("当前会话正在生成，请先停止后再重做".to_string());
+        }
+
+        let runs_before: Vec<String> = self
+            .inner
+            .store
+            .list_runs(session_id)
+            .map(|runs| runs.into_iter().map(|run| run.id).collect())
+            .unwrap_or_default();
+        let truncated = self
+            .inner
+            .store
+            .truncate_for_regenerate(session_id, assistant_message_id)
+            .map_err(|error| format!("重做失败：{error}"))?;
+        if let Ok(after_runs) = self.inner.store.list_runs(session_id) {
+            let after: BTreeSet<String> = after_runs.into_iter().map(|run| run.id).collect();
+            let removed: Vec<String> = runs_before
+                .into_iter()
+                .filter(|run_id| !after.contains(run_id))
+                .collect();
+            if !removed.is_empty() {
+                let _ = self.inner.coordinator.discard_runs(session_id, &removed);
+            }
+        }
+        self.inner.clear_pending_for_session(session_id);
+
+        let target_user_id = truncated.target_user_message.id.clone();
+        let history_end = truncated
+            .remaining_messages
+            .iter()
+            .rposition(|message| message.id == target_user_id)
+            .ok_or_else(|| "重做失败：无法定位目标用户消息".to_string())?;
+        let history = truncated.remaining_messages[..history_end].to_vec();
+        let prompt = truncated.target_user_message.content.clone();
+
+        let run = self
+            .inner
+            .coordinator
+            .start_run(session_id)
+            .map_err(|error| format!("启动重做失败：{error}"))?;
+        let run_id = run.id.clone();
+        match self
+            .inner
+            .start_agent_run(&config, &api_key, session_id, run, prompt, history)
+        {
+            Ok(()) => {
+                self.inner.emit_snapshot();
+                Ok(run_id)
+            }
+            Err(error) => {
+                self.inner.emit_snapshot();
+                Err(error)
+            }
+        }
     }
 
     // ---- translation ------------------------------------------------------
@@ -2443,6 +2549,10 @@ impl BackendInner {
         if event.run_id != run_id || event.session_id != session_id {
             return;
         }
+        let _lifecycle = match &event.kind {
+            AppEventKind::RunFinished { .. } => Some(lock(&self.lifecycle_lock)),
+            _ => None,
+        };
         let applied = match self.coordinator.handle_event(event.clone()) {
             Ok(applied) => applied,
             Err(error) => {
@@ -2531,6 +2641,19 @@ impl BackendInner {
         buffer: &Arc<Mutex<RunBuffer>>,
         outcome: Result<RunOutcome, AdapterError>,
     ) {
+        let _lifecycle = lock(&self.lifecycle_lock);
+        let still_current = {
+            let runtime = lock(&self.runtime);
+            runtime
+                .active_runs
+                .get(session_id)
+                .is_some_and(|active| active.run_id == run_id)
+        };
+        if !still_current {
+            // A regenerate truncated this run's history and already started a
+            // replacement run; never touch the new transcript or run slot.
+            return;
+        }
         // Make sure every event emitted before the run returned reached the
         // coordinator (the execute loop drains, but be defensive).
         let (status, message, truncated, truncation_reason) = match outcome {

@@ -22,6 +22,48 @@
 //! degrades to the closest valid block.
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Per-conversation syntax only. Layout, colors, selection and listeners
+/// are rebuilt for the current window. The limits bound retained source
+/// bytes and entry count, not the allocator footprint of the parsed tree.
+#[derive(Default)]
+pub struct MarkdownCache {
+    entries: HashMap<String, (String, Rc<[Block]>)>,
+    source_bytes: usize,
+}
+
+impl MarkdownCache {
+    const MAX_ENTRIES: usize = 512;
+    const MAX_SOURCE: usize = 1024 * 1024;
+
+    pub fn blocks(&mut self, id: &str, content: &str) -> Rc<[Block]> {
+        if let Some((source, blocks)) = self.entries.get(id)
+            && source == content
+        {
+            return Rc::clone(blocks);
+        }
+        if let Some((old, _)) = self.entries.remove(id) {
+            self.source_bytes -= old.len();
+        }
+        let blocks: Rc<[Block]> = parse_markdown(content).into();
+        // Avoid cycling through the entire cache on each very long transcript.
+        if self.entries.len() < Self::MAX_ENTRIES
+            && content.len() <= Self::MAX_SOURCE - self.source_bytes
+        {
+            self.source_bytes += content.len();
+            self.entries
+                .insert(id.to_owned(), (content.to_owned(), Rc::clone(&blocks)));
+        }
+        blocks
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.source_bytes = 0;
+    }
+}
 
 /// Text alignment of a GFM table column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -703,6 +745,34 @@ fn collect_links(blocks: &[Block], links: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_requires_exact_content_and_discards_old_trees() {
+        let mut cache = MarkdownCache::default();
+        let first = cache.blocks("m", "**甲**");
+        assert!(Rc::ptr_eq(&first, &cache.blocks("m", "**甲**")));
+        let replacement = cache.blocks("m", "**乙**");
+        assert_eq!(&*replacement, parse_markdown("**乙**"));
+        assert!(!Rc::ptr_eq(&first, &replacement));
+        assert_eq!(cache.source_bytes, "**乙**".len());
+        cache.clear();
+        assert_eq!(cache.source_bytes, 0);
+        assert!(!Rc::ptr_eq(&replacement, &cache.blocks("m", "**乙**")));
+    }
+
+    #[test]
+    fn over_budget_documents_still_render_without_retaining_or_reusing_stale_text() {
+        let mut cache = MarkdownCache::default();
+        for i in 0..MarkdownCache::MAX_ENTRIES {
+            cache.blocks(&i.to_string(), "a");
+        }
+        assert_eq!(&*cache.blocks("extra", "new"), parse_markdown("new"));
+        assert!(!cache.entries.contains_key("extra"));
+        let large = "x".repeat(MarkdownCache::MAX_SOURCE + 1);
+        assert_eq!(&*cache.blocks("0", &large), parse_markdown(&large));
+        assert!(!cache.entries.contains_key("0"));
+        assert_eq!(cache.source_bytes, MarkdownCache::MAX_ENTRIES - 1);
+    }
 
     fn paragraph_text(blocks: &[Block]) -> Vec<String> {
         blocks

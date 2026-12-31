@@ -898,6 +898,35 @@ pub fn apply_stream_delta(
     }
 }
 
+/// Accept every delta immediately, but request at most one repaint between
+/// two GPUI renders. A translation and a chat can share that repaint.
+#[derive(Default)]
+pub struct StreamRefresh {
+    pending: bool,
+    chat_changed: bool,
+}
+
+impl StreamRefresh {
+    pub fn chat_delta(&mut self, messages: &mut [DisplayMessage], id: &str, delta: &str) -> bool {
+        let Some(message) = messages.iter_mut().rev().find(|m| m.id == id) else {
+            return false;
+        };
+        message.content.push_str(delta);
+        message.streaming = true;
+        self.chat_changed = true;
+        self.request()
+    }
+
+    pub fn request(&mut self) -> bool {
+        !std::mem::replace(&mut self.pending, true)
+    }
+
+    /// Return whether chat scroll position needs attention on this render.
+    pub fn begin_render(&mut self) -> bool {
+        std::mem::take(self).chat_changed
+    }
+}
+
 /// Text selection is only invalidated by explicit user actions (new session,
 /// switching session), never by streaming refreshes.
 pub fn selection_survives_streaming(selection: &TextSelection, updated_message_id: &str) -> bool {
@@ -1297,6 +1326,32 @@ mod tests {
         let messages = fictional_resume_messages();
         assert!(!should_show_welcome(&messages, true));
         assert!(!should_show_welcome(&messages, false));
+    }
+
+    #[test]
+    fn one_refresh_per_render_preserves_every_delta_and_translation_scroll_rules() {
+        let mut gate = StreamRefresh::default();
+        let mut rows = vec![
+            DisplayMessage::user("q", "问题"),
+            DisplayMessage::assistant("a", ""),
+        ];
+        assert!(!gate.chat_delta(&mut rows, "missing", "stale"));
+        assert!(gate.request()); // translation first
+        assert!(!gate.begin_render());
+        for frame in 0..32 {
+            for i in 0..16 {
+                assert_eq!(gate.chat_delta(&mut rows, "a", "字🙂"), i == 0);
+                assert!(!gate.request()); // translation can share this repaint
+            }
+            assert_eq!(rows[1].content, "字🙂".repeat((frame + 1) * 16));
+            assert!(gate.begin_render());
+        }
+        assert!(rows[1].streaming);
+        assert_eq!(rows[0].content, "问题");
+        assert!(gate.request());
+        assert!(!gate.chat_delta(&mut rows, "a", "结尾"));
+        assert!(gate.begin_render());
+        assert!(!gate.begin_render());
     }
 
     #[test]

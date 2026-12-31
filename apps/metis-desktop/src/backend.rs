@@ -50,11 +50,11 @@ const SOUL_TEMPLATE: &str = "# Soul\n\n## How I work\n\n## Never\n";
 /// Build the chat system prompt with the base desktop instructions plus the
 /// progressive-disclosure memory and skill sections read from disk.
 ///
-/// Reads `SOUL.md`, `MEMORY.md`, `memory/` topics and the skill roots on every
-/// call so edits made by the user or the Agent take effect on the next turn.
+/// Each dispatch reads fresh memory and supplies the same fresh catalog
+/// used to expand the user's slash command.
 fn build_chat_system_prompt(
     paths: &AppPaths,
-    shared_skills_dir: Option<&Path>,
+    catalog: &SkillCatalog,
     access_mode: AccessMode,
     mcp_connected: bool,
 ) -> String {
@@ -89,9 +89,7 @@ fn build_chat_system_prompt(
         prompt.push_str("\n\n");
         prompt.push_str(&memory);
     }
-    if let Some(skills) =
-        SkillCatalog::discover_for_paths(paths, shared_skills_dir).format_prompt_section(6000)
-    {
+    if let Some(skills) = catalog.format_prompt_section(6000) {
         prompt.push_str("\n\n");
         prompt.push_str(&skills);
     }
@@ -117,7 +115,16 @@ pub fn build_memory_skills_snapshot(
     paths: &AppPaths,
     shared_skills_dir: Option<&Path>,
 ) -> MemorySkillsSnapshot {
-    let skills = SkillCatalog::discover_for_paths(paths, shared_skills_dir)
+    let catalog = SkillCatalog::discover_for_paths(paths, shared_skills_dir);
+    memory_skills_view(paths, shared_skills_dir, &catalog)
+}
+
+fn memory_skills_view(
+    paths: &AppPaths,
+    shared_skills_dir: Option<&Path>,
+    catalog: &SkillCatalog,
+) -> MemorySkillsSnapshot {
+    let skills = catalog
         .visible_skills()
         .into_iter()
         .map(skill_item_from_entry)
@@ -166,6 +173,33 @@ pub fn build_memory_skills_snapshot(
         memory_path: paths.memory_index_path().display().to_string(),
         memory_dir: paths.memory_dir().display().to_string(),
         history,
+    }
+}
+
+type InputStamp = Option<(std::time::SystemTime, u64)>;
+
+/// Only the UI may reuse a previous discovery. Check input stamps on reuse.
+/// Limit the lifetime even if a filesystem preserves timestamps, a duplicate
+/// skill becomes visible, or a previously empty skill directory gains a file.
+struct CachedMemorySkills {
+    built: Instant,
+    inputs: Vec<(PathBuf, InputStamp)>,
+    catalog: SkillCatalog,
+    view: MemorySkillsSnapshot,
+}
+
+impl CachedMemorySkills {
+    fn stamp(path: &Path) -> InputStamp {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
+    fn current(&self) -> bool {
+        self.built.elapsed() < Duration::from_secs(2)
+            && self
+                .inputs
+                .iter()
+                .all(|(path, stamp)| Self::stamp(path) == *stamp)
     }
 }
 
@@ -679,6 +713,7 @@ struct RuntimeState {
 struct BackendInner {
     paths: AppPaths,
     shared_skills_dir: Option<PathBuf>,
+    memory_skills_cache: Mutex<Option<Arc<CachedMemorySkills>>>,
     store: Store,
     config_store: ConfigStore,
     credentials: Arc<dyn CredentialStore>,
@@ -804,6 +839,7 @@ impl Backend {
         let initial_service = Arc::new(McpService::new(empty_policy.clone()));
         let access_mode = Arc::new(RwLock::new(config.access_mode));
         let inner = Arc::new(BackendInner {
+            memory_skills_cache: Mutex::new(None),
             paths,
             shared_skills_dir,
             store,
@@ -863,8 +899,11 @@ impl Backend {
     /// Re-read `SOUL.md`, `MEMORY.md`, topics and skill directories from disk,
     /// broadcast a fresh snapshot, and return the rebuilt view-model.
     pub fn refresh_memory_skills(&self) -> MemorySkillsSnapshot {
-        self.inner.emit_snapshot();
-        build_memory_skills_snapshot(&self.inner.paths, self.inner.shared_skills_dir.as_deref())
+        self.inner.invalidate_memory_skills();
+        let snapshot = self.inner.snapshot();
+        let view = snapshot.memory_skills.clone();
+        self.inner.emit(BackendEvent::Snapshot(Box::new(snapshot)));
+        view
     }
 
     /// Append one long-term memory fact to `MEMORY.md` as the user.
@@ -872,6 +911,7 @@ impl Backend {
         let entry = MemoryStore::new(self.inner.paths.clone())
             .add_fact(fact, MemoryActor::User)
             .map_err(memory_error_text)?;
+        self.inner.invalidate_memory_skills();
         self.inner.emit_snapshot();
         let closed = if entry.removed.is_empty() {
             String::new()
@@ -889,6 +929,7 @@ impl Backend {
         let entry = MemoryStore::new(self.inner.paths.clone())
             .forget_fact(target, MemoryActor::User)
             .map_err(memory_error_text)?;
+        self.inner.invalidate_memory_skills();
         self.inner.emit_snapshot();
         Ok(format!(
             "已从 MEMORY.md 移除 {} 条记忆",
@@ -901,6 +942,7 @@ impl Backend {
         MemoryStore::new(self.inner.paths.clone())
             .undo_last_change()
             .map_err(memory_error_text)?;
+        self.inner.invalidate_memory_skills();
         self.inner.emit_snapshot();
         Ok("已撤销最近一次记忆修改".to_string())
     }
@@ -913,6 +955,7 @@ impl Backend {
             self.inner.shared_skills_dir.as_deref(),
             raw_path,
         )?;
+        self.inner.invalidate_memory_skills();
         self.inner.emit_snapshot();
         open_local_path_with_system(&target)
     }
@@ -1943,6 +1986,44 @@ fn duration_ms(duration: Duration) -> u64 {
 // ---------------------------------------------------------------------------
 
 impl BackendInner {
+    fn invalidate_memory_skills(&self) {
+        *lock(&self.memory_skills_cache) = None;
+    }
+
+    fn memory_skills(&self, dispatch: bool) -> Arc<CachedMemorySkills> {
+        let mut cache = lock(&self.memory_skills_cache);
+        if !dispatch && let Some(hit) = cache.as_ref().filter(|hit| hit.current()) {
+            return Arc::clone(hit);
+        }
+        let paths = &self.paths;
+        let shared = self.shared_skills_dir.as_deref();
+        let catalog = SkillCatalog::discover_for_paths(paths, shared);
+        let inputs = [
+            paths.memory_index_path(),
+            paths.memory_dir(),
+            paths.memory_history_path(),
+            paths.soul_path(),
+            paths.skills_dir(),
+        ]
+        .into_iter()
+        .chain(self.shared_skills_dir.clone())
+        .chain(catalog.skills.iter().map(|s| s.skill_file.clone()))
+        .map(|path| {
+            let stamp = CachedMemorySkills::stamp(&path);
+            (path, stamp)
+        })
+        .collect();
+        let view = memory_skills_view(paths, shared, &catalog);
+        let fresh = Arc::new(CachedMemorySkills {
+            built: Instant::now(),
+            inputs,
+            catalog,
+            view,
+        });
+        *cache = Some(Arc::clone(&fresh));
+        fresh
+    }
+
     fn emit(&self, event: BackendEvent) {
         let _ = self.event_tx.send(event);
     }
@@ -1988,8 +2069,7 @@ impl BackendInner {
         let current = active_session_id
             .as_deref()
             .and_then(|session_id| self.build_session_view(session_id));
-        let memory_skills =
-            build_memory_skills_snapshot(&self.paths, self.shared_skills_dir.as_deref());
+        let memory_skills = self.memory_skills(false).view.clone();
         StateSnapshot {
             active_session_id,
             sessions,
@@ -2508,7 +2588,11 @@ impl BackendInner {
     ) -> Result<(), String> {
         // Expand a leading `/skill-name [request]` only for the model request;
         // the persisted user message keeps the raw text.
-        let prompt = self.expand_skill_invocation(&prompt);
+        let assets = self.memory_skills(true);
+        let prompt = match parse_skill_invocation(&prompt, &assets.view.skills) {
+            Some((skill, request)) => format_skill_invocation_prompt(skill, request),
+            None => prompt,
+        };
         let now = run.created_at;
         let assistant = ChatMessage {
             id: format!("assistant-{}", run.id),
@@ -2527,7 +2611,7 @@ impl BackendInner {
             .upsert_run(&run)
             .map_err(|error| format!("保存运行状态失败：{error}"))?;
 
-        let adapter = match self.build_chat_adapter(config, api_key, session_id) {
+        let adapter = match self.build_chat_adapter(config, api_key, session_id, &assets.catalog) {
             Ok(adapter) => adapter,
             Err(error) => {
                 let message = format!("无法启动模型请求：{error}");
@@ -2676,22 +2760,12 @@ impl BackendInner {
         Ok(true)
     }
 
-    /// Turn a leading `/skill-name [request]` into the read-file directive sent
-    /// to the model. Runs at dispatch time so submit, queued dispatch, retry
-    /// and regenerate all see the latest skill roots.
-    fn expand_skill_invocation(&self, prompt: &str) -> String {
-        let snapshot = build_memory_skills_snapshot(&self.paths, self.shared_skills_dir.as_deref());
-        match parse_skill_invocation(prompt, &snapshot.skills) {
-            Some((skill, request)) => format_skill_invocation_prompt(skill, request),
-            None => prompt.to_string(),
-        }
-    }
-
     fn build_chat_adapter(
         self: &Arc<Self>,
         config: &AppConfig,
         api_key: &str,
         session_id: &str,
+        catalog: &SkillCatalog,
     ) -> Result<Arc<AgentAdapter>, String> {
         let (mcp_policy, service, mcp_connected) = {
             let runtime = lock(&self.runtime);
@@ -2710,7 +2784,7 @@ impl BackendInner {
         .with_timeout(MODEL_PROVIDER_TIMEOUT)
         .with_system_prompt(build_chat_system_prompt(
             &self.paths,
-            self.shared_skills_dir.as_deref(),
+            catalog,
             self.access_mode(),
             mcp_connected,
         ));
@@ -2883,6 +2957,7 @@ impl BackendInner {
                 snapshot_needed = true;
             }
             AppEventKind::ToolFinished { receipt } => {
+                self.invalidate_memory_skills();
                 if let Some(record) = self.coordinator.tool_call(&receipt.tool_call_id) {
                     let _ = self.store.upsert_tool_call(&record);
                 }
@@ -3438,6 +3513,46 @@ mod tests {
         )
         .expect("open backend");
         (dir, backend, rx)
+    }
+
+    #[tokio::test]
+    async fn memory_skills_cache_reuses_only_unchanged_ui_data() {
+        let (_dir, backend, mut rx) = open_test_backend();
+        let root = backend.paths().skills_dir().join("cache-check");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("SKILL.md");
+        std::fs::write(&file, "---\nname: cache-check\ndescription: old\n---").unwrap();
+        let first = backend.inner.memory_skills(false);
+        assert!(Arc::ptr_eq(&first, &backend.inner.memory_skills(false)));
+        std::fs::write(&file, "---\nname: cache-check\ndescription: changed\n---").unwrap();
+        let changed = backend.inner.memory_skills(false);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert!(
+            changed
+                .view
+                .skills
+                .iter()
+                .any(|s| s.description == "changed")
+        );
+        std::fs::write(backend.paths().soul_path(), "# Test soul").unwrap();
+        assert!(backend.snapshot().memory_skills.has_soul);
+        let current = backend.inner.memory_skills(false);
+        assert!(!Arc::ptr_eq(&current, &backend.inner.memory_skills(true)));
+        let refreshed = backend.refresh_memory_skills();
+        let BackendEvent::Snapshot(snapshot) = rx.try_recv().unwrap() else {
+            panic!("expected snapshot")
+        };
+        assert_eq!(snapshot.memory_skills, refreshed);
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_file(file).unwrap();
+        assert!(
+            !backend
+                .snapshot()
+                .memory_skills
+                .skills
+                .iter()
+                .any(|s| s.name == "cache-check")
+        );
     }
 
     fn ts_at(offset_secs: i64) -> DateTime<Utc> {

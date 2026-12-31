@@ -227,9 +227,13 @@ fn collect_plain_blocks(block: &Block, out: &mut Vec<String>) {
 /// Plain text of every selectable block, in the exact order the renderer
 /// assigns `block_index` values. Used for copying a drag selection.
 pub fn markdown_plain_blocks(content: &str) -> Vec<String> {
+    plain_blocks_from_ast(&parse_markdown(content))
+}
+
+pub(super) fn plain_blocks_from_ast(blocks: &[Block]) -> Vec<String> {
     let mut blocks_out = Vec::new();
-    for block in parse_markdown(content) {
-        collect_plain_blocks(&block, &mut blocks_out);
+    for block in blocks {
+        collect_plain_blocks(block, &mut blocks_out);
     }
     blocks_out
 }
@@ -902,7 +906,24 @@ pub fn render_markdown_blocks(
     selection: Option<&TextSelection>,
     copied_key: Option<&str>,
 ) -> AnyElement {
-    let blocks = parse_markdown(content);
+    render_parsed_blocks(
+        view,
+        message_id,
+        &parse_markdown(content),
+        wrap_width,
+        selection,
+        copied_key,
+    )
+}
+
+pub(super) fn render_parsed_blocks(
+    view: &Entity<MetisView>,
+    message_id: &str,
+    blocks: &[Block],
+    wrap_width: f32,
+    selection: Option<&TextSelection>,
+    copied_key: Option<&str>,
+) -> AnyElement {
     let mut ctx = RenderCtx {
         view,
         message_id,
@@ -910,7 +931,7 @@ pub fn render_markdown_blocks(
         copied_key,
         block_index: 0,
     };
-    let mut children = render_blocks(&mut ctx, &blocks, wrap_width.max(40.0), text_primary(), 0);
+    let mut children = render_blocks(&mut ctx, blocks, wrap_width.max(40.0), text_primary(), 0);
     if children.is_empty() {
         children.push(
             div()
@@ -942,6 +963,27 @@ mod tests {
                 _ => panic!("expected paragraph"),
             })
             .unwrap()
+    }
+
+    #[test]
+    fn cached_selection_indices_follow_streaming_markup_changes() {
+        let mut cache = crate::markdown::MarkdownCache::default();
+        let mut content = String::new();
+        for chunk in [
+            "首段 **中文",
+            "**。\n\n|甲|乙|\n",
+            "|---|---|\n|1|2|\n\n",
+            "> - 嵌套\n\n",
+            "```rust\nlet a=1;",
+            "\n```",
+        ] {
+            content.push_str(chunk);
+            let parsed = cache.blocks("assistant", &content);
+            assert_eq!(
+                plain_blocks_from_ast(&parsed),
+                markdown_plain_blocks(&content)
+            );
+        }
     }
 
     fn run_for_text<'a>(runs: &'a InlineRuns, text: &str) -> &'a TextRun {

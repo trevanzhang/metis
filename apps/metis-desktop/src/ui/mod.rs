@@ -68,6 +68,8 @@ use crate::state::{
     should_show_welcome, slash_menu_entries, truncate_single_line,
 };
 
+use crate::markdown::MarkdownCache;
+use crate::state::StreamRefresh;
 use fields::{
     FieldId, content_byte_for_display, display_byte_for_content, display_text, empty_form_fields,
 };
@@ -75,7 +77,7 @@ use input::{
     InputElement, InputLayout, InputState, build_field_layout, build_input_layout,
     byte_offset_for_mouse, input_text_width, utf8_from_utf16, utf16_from_utf8,
 };
-use markdown_view::{markdown_plain_blocks, render_markdown_blocks};
+use markdown_view::{plain_blocks_from_ast, render_parsed_blocks};
 use memory_skills::{ActionCallback, MemorySkillsAction};
 use theme::{
     MONO_FONT, OUTER_PADDING, ResolvedTheme, TOP_BAR_HEIGHT, UI_FONT, accent, accent_border,
@@ -305,6 +307,8 @@ pub struct MetisView {
     pending_switches: VecDeque<PendingSwitch>,
 
     messages: Vec<DisplayMessage>,
+    markdown_cache: MarkdownCache,
+    stream_refresh: StreamRefresh,
     fictional_sessions: Vec<ResumeSession>,
     resume_sessions: Vec<ResumeSession>,
     demo_state: DemoState,
@@ -407,6 +411,8 @@ impl MetisView {
             pending_steers: HashMap::new(),
             pending_switches: VecDeque::new(),
             messages: Vec::new(),
+            markdown_cache: MarkdownCache::default(),
+            stream_refresh: StreamRefresh::default(),
             fictional_sessions,
             resume_sessions: Vec::new(),
             demo_state: initial_demo,
@@ -916,6 +922,15 @@ impl MetisView {
         let previous = self.loaded_session_id.clone();
         let session_changed = previous.as_deref() != active.as_deref()
             || previous.as_deref() == Some("__uninitialized__");
+        if session_changed
+            || snapshot
+                .current
+                .as_ref()
+                .is_some_and(|s| s.messages.len() < self.messages.len())
+        {
+            self.markdown_cache.clear();
+            self.stream_refresh = StreamRefresh::default();
+        }
         // A first-turn submit creates the backend session behind the user's
         // back. Its snapshot belongs to the pending submit and must not reset
         // the composer or drop text typed after pressing Enter.
@@ -1122,20 +1137,18 @@ impl MetisView {
     }
 
     fn handle_app_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {
-        if self.demo_mode || event.session_id != self.session_id {
+        if self.demo_mode
+            || event.session_id != self.session_id
+            || self.active_run_id.as_deref() != Some(event.run_id.as_str())
+        {
             return;
         }
         if let AppEventKind::TextDelta { delta } = event.kind
-            && let Some(id) = self.active_assistant_id.clone()
+            && let Some(id) = self.active_assistant_id.as_deref()
+            && self
+                .stream_refresh
+                .chat_delta(&mut self.messages, id, &delta)
         {
-            let selection = self.selection.clone();
-            apply_stream_delta(&mut self.messages, &selection, &id, &delta);
-            if let Some(message) = self.messages.iter_mut().find(|m| m.id == id) {
-                message.streaming = true;
-            }
-            if self.reading.should_auto_scroll() {
-                self.scroll_handle.scroll_to_bottom();
-            }
             cx.notify();
         }
     }
@@ -1155,7 +1168,11 @@ impl MetisView {
             TranslationEvent::Delta { id, delta } => {
                 if self.translation.id == Some(id) {
                     self.translation.output.push_str(&delta);
+                    if self.stream_refresh.request() {
+                        cx.notify();
+                    }
                 }
+                return;
             }
             TranslationEvent::Finished {
                 id,
@@ -1363,6 +1380,7 @@ impl MetisView {
                 OperationKind::ClearHistory => match result {
                     Ok(()) => {
                         self.messages.clear();
+                        self.markdown_cache.clear();
                         self.message_actions.clear();
                         self.message_bounds.borrow_mut().clear();
                         self.queue = QueueModel::new();
@@ -1984,6 +2002,7 @@ impl MetisView {
         self.demo_state = state;
         self.resume_sessions = self.fictional_sessions.clone();
         self.messages.clear();
+        self.markdown_cache.clear();
         self.message_actions.clear();
         self.message_bounds.borrow_mut().clear();
         self.busy = false;
@@ -2130,6 +2149,7 @@ impl MetisView {
             self.session_title = None;
             self.is_new_session = true;
             self.messages.clear();
+            self.markdown_cache.clear();
             self.message_actions.clear();
             self.message_bounds.borrow_mut().clear();
             self.busy = false;
@@ -2177,6 +2197,7 @@ impl MetisView {
             self.session_title = Some(session.title.clone());
             self.is_new_session = false;
             self.messages = messages_for_session(&session.id);
+            self.markdown_cache.clear();
             self.message_actions.clear();
             self.message_bounds.borrow_mut().clear();
             self.busy = false;
@@ -2751,7 +2772,7 @@ impl MetisView {
         cx.notify();
     }
 
-    fn selected_message_text(&self) -> Option<String> {
+    fn selected_message_text(&mut self) -> Option<String> {
         let selection = self.selection.as_ref()?;
         let range = selection.range();
         if range.start >= range.end {
@@ -2761,7 +2782,8 @@ impl MetisView {
             .messages
             .iter()
             .find(|m| m.id == selection.message_id)?;
-        let blocks = markdown_plain_blocks(&message.content);
+        let blocks =
+            plain_blocks_from_ast(&self.markdown_cache.blocks(&message.id, &message.content));
         let block = blocks.get(selection.block_index)?;
         let start = crate::ui::text_layout::clamp_to_char_boundary(block, range.start);
         let end = crate::ui::text_layout::clamp_to_char_boundary(block, range.end).max(start);
@@ -3469,11 +3491,10 @@ impl MetisView {
         let view = cx.entity();
         let selection = self.selection.clone();
         let copied_key = self.copied_code_key.clone();
-        let messages = self.messages.clone();
         let now_local = Local::now();
         let now_instant = Instant::now();
         let mut rendered: Vec<AnyElement> = Vec::new();
-        for message in &messages {
+        for message in &self.messages {
             let group_name = SharedString::from(format!("msg-{}", message.id));
             let timestamp =
                 message_actions::format_message_timestamp(message.created_at, now_local);
@@ -3500,10 +3521,10 @@ impl MetisView {
                 }
                 MessageRole::User => {
                     let wrap = (conv_width * 0.84 - 28.0).max(80.0);
-                    let content = render_markdown_blocks(
+                    let content = render_parsed_blocks(
                         &view,
                         &message.id,
-                        &message.content,
+                        &self.markdown_cache.blocks(&message.id, &message.content),
                         wrap,
                         selection.as_ref(),
                         copied_key.as_deref(),
@@ -3590,10 +3611,10 @@ impl MetisView {
                         .items_start()
                         .gap(px(8.0))
                         .w_full()
-                        .child(render_markdown_blocks(
+                        .child(render_parsed_blocks(
                             &view,
                             &message.id,
-                            &message.content,
+                            &self.markdown_cache.blocks(&message.id, &message.content),
                             conv_width,
                             selection.as_ref(),
                             copied_key.as_deref(),
@@ -7463,6 +7484,7 @@ impl MetisView {
                 |this, _window, cx| {
                     if this.demo_mode {
                         this.messages.clear();
+                        this.markdown_cache.clear();
                         this.message_actions.clear();
                         this.message_bounds.borrow_mut().clear();
                         this.queue = QueueModel::new();
@@ -7811,6 +7833,9 @@ impl EntityInputHandler for MetisView {
 
 impl Render for MetisView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.stream_refresh.begin_render() && self.reading.should_auto_scroll() {
+            self.scroll_handle.scroll_to_bottom();
+        }
         theme::set_active_theme(self.resolved_theme);
         let viewport = window.viewport_size();
         let window_width = f32::from(viewport.width).max(1.0);

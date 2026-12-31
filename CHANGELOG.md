@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
 ### Added
 - Native Rust workspace (`metis-core`, `metis-agent`, `metis-desktop`) built on GPUI `0.2.2` and `yoagent 0.28.4`.
 - Frozen 4-primitive built-in toolset (`builtin__read_file`, `builtin__write_file`, `builtin__edit_file`, `builtin__shell`) with `Restricted` / `FullAccess` access modes, approval confirmation bar, and approval-wait timeout exclusion.

@@ -726,6 +726,7 @@ impl Backend {
             .ensure_directories()
             .map_err(|error| format!("创建 Metis 目录失败：{error}"))?;
         let _ = MemoryStore::new(paths.clone()).ensure_layout();
+        let _ = metis_core::ensure_starter_skills(&paths);
         let store = Store::open(paths.database_path())
             .map_err(|error| format!("打开 SQLite 数据库失败：{error}"))?;
         let config_store = ConfigStore::from_paths(&paths);

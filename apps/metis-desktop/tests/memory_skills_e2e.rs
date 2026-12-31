@@ -208,7 +208,12 @@ async fn snapshot_discovers_multi_root_skills_with_override_and_hidden_filter() 
         .iter()
         .map(|skill| skill.name.as_str())
         .collect();
-    assert_eq!(names, vec!["alpha", "beta"], "skills: {:?}", view.skills);
+    assert_eq!(
+        names,
+        vec!["alpha", "beta", "create-skill", "find-skills"],
+        "skills: {:?}",
+        view.skills
+    );
 
     let alpha = &view.skills[0];
     assert_eq!(alpha.source, SkillSourceKind::MetisHome);
@@ -219,6 +224,11 @@ async fn snapshot_discovers_multi_root_skills_with_override_and_hidden_filter() 
     let beta = &view.skills[1];
     assert_eq!(beta.source, SkillSourceKind::SharedAgents);
     assert_eq!(beta.skill_file, shared_beta.display().to_string());
+
+    let create_skill = &view.skills[2];
+    assert_eq!(create_skill.source, SkillSourceKind::MetisHome);
+    let find_skills = &view.skills[3];
+    assert_eq!(find_skills.source, SkillSourceKind::MetisHome);
 
     assert!(!view.skills.iter().any(|skill| skill.name == "gamma-hidden"));
     assert!(!view.skills.iter().any(|skill| skill.name == "dot-skill"));

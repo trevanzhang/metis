@@ -592,6 +592,27 @@ mod win32 {
         result.0 as isize > 32
     }
 
+    /// Open a local file or directory with the system default handler.
+    pub fn open_local_path(path: &std::path::Path) -> Result<(), String> {
+        let verb = HSTRING::from("open");
+        let target = HSTRING::from(path.to_string_lossy().as_ref());
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result.0 as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("无法打开路径：{}", path.display()))
+        }
+    }
+
     /// Milliseconds elapsed since this process was created (the portion of
     /// cold start spent in OS loader / runtime bootstrap before `main`).
     pub fn process_loading_ms() -> f64 {
@@ -624,9 +645,9 @@ mod win32 {
 pub use win32::{
     apply_dip_rect, capture_foreground_target, configure_floating_window, current_monitor,
     ensure_window_visible, foreground_monitor, get_window_rect_px, hide_window, hwnd_from_raw,
-    hwnd_from_window, is_window_visible, open_external_url, own_process_id, place_show_focus,
-    prepare_hidden_window, process_loading_ms, resolve_show_rect, restore_foreground,
-    should_hide_now, show_and_focus, snapshot_placement,
+    hwnd_from_window, is_window_visible, open_external_url, open_local_path, own_process_id,
+    place_show_focus, prepare_hidden_window, process_loading_ms, resolve_show_rect,
+    restore_foreground, should_hide_now, show_and_focus, snapshot_placement,
 };
 
 #[cfg(test)]

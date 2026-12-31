@@ -18,10 +18,11 @@ pub enum FieldId {
     McpToken,
     McpAllowedTools,
     TranslateInput,
+    MemoryFactInput,
 }
 
 impl FieldId {
-    pub const SETTINGS_FIELDS: [FieldId; 7] = [
+    pub const SETTINGS_FIELDS: [FieldId; 8] = [
         FieldId::ModelBaseUrl,
         FieldId::ModelName,
         FieldId::ModelApiKey,
@@ -29,9 +30,10 @@ impl FieldId {
         FieldId::McpEndpoint,
         FieldId::McpToken,
         FieldId::McpAllowedTools,
+        FieldId::MemoryFactInput,
     ];
 
-    pub const FORM_FIELDS: [FieldId; 8] = [
+    pub const FORM_FIELDS: [FieldId; 9] = [
         FieldId::ModelBaseUrl,
         FieldId::ModelName,
         FieldId::ModelApiKey,
@@ -40,6 +42,7 @@ impl FieldId {
         FieldId::McpToken,
         FieldId::McpAllowedTools,
         FieldId::TranslateInput,
+        FieldId::MemoryFactInput,
     ];
 
     pub fn is_masked(self) -> bool {
@@ -74,6 +77,9 @@ impl FieldId {
             FieldId::McpToken => "可选 Bearer Token（保存在 Windows 凭据管理器）",
             FieldId::McpAllowedTools => "web_search, web_fetch",
             FieldId::TranslateInput => "输入要翻译的文本（不进入主会话历史）",
+            FieldId::MemoryFactInput => {
+                "输入一条长期记忆，例如：回复保持简体中文，技术术语保留英文"
+            }
         }
     }
 
@@ -88,6 +94,7 @@ impl FieldId {
             FieldId::McpToken => "field-mcp-token",
             FieldId::McpAllowedTools => "field-mcp-allowed-tools",
             FieldId::TranslateInput => "field-translate-input",
+            FieldId::MemoryFactInput => "field-memory-fact-input",
         }
     }
 }

@@ -32,13 +32,11 @@ pub enum MemorySkillsAction {
 pub type ActionCallback = Arc<dyn Fn(MemorySkillsAction, &mut Window, &mut App) + 'static>;
 
 /// Whether any history entry can still be undone.
-#[allow(dead_code)]
 pub fn has_undoable_history(history: &[MemoryHistoryItem]) -> bool {
     history.iter().any(|item| item.undoable)
 }
 
 /// Compact one-line summary for a history entry: `time · actor · +N / -M`.
-#[allow(dead_code)]
 pub fn format_history_summary(item: &MemoryHistoryItem) -> String {
     let mut parts: Vec<String> = Vec::new();
     let time = item.time_label.trim();
@@ -55,7 +53,6 @@ pub fn format_history_summary(item: &MemoryHistoryItem) -> String {
 
 /// Per-source skill counts derived from the discovered skill list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct SkillSourceCounts {
     pub metis_home: usize,
     pub shared_agents: usize,
@@ -63,7 +60,6 @@ pub struct SkillSourceCounts {
 }
 
 /// Count discovered skills by their source directory.
-#[allow(dead_code)]
 pub fn skill_source_counts(skills: &[SkillMenuItem]) -> SkillSourceCounts {
     let mut counts = SkillSourceCounts::default();
     for skill in skills {
@@ -77,7 +73,6 @@ pub fn skill_source_counts(skills: &[SkillMenuItem]) -> SkillSourceCounts {
 }
 
 /// Render the full Memory & Skills panel: memory section followed by skills.
-#[allow(dead_code)]
 pub fn render_memory_skills_panel(
     snapshot: &MemorySkillsSnapshot,
     add_fact_input: AnyElement,
@@ -167,7 +162,7 @@ fn count_badge(label: String) -> AnyElement {
         .into_any_element()
 }
 
-fn source_badge(source: SkillSourceKind) -> AnyElement {
+pub(crate) fn source_badge(source: SkillSourceKind) -> AnyElement {
     let (bg, border, text) = match source {
         SkillSourceKind::MetisHome => (accent_soft(), accent_border(), accent()),
         SkillSourceKind::SharedAgents => (surface(), divider(), text_secondary()),

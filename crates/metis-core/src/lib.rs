@@ -12,6 +12,7 @@ pub mod queue;
 pub mod run;
 pub mod session;
 pub mod skills;
+pub mod starter_skills;
 pub mod store;
 
 pub use command::*;
@@ -24,4 +25,5 @@ pub use queue::*;
 pub use run::*;
 pub use session::*;
 pub use skills::*;
+pub use starter_skills::*;
 pub use store::*;

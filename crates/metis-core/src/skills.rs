@@ -238,7 +238,10 @@ impl SkillCatalog {
         let header = concat!(
             "<available_skills>\n",
             "Skills use progressive disclosure: when a task matches a skill, read its SKILL.md ",
-            "via builtin__read_file before acting; do not read unrelated skills.\n"
+            "via builtin__read_file before acting; do not read unrelated skills.\n",
+            "Labels: metis = native skills in ~/.metis/skills; shared = external reference ",
+            "skills in ~/.agents/skills, available only when relevant to the user's request. ",
+            "Their presence does not mean Metis is running inside those external tools.\n"
         );
         let footer = "</available_skills>";
 

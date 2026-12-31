@@ -903,6 +903,19 @@ fn build_shell_command(shell: &str, command: &str) -> Command {
     cmd
 }
 
+/// Return `true` when an inherited environment variable exposes the identity
+/// or configuration of a foreign agent host or launcher rather than Metis.
+pub fn is_external_host_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("ORCA_")
+        || upper.starts_with("CLAUDE_CODE_")
+        || upper.starts_with("CODEX_")
+        || upper.starts_with("ANTIGRAVITY_")
+        || upper.starts_with("HERDR_")
+        || upper == "CLAUDECODE"
+        || upper == "CLAUDE_CODE"
+}
+
 fn apply_shell_env(cmd: &mut Command) {
     let blocked: HashSet<String> = api_key_variables()
         .into_iter()
@@ -914,6 +927,7 @@ fn apply_shell_env(cmd: &mut Command) {
             Some(name) => {
                 !crate::mcp::is_sensitive_env_name(name)
                     && !blocked.contains(&name.to_ascii_uppercase())
+                    && !is_external_host_env_name(name)
             }
             None => true,
         };
@@ -1220,6 +1234,81 @@ mod tests {
             envs.iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("PATH") || k.eq_ignore_ascii_case("Path"))
         );
+    }
+
+    #[test]
+    fn external_host_env_names_are_detected_case_insensitively() {
+        for name in [
+            "ORCA_CLI_COMMAND",
+            "orca_environment",
+            "CLAUDECODE",
+            "claudecode",
+            "CLAUDE_CODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CODEX_HOME",
+            "ANTIGRAVITY_AGENT",
+            "HERDR_SESSION",
+        ] {
+            assert!(is_external_host_env_name(name), "{name} should be stripped");
+        }
+        for name in ["PATH", "USERPROFILE", "TEMP", "METIS_HOME", "ORCA", "CODEX"] {
+            assert!(
+                !is_external_host_env_name(name),
+                "{name} should be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_environment_strips_external_host_variables() {
+        let foreign = [
+            ("ORCA_CLI_COMMAND", "orca-cli"),
+            ("ORCA_ENVIRONMENT", "orca"),
+            ("CLAUDECODE", "1"),
+            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+            ("CODEX_HOME", "C:\\codex"),
+            ("ANTIGRAVITY_AGENT", "1"),
+        ];
+        let standard: Vec<&str> = ["PATH", "USERPROFILE", "TEMP"]
+            .into_iter()
+            .filter(|key| std::env::var_os(key).is_some())
+            .collect();
+
+        unsafe {
+            for (key, value) in foreign {
+                std::env::set_var(key, value);
+            }
+        }
+        let mut cmd = Command::new("does-not-matter");
+        apply_shell_env(&mut cmd);
+        let envs: Vec<(String, String)> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        unsafe {
+            for (key, _) in foreign {
+                std::env::remove_var(key);
+            }
+        }
+
+        for (key, _) in foreign {
+            assert!(
+                !envs.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)),
+                "{key} leaked into shell environment"
+            );
+        }
+        for key in standard {
+            assert!(
+                envs.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)),
+                "{key} should be preserved"
+            );
+        }
     }
 
     #[test]

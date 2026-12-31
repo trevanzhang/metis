@@ -1,6 +1,8 @@
 # Metis
 
-> Minimal harness. Practical wisdom. / 以简驭繁，随势而变。
+> 以简驭繁  随势而变
+>
+> *Minimal harness   Practical wisdom*
 
 **Metis（墨提斯 / Μῆτις）** —— 寓意实践智慧与灵活应变。一款践行极简主义的原生桌面端 Agent 工具，使用 Rust + GPUI + yoagent 构建。
 

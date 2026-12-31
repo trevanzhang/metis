@@ -3489,7 +3489,7 @@ impl MetisView {
             .line_height(px(34.0))
             .font_family(SLOGAN_ZH_FONT)
             .text_color(text_primary())
-            .child("以简驭繁，随势而变。");
+            .child("以简驭繁  随势而变");
         let en_slogan = div()
             .mt(px(8.0))
             .text_size(px(13.0))
@@ -3497,7 +3497,7 @@ impl MetisView {
             .font_family(SLOGAN_EN_FONT)
             .italic()
             .text_color(text_muted())
-            .child("Minimal harness. Practical wisdom.");
+            .child("Minimal harness   Practical wisdom");
 
         div()
             .relative()

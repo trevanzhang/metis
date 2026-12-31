@@ -1,4 +1,4 @@
-# Metis
+# Metis · *a freehand agent*
 
 > 以简驭繁  随心而动
 >

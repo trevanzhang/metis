@@ -425,10 +425,18 @@ pub const MEMORY_SKILL_COMMANDS: [LocalCommandSpec; 2] = [
     },
     LocalCommandSpec {
         name: "/skills",
-        usage: "/skills",
-        description: "查看已发现的技能目录",
+        usage: "/skills 关键词",
+        description: "查看并搜索可用公共技能（~/.agents/skills）",
     },
 ];
+
+/// Action row appended to the `/skills ` public skill browser to open the
+/// 「记忆与技能」 settings page.
+pub const SKILLS_SETTINGS_COMMAND: LocalCommandSpec = LocalCommandSpec {
+    name: "/skills-settings",
+    usage: "设置",
+    description: "打开「记忆与技能」设置页管理目录",
+};
 
 /// A row in the unified slash menu: built-in command, matching session or skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -436,16 +444,20 @@ pub enum SlashMenuEntry {
     Command(LocalCommandSpec),
     Session(ResumeSession),
     Skill(SkillMenuItem),
+    OpenSkillsSettings,
 }
 
 /// Filter built-in commands, `/resume` sessions and discovered skills for the
 /// current composer draft.
 ///
 /// Ordering:
-/// - bare `/` lists built-in commands first, then every discovered skill
+/// - bare `/` lists built-in commands first, then every `~/.metis/skills`
+///   skill; public `~/.agents/skills` entries stay out of the top-level menu
 /// - `/resume ...` keeps the classic `command_menu_entries` behavior
-/// - other drafts list prefix-matching commands, then skills whose name starts
-///   with the typed token, then skills whose description contains it
+/// - `/skills ` and `/skills <query>` browse public skills (non-`MetisHome`)
+///   and always end with the settings shortcut
+/// - other drafts list prefix-matching commands, then `MetisHome` skills whose
+///   name starts with the typed token, then ones whose description contains it
 pub fn slash_menu_entries(
     input: &str,
     sessions: &[ResumeSession],
@@ -463,6 +475,13 @@ pub fn slash_menu_entries(
             })
             .collect();
     }
+    if is_skills_command_input(input) {
+        return public_skills_browser_entries(input, skills);
+    }
+    let home_skills: Vec<&SkillMenuItem> = skills
+        .iter()
+        .filter(|skill| skill.source == SkillSourceKind::MetisHome)
+        .collect();
     let trimmed = input.trim();
     if trimmed == "/" {
         let mut entries: Vec<SlashMenuEntry> = LOCAL_COMMANDS
@@ -471,7 +490,7 @@ pub fn slash_menu_entries(
             .copied()
             .map(SlashMenuEntry::Command)
             .collect();
-        entries.extend(skills.iter().cloned().map(SlashMenuEntry::Skill));
+        entries.extend(home_skills.into_iter().cloned().map(SlashMenuEntry::Skill));
         return entries;
     }
     let remainder = input[1..].trim_start();
@@ -489,18 +508,18 @@ pub fn slash_menu_entries(
         }
     }
     let mut name_matched: BTreeSet<&str> = BTreeSet::new();
-    for skill in skills {
+    for skill in &home_skills {
         if skill.name.to_lowercase().starts_with(&typed) {
             name_matched.insert(skill.name.as_str());
-            entries.push(SlashMenuEntry::Skill(skill.clone()));
+            entries.push(SlashMenuEntry::Skill((*skill).clone()));
         }
     }
-    for skill in skills {
+    for skill in &home_skills {
         if name_matched.contains(skill.name.as_str()) {
             continue;
         }
         if skill.description.to_lowercase().contains(&typed) {
-            entries.push(SlashMenuEntry::Skill(skill.clone()));
+            entries.push(SlashMenuEntry::Skill((*skill).clone()));
         }
     }
     entries
@@ -513,10 +532,60 @@ fn is_resume_command_input(input: &str) -> bool {
     rest.chars().next().is_none_or(char::is_whitespace)
 }
 
+fn is_skills_command_input(input: &str) -> bool {
+    let Some(rest) = input.strip_prefix("/skills") else {
+        return false;
+    };
+    rest.chars().next().is_some_and(char::is_whitespace)
+}
+
+/// Public skills offered inside `/skills <query>`: everything that does not
+/// live in `~/.metis/skills`, ranked by name prefix, name substring and
+/// description substring (all case-insensitive), followed by the settings row.
+fn public_skills_browser_entries(input: &str, skills: &[SkillMenuItem]) -> Vec<SlashMenuEntry> {
+    let query = input
+        .strip_prefix("/skills")
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let public: Vec<&SkillMenuItem> = skills
+        .iter()
+        .filter(|skill| skill.source != SkillSourceKind::MetisHome)
+        .collect();
+    let mut entries: Vec<SlashMenuEntry> = Vec::new();
+    if query.is_empty() {
+        entries.extend(public.into_iter().cloned().map(SlashMenuEntry::Skill));
+    } else {
+        let mut ranked: Vec<(u8, usize, &SkillMenuItem)> = Vec::new();
+        for (index, skill) in public.iter().enumerate() {
+            let name = skill.name.to_lowercase();
+            let rank = if name.starts_with(&query) {
+                0
+            } else if name.contains(&query) {
+                1
+            } else if skill.description.to_lowercase().contains(&query) {
+                2
+            } else {
+                continue;
+            };
+            ranked.push((rank, index, skill));
+        }
+        ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+        entries.extend(
+            ranked
+                .into_iter()
+                .map(|(_, _, skill)| SlashMenuEntry::Skill((*skill).clone())),
+        );
+    }
+    entries.push(SlashMenuEntry::OpenSkillsSettings);
+    entries
+}
+
 /// Recognize a `/skill-name [request]` invocation at the start of the input.
 ///
 /// Built-in command names always win over a skill with the same name, `//`
-/// escapes the slash, and mid-sentence slashes never trigger.
+/// escapes the slash, and mid-sentence slashes never trigger. Both Metis-home
+/// and public (`~/.agents/skills`) skills are recognized.
 pub fn parse_skill_invocation<'a>(
     input: &'a str,
     skills: &'a [SkillMenuItem],
@@ -537,7 +606,11 @@ pub fn parse_skill_invocation<'a>(
     let builtin_conflict = LOCAL_COMMANDS
         .iter()
         .chain(MEMORY_SKILL_COMMANDS.iter())
-        .any(|spec| spec.name.trim_start_matches('/').to_lowercase() == lower);
+        .any(|spec| spec.name.trim_start_matches('/').to_lowercase() == lower)
+        || SKILLS_SETTINGS_COMMAND
+            .name
+            .trim_start_matches('/')
+            .eq_ignore_ascii_case(&lower);
     if builtin_conflict {
         return None;
     }
@@ -1486,22 +1559,36 @@ mod tests {
         assert_eq!(MEMORY_SKILL_COMMANDS[0].name, "/memory");
         assert_eq!(MEMORY_SKILL_COMMANDS[0].description, "查看与管理长期记忆");
         assert_eq!(MEMORY_SKILL_COMMANDS[1].name, "/skills");
-        assert_eq!(MEMORY_SKILL_COMMANDS[1].description, "查看已发现的技能目录");
+        assert_eq!(MEMORY_SKILL_COMMANDS[1].usage, "/skills 关键词");
+        assert_eq!(
+            MEMORY_SKILL_COMMANDS[1].description,
+            "查看并搜索可用公共技能（~/.agents/skills）"
+        );
+        assert_eq!(SKILLS_SETTINGS_COMMAND.name, "/skills-settings");
+        assert_eq!(SKILLS_SETTINGS_COMMAND.usage, "设置");
+        assert_eq!(
+            SKILLS_SETTINGS_COMMAND.description,
+            "打开「记忆与技能」设置页管理目录"
+        );
     }
 
     #[test]
-    fn slash_menu_bare_slash_lists_builtin_commands_then_all_skills() {
+    fn slash_menu_bare_slash_lists_builtin_commands_then_metis_skills_only() {
         let sessions = fictional_resume_sessions();
         let skills = sample_skills();
         let entries = slash_menu_entries("/", &sessions, &skills);
-        assert_eq!(entries.len(), 4 + skills.len());
+        assert_eq!(entries.len(), 4 + 1);
         assert!(matches!(&entries[0], SlashMenuEntry::Command(c) if c.name == "/new"));
         assert!(matches!(&entries[1], SlashMenuEntry::Command(c) if c.name == "/resume"));
         assert!(matches!(&entries[2], SlashMenuEntry::Command(c) if c.name == "/memory"));
         assert!(matches!(&entries[3], SlashMenuEntry::Command(c) if c.name == "/skills"));
         assert!(matches!(&entries[4], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
-        assert!(matches!(&entries[5], SlashMenuEntry::Skill(s) if s.name == "docx"));
-        assert!(matches!(&entries[6], SlashMenuEntry::Skill(s) if s.name == "resume-helper"));
+        // Public ~/.agents/skills and custom skills must never leak into `/`.
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !matches!(entry, SlashMenuEntry::Skill(s) if s.name != "pdf-tools"))
+        );
         // Bare slash with trailing whitespace behaves the same.
         assert_eq!(slash_menu_entries("/  ", &sessions, &skills), entries);
     }
@@ -1529,35 +1616,140 @@ mod tests {
     }
 
     #[test]
-    fn slash_menu_orders_name_prefix_before_description_matches() {
+    fn slash_menu_prefix_filter_excludes_public_and_custom_skills() {
         let sessions = fictional_resume_sessions();
         let skills = sample_skills();
 
-        let entries = slash_menu_entries("/pdf", &sessions, &skills);
-        assert_eq!(entries.len(), 2);
-        assert!(matches!(&entries[0], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
-        assert!(matches!(&entries[1], SlashMenuEntry::Skill(s) if s.name == "docx"));
+        // "docx" is SharedAgents and "resume-helper" is Custom: neither may
+        // appear in the top-level slash menu.
+        assert!(slash_menu_entries("/docx", &sessions, &skills).is_empty());
+        assert!(slash_menu_entries("/resume-helper", &sessions, &skills).is_empty());
 
-        // The exact name match is not duplicated by the description pass.
-        let exact = slash_menu_entries("/docx", &sessions, &skills);
+        // A Metis-home skill still matches by name prefix and description.
+        let exact = slash_menu_entries("/pdf-tools", &sessions, &skills);
         assert_eq!(exact.len(), 1);
-        assert!(matches!(&exact[0], SlashMenuEntry::Skill(s) if s.name == "docx"));
+        assert!(matches!(&exact[0], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
 
-        // Description matching is case-insensitive.
         let upper = slash_menu_entries("/TABLES", &sessions, &skills);
         assert_eq!(upper.len(), 1);
         assert!(matches!(&upper[0], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
 
-        // Name matching is case-insensitive too.
         let mixed = slash_menu_entries("/PDF-T", &sessions, &skills);
         assert_eq!(mixed.len(), 1);
         assert!(matches!(&mixed[0], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
     }
 
     #[test]
-    fn slash_menu_resume_keeps_command_menu_behavior() {
+    fn slash_menu_orders_name_prefix_before_description_matches() {
+        let sessions = fictional_resume_sessions();
+        let skills = vec![
+            SkillMenuItem {
+                name: "alpha".into(),
+                description: "contains PDF converter".into(),
+                source: SkillSourceKind::MetisHome,
+                skill_file: "/home/.metis/skills/alpha/SKILL.md".into(),
+            },
+            SkillMenuItem {
+                name: "pdf-tools".into(),
+                description: "name prefix".into(),
+                source: SkillSourceKind::MetisHome,
+                skill_file: "/home/.metis/skills/pdf-tools/SKILL.md".into(),
+            },
+        ];
+
+        let entries = slash_menu_entries("/pdf", &sessions, &skills);
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(&entries[0], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
+        assert!(matches!(&entries[1], SlashMenuEntry::Skill(s) if s.name == "alpha"));
+
+        // The exact name match is not duplicated by the description pass.
+        let exact = slash_menu_entries("/pdf-tools", &sessions, &skills);
+        assert_eq!(exact.len(), 1);
+        assert!(matches!(&exact[0], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
+    }
+
+    #[test]
+    fn slash_menu_skills_browser_lists_public_skills_then_settings() {
         let sessions = fictional_resume_sessions();
         let skills = sample_skills();
+
+        // Empty query lists every non-MetisHome skill, then the settings row.
+        let all = slash_menu_entries("/skills ", &sessions, &skills);
+        assert_eq!(all.len(), 3);
+        assert!(matches!(&all[0], SlashMenuEntry::Skill(s) if s.name == "docx"));
+        assert!(matches!(&all[1], SlashMenuEntry::Skill(s) if s.name == "resume-helper"));
+        assert!(matches!(&all[2], SlashMenuEntry::OpenSkillsSettings));
+
+        // Name prefix match.
+        let by_name = slash_menu_entries("/skills docx", &sessions, &skills);
+        assert_eq!(by_name.len(), 2);
+        assert!(matches!(&by_name[0], SlashMenuEntry::Skill(s) if s.name == "docx"));
+        assert!(matches!(&by_name[1], SlashMenuEntry::OpenSkillsSettings));
+
+        // Description match, case-insensitive.
+        let by_description = slash_menu_entries("/skills POLISH", &sessions, &skills);
+        assert_eq!(by_description.len(), 2);
+        assert!(
+            matches!(&by_description[0], SlashMenuEntry::Skill(s) if s.name == "resume-helper")
+        );
+        assert!(matches!(
+            &by_description[1],
+            SlashMenuEntry::OpenSkillsSettings
+        ));
+
+        // Even with no matches the settings row keeps Settings reachable.
+        let no_match = slash_menu_entries("/skills 不存在", &sessions, &skills);
+        assert_eq!(no_match.len(), 1);
+        assert!(matches!(&no_match[0], SlashMenuEntry::OpenSkillsSettings));
+
+        // Metis-home skills never appear inside the public browser either.
+        let pdf = slash_menu_entries("/skills pdf-tools", &sessions, &skills);
+        assert_eq!(pdf.len(), 1);
+        assert!(matches!(&pdf[0], SlashMenuEntry::OpenSkillsSettings));
+    }
+
+    #[test]
+    fn slash_menu_skills_query_orders_prefix_substring_then_description() {
+        let sessions = fictional_resume_sessions();
+        let skills = vec![
+            SkillMenuItem {
+                name: "other".into(),
+                description: "handles PDF export".into(),
+                source: SkillSourceKind::SharedAgents,
+                skill_file: "/home/.agents/skills/other/SKILL.md".into(),
+            },
+            SkillMenuItem {
+                name: "my-pdf".into(),
+                description: "substring match".into(),
+                source: SkillSourceKind::SharedAgents,
+                skill_file: "/home/.agents/skills/my-pdf/SKILL.md".into(),
+            },
+            SkillMenuItem {
+                name: "pdf-tools".into(),
+                description: "prefix match".into(),
+                source: SkillSourceKind::SharedAgents,
+                skill_file: "/home/.agents/skills/pdf-tools/SKILL.md".into(),
+            },
+        ];
+
+        let entries = slash_menu_entries("/skills pdf", &sessions, &skills);
+        assert_eq!(entries.len(), 4);
+        assert!(matches!(&entries[0], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
+        assert!(matches!(&entries[1], SlashMenuEntry::Skill(s) if s.name == "my-pdf"));
+        assert!(matches!(&entries[2], SlashMenuEntry::Skill(s) if s.name == "other"));
+        assert!(matches!(&entries[3], SlashMenuEntry::OpenSkillsSettings));
+    }
+
+    #[test]
+    fn slash_menu_resume_keeps_command_menu_behavior() {
+        let sessions = fictional_resume_sessions();
+        let mut skills = sample_skills();
+        skills.push(SkillMenuItem {
+            name: "resume-helper".into(),
+            description: "Polish a resume (Metis home)".into(),
+            source: SkillSourceKind::MetisHome,
+            skill_file: "/home/.metis/skills/resume-helper/SKILL.md".into(),
+        });
 
         let all = slash_menu_entries("/resume", &sessions, &skills);
         assert_eq!(all.len(), 1 + sessions.len());
@@ -1574,7 +1766,7 @@ mod tests {
 
         assert!(slash_menu_entries("/resume 不存在", &sessions, &skills).is_empty());
 
-        // A skill whose name merely starts with "resume" still completes normally.
+        // A Metis-home skill whose name merely starts with "resume" still completes.
         let skill_entry = slash_menu_entries("/resume-helper", &sessions, &skills);
         assert_eq!(skill_entry.len(), 1);
         assert!(matches!(&skill_entry[0], SlashMenuEntry::Skill(s) if s.name == "resume-helper"));
@@ -1595,6 +1787,21 @@ mod tests {
         let (skill, rest) = parse_skill_invocation("/Docx 合并  两个文档 \n", &skills).unwrap();
         assert_eq!(skill.name, "docx");
         assert_eq!(rest, "合并  两个文档");
+        assert_eq!(skill.source, SkillSourceKind::SharedAgents);
+    }
+
+    #[test]
+    fn parse_skill_invocation_accepts_metis_home_and_public_skills() {
+        let skills = sample_skills();
+        for (input, expected) in [
+            ("/pdf-tools", "pdf-tools"),
+            ("/docx", "docx"),
+            ("/resume-helper", "resume-helper"),
+        ] {
+            let (skill, rest) = parse_skill_invocation(input, &skills).expect("recognized");
+            assert_eq!(skill.name, expected);
+            assert_eq!(rest, "");
+        }
     }
 
     #[test]
@@ -1618,6 +1825,7 @@ mod tests {
         assert!(parse_skill_invocation("/resume", &skills).is_none());
         assert!(parse_skill_invocation("/memory list", &skills).is_none());
         assert!(parse_skill_invocation("/skills", &skills).is_none());
+        assert!(parse_skill_invocation("/skills-settings", &skills).is_none());
         assert!(parse_skill_invocation("/unknown args", &skills).is_none());
         assert!(parse_skill_invocation("hello /pdf-tools", &skills).is_none());
         assert!(parse_skill_invocation("//pdf-tools", &skills).is_none());

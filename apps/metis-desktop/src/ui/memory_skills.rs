@@ -73,7 +73,8 @@ pub fn skill_source_counts(skills: &[SkillMenuItem]) -> SkillSourceCounts {
     counts
 }
 
-/// Render the full Memory & Skills panel: memory section followed by skills.
+/// Render the full Memory & Skills panel: memory section followed by the
+/// Metis-home and public skill subsections.
 pub fn render_memory_skills_panel(
     snapshot: &MemorySkillsSnapshot,
     add_fact_input: AnyElement,
@@ -497,12 +498,30 @@ fn render_memory_section(
         .into_any_element()
 }
 
-fn render_skills_section(
-    snapshot: &MemorySkillsSnapshot,
+/// Split discovered skills into the two Settings subsections:
+/// `(~/.metis/skills, public ~/.agents/skills and custom roots)`.
+pub fn partition_skills(skills: &[SkillMenuItem]) -> (Vec<&SkillMenuItem>, Vec<&SkillMenuItem>) {
+    let mut metis_home = Vec::new();
+    let mut public = Vec::new();
+    for skill in skills {
+        if skill.source == SkillSourceKind::MetisHome {
+            metis_home.push(skill);
+        } else {
+            public.push(skill);
+        }
+    }
+    (metis_home, public)
+}
+
+fn render_skill_group(
+    title: &'static str,
+    subtitle: &'static str,
+    skills: &[&SkillMenuItem],
+    empty_hint: &'static str,
+    id_prefix: &'static str,
+    open_button: Option<(String, &'static str, String)>,
     on_action: &ActionCallback,
 ) -> AnyElement {
-    let mut children: Vec<AnyElement> = Vec::new();
-
     let mut header = div()
         .flex()
         .flex_row()
@@ -510,55 +529,58 @@ fn render_skills_section(
         .flex_wrap()
         .gap(px(6.0))
         .w_full()
-        .mb(px(4.0))
-        .child(section_title("技能 · Skills"))
-        .child(count_badge(format!("{} 个", snapshot.skills.len())))
-        .child(panel_button(
-            "skills-open-metis".to_string(),
-            "~/.metis/skills",
-            ButtonTone::Normal,
-            on_action,
-            MemorySkillsAction::OpenPath(snapshot.metis_skills_dir.clone()),
-        ));
-    if let Some(shared) = snapshot
-        .shared_skills_dir
-        .as_ref()
-        .filter(|path| !path.trim().is_empty())
-    {
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_family(UI_FONT)
+                .text_color(text_primary())
+                .child(title),
+        )
+        .child(count_badge(format!("{} 个", skills.len())));
+    if let Some((id, label, path)) = open_button {
         header = header.child(panel_button(
-            "skills-open-shared".to_string(),
-            "~/.agents/skills",
+            id,
+            label,
             ButtonTone::Normal,
             on_action,
-            MemorySkillsAction::OpenPath(shared.clone()),
+            MemorySkillsAction::OpenPath(path),
         ));
     }
-    children.push(header.into_any_element());
-
-    if snapshot.skills.is_empty() {
-        children.push(
+    let header_block = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .w_full()
+        .child(header)
+        .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .w_full()
-                .px(px(14.0))
-                .py(px(12.0))
-                .rounded(px(12.0))
-                .bg(surface())
-                .border_1()
-                .border_color(border())
-                .text_size(px(11.5))
+                .flex_none()
+                .text_size(px(11.0))
                 .font_family(UI_FONT)
                 .text_color(text_muted())
-                .child("尚未发现技能。")
-                .child("将包含 SKILL.md 的技能目录放入 ~/.metis/skills 或 ~/.agents/skills 后点击刷新。")
-                .into_any_element(),
+                .child(subtitle),
         );
+
+    let body = if skills.is_empty() {
+        div()
+            .w_full()
+            .px(px(14.0))
+            .py(px(12.0))
+            .rounded(px(12.0))
+            .bg(surface())
+            .border_1()
+            .border_color(border())
+            .text_size(px(11.5))
+            .font_family(UI_FONT)
+            .text_color(text_muted())
+            .child(empty_hint)
+            .into_any_element()
     } else {
-        let total = snapshot.skills.len();
+        let total = skills.len();
         let mut rows: Vec<AnyElement> = Vec::with_capacity(total);
-        for (index, skill) in snapshot.skills.iter().enumerate() {
+        for (index, skill) in skills.iter().enumerate() {
             let description = truncate_single_line(&skill.description, 96);
             let description = if description.is_empty() {
                 "暂无描述".to_string()
@@ -593,7 +615,7 @@ fn render_skills_section(
                         .child(description),
                 )
                 .child(panel_button(
-                    format!("skill-use-{index}"),
+                    format!("skill-use-{id_prefix}-{index}"),
                     "使用",
                     ButtonTone::Accent,
                     on_action,
@@ -604,13 +626,87 @@ fn render_skills_section(
             }
             rows.push(row.into_any_element());
         }
-        children.push(group_card(rows));
+        group_card(rows)
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w_full()
+        .child(header_block)
+        .child(body)
+        .into_any_element()
+}
+
+fn render_skills_section(
+    snapshot: &MemorySkillsSnapshot,
+    on_action: &ActionCallback,
+) -> AnyElement {
+    let (metis_skills, public_skills) = partition_skills(&snapshot.skills);
+
+    let mut children: Vec<AnyElement> = Vec::new();
+    children.push(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.0))
+            .w_full()
+            .mb(px(2.0))
+            .child(section_title("技能 · Skills"))
+            .child(count_badge(format!("{} 个", snapshot.skills.len())))
+            .into_any_element(),
+    );
+
+    children.push(render_skill_group(
+        "Metis 专属技能",
+        "~/.metis/skills · 直接出现在 / 斜杠菜单中",
+        &metis_skills,
+        "尚未发现 Metis 专属技能。将包含 SKILL.md 的目录放入 ~/.metis/skills 后点击刷新。",
+        "metis",
+        Some((
+            "skills-open-metis".to_string(),
+            "~/.metis/skills",
+            snapshot.metis_skills_dir.clone(),
+        )),
+        on_action,
+    ));
+
+    match snapshot
+        .shared_skills_dir
+        .as_ref()
+        .filter(|path| !path.trim().is_empty())
+    {
+        Some(shared) => children.push(render_skill_group(
+            "公共技能库",
+            "~/.agents/skills · 按需调用，不占用 / 菜单，可在 /skills 中浏览与搜索",
+            &public_skills,
+            "尚未发现公共技能。将包含 SKILL.md 的目录放入 ~/.agents/skills 后点击刷新。",
+            "public",
+            Some((
+                "skills-open-shared".to_string(),
+                "~/.agents/skills",
+                shared.clone(),
+            )),
+            on_action,
+        )),
+        None => children.push(render_skill_group(
+            "公共技能库",
+            "未配置公共技能目录（~/.agents/skills）",
+            &public_skills,
+            "未找到公共技能目录。配置 ~/.agents/skills 后点击刷新即可按需使用公共技能。",
+            "public",
+            None,
+            on_action,
+        )),
     }
 
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .w_full()
         .children(children)
         .into_any_element()
@@ -672,6 +768,23 @@ mod tests {
 
         let only_time = history("h3", "昨天 09:30", "", &["x"], &[], false);
         assert_eq!(format_history_summary(&only_time), "昨天 09:30 · +1 / -0");
+    }
+
+    #[test]
+    fn partition_skills_splits_metis_home_from_public() {
+        let skills = vec![
+            skill("metis-a", SkillSourceKind::MetisHome),
+            skill("shared-b", SkillSourceKind::SharedAgents),
+            skill("metis-c", SkillSourceKind::MetisHome),
+            skill("custom-d", SkillSourceKind::Custom),
+        ];
+        let (metis_home, public) = partition_skills(&skills);
+        let metis_names: Vec<&str> = metis_home.iter().map(|s| s.name.as_str()).collect();
+        let public_names: Vec<&str> = public.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(metis_names, vec!["metis-a", "metis-c"]);
+        assert_eq!(public_names, vec!["shared-b", "custom-d"]);
+        assert!(partition_skills(&[]).0.is_empty());
+        assert!(partition_skills(&[]).1.is_empty());
     }
 
     #[test]

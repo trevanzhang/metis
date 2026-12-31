@@ -55,6 +55,7 @@ const SOUL_TEMPLATE: &str = "# Soul\n\n## How I work\n\n## Never\n";
 fn build_chat_system_prompt(
     paths: &AppPaths,
     shared_skills_dir: Option<&Path>,
+    access_mode: AccessMode,
     mcp_connected: bool,
 ) -> String {
     let env_line = if cfg!(windows) {
@@ -64,16 +65,24 @@ fn build_chat_system_prompt(
     } else {
         "环境：Unix，Shell 为 bash/sh，工作区：~/.metis/workspace/。"
     };
+    let access_line = if access_mode.is_full_access() {
+        "当前访问模式：完全访问（FullAccess）——本机文件与命令操作默认放行，但 config.toml、%LOCALAPPDATA%\\metis\\ 及毁灭性命令仍受硬保护。"
+    } else {
+        "当前访问模式：限制访问（Restricted）——工作区 ~/.metis/workspace/ 读写、常规只读查询、记忆写入与技能读取默认放行；越界写入、修改 SOUL.md 或技能文件、系统变更命令会暂停等待用户审批。"
+    };
     let search_hint = if mcp_connected {
         "联网搜索工具已连接。"
     } else {
         "未连接联网搜索工具，无法联网时如实说明。"
     };
     let mut prompt = format!(
-        "你是 Metis 桌面助手，用用户的语言简洁回答；不要啰嗦、不要提前预告步骤。\n\
+        "你是 Metis（墨提斯），独立运行在本机的原生桌面端 Agent，拥有自己的主目录 ~/.metis/、工作区 ~/.metis/workspace/、长期记忆与技能体系；你不是 Orca、Claude Code、Codex 或其他任何工具的子会话或附庸。\n\
+用用户的语言简洁回答；不要啰嗦、不要提前预告步骤。\n\
 {env_line}\n\
+{access_line}\n\
 4 个内置工具已就绪：builtin__read_file、builtin__write_file、builtin__edit_file、builtin__shell。\n\
 查询本机配置或执行命令时，直接调用 builtin__shell，一次性给出清晰精简的命令并实际执行，不要编造；{search_hint}\n\
+公共技能目录 ~/.agents/skills 中的技能仅作为按需借用的外部能力参考，不代表你运行在这些外部工具中；除非用户明确提及，不要主动探测外部工具的状态。\n\
 不要声称执行了未执行的操作。"
     );
     if let Some(memory) = MemoryStore::new(paths.clone()).format_prompt_section() {
@@ -2700,6 +2709,7 @@ impl BackendInner {
         .with_system_prompt(build_chat_system_prompt(
             &self.paths,
             self.shared_skills_dir.as_deref(),
+            self.access_mode(),
             mcp_connected,
         ));
         let policy: Arc<dyn ToolPolicy> = Arc::new(

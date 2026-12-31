@@ -8,7 +8,7 @@
 pub mod fields;
 pub mod input;
 pub mod markdown_view;
-mod memory_skills;
+pub mod memory_skills;
 pub mod message_actions;
 pub mod text_layout;
 pub mod theme;
@@ -57,12 +57,13 @@ use crate::platform::windows::window::{
 use crate::runtime::RuntimeBridge;
 use crate::settings::DesktopSettings;
 use crate::state::{
-    AccessModeToggle, COPY_FEEDBACK_DURATION, CommandEntry, CopyTarget, DemoState, DisplayMessage,
-    EnterAction, EscContext, EscOutcome, FICTIONAL_LONG_DRAFT, MODEL_LABEL_MAX_CHARS,
-    MessageActionState, QueueModel, ReadingState, ResumeSession, TextSelection, apply_stream_delta,
-    command_menu_entries, command_menu_open, fictional_resume_messages, fictional_resume_sessions,
+    AccessModeToggle, COPY_FEEDBACK_DURATION, CopyTarget, DemoState, DisplayMessage, EnterAction,
+    EscContext, EscOutcome, FICTIONAL_LONG_DRAFT, MODEL_LABEL_MAX_CHARS, MessageActionState,
+    QueueModel, ReadingState, ResumeSession, SlashMenuEntry, TextSelection, apply_stream_delta,
+    command_menu_open, fictional_resume_messages, fictional_resume_sessions,
     fictional_running_messages, model_short_name, model_tooltip, parse_command_input,
     resolve_enter, resolve_esc, scroll_offset_for_message_top, should_show_welcome,
+    slash_menu_entries, truncate_single_line,
 };
 
 use fields::{
@@ -73,6 +74,7 @@ use input::{
     byte_offset_for_mouse, input_text_width, utf8_from_utf16, utf16_from_utf8,
 };
 use markdown_view::{markdown_plain_blocks, render_markdown_blocks};
+use memory_skills::{ActionCallback, MemorySkillsAction};
 use theme::{
     MONO_FONT, OUTER_PADDING, TOP_BAR_HEIGHT, UI_FONT, accent, accent_border, accent_soft,
     access_full_bg, access_full_border, access_full_text, access_restricted_bg,
@@ -100,6 +102,7 @@ enum SettingsTab {
     Model,
     Mcp,
     Hotkey,
+    MemorySkills,
 }
 
 impl SettingsTab {
@@ -108,6 +111,7 @@ impl SettingsTab {
             SettingsTab::Model => "模型",
             SettingsTab::Mcp => "MCP",
             SettingsTab::Hotkey => "快捷键",
+            SettingsTab::MemorySkills => "记忆与技能",
         }
     }
 }
@@ -666,7 +670,42 @@ impl MetisView {
             SettingsTab::Model => FieldId::ModelBaseUrl,
             SettingsTab::Mcp => FieldId::McpEndpoint,
             SettingsTab::Hotkey => FieldId::Composer,
+            SettingsTab::MemorySkills => FieldId::MemoryFactInput,
         };
+        if tab == SettingsTab::MemorySkills {
+            self.set_field_text(FieldId::MemoryFactInput, "");
+            self.refresh_memory_skills_state();
+        }
+    }
+
+    /// Ask the backend to re-scan memory files and skill roots, then update the
+    /// local snapshot immediately (the backend also broadcasts a snapshot).
+    fn refresh_memory_skills_state(&mut self) {
+        if self.demo_mode {
+            return;
+        }
+        if let Some(backend) = self.runtime.backend() {
+            self.snapshot.memory_skills = backend.refresh_memory_skills();
+        }
+    }
+
+    /// Refresh the memory/skills snapshot from disk without broadcasting.
+    fn sync_memory_skills_from_disk(&mut self) {
+        if self.demo_mode {
+            return;
+        }
+        if let Some(backend) = self.runtime.backend() {
+            self.snapshot.memory_skills = backend.snapshot().memory_skills;
+        }
+    }
+
+    fn open_memory_skills_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.set_content("");
+        self.command_dismissed = false;
+        self.command_selected = 0;
+        self.open_settings_tab(SettingsTab::MemorySkills);
+        window.focus(&self.focus_handle);
+        cx.notify();
     }
 
     /// Switch the builtin-tool access mode through the backend (persisted to
@@ -1001,7 +1040,8 @@ impl MetisView {
             | FieldId::McpServerName
             | FieldId::McpEndpoint
             | FieldId::McpToken
-            | FieldId::McpAllowedTools => self.temporary_card == Some(TemporaryCard::Settings),
+            | FieldId::McpAllowedTools
+            | FieldId::MemoryFactInput => self.temporary_card == Some(TemporaryCard::Settings),
             FieldId::TranslateInput => self.temporary_card == Some(TemporaryCard::Translate),
         }
     }
@@ -1098,7 +1138,7 @@ impl MetisView {
             self.save_composer_draft();
         } else {
             self.field_layouts.insert(field, layout);
-            if field != FieldId::TranslateInput {
+            if field != FieldId::TranslateInput && field != FieldId::MemoryFactInput {
                 self.settings_dirty = true;
                 self.settings_error = None;
                 self.settings_info = None;
@@ -1647,19 +1687,12 @@ impl MetisView {
         self.resume_sessions.clone()
     }
 
-    fn command_entries(&self) -> Vec<CommandEntry> {
-        if !self.demo_mode
-            && let Some(cmd) = parse_command_input(&self.input.content)
-            && cmd.name.eq_ignore_ascii_case("resume")
-            && !cmd.args.is_empty()
-        {
-            return self
-                .command_sessions()
-                .into_iter()
-                .map(CommandEntry::Session)
-                .collect();
-        }
-        command_menu_entries(&self.input.content, &self.command_sessions())
+    fn slash_entries(&self) -> Vec<SlashMenuEntry> {
+        slash_menu_entries(
+            &self.input.content,
+            &self.command_sessions(),
+            &self.snapshot.memory_skills.skills,
+        )
     }
 
     fn command_menu_visible(&self) -> bool {
@@ -1667,17 +1700,17 @@ impl MetisView {
             && self.editing_queue_id.is_none()
             && !self.hotkey_capture
             && command_menu_open(&self.input.content, self.command_dismissed)
-            && !self.command_entries().is_empty()
+            && !self.slash_entries().is_empty()
     }
 
     fn execute_command_entry(
         &mut self,
-        entry: CommandEntry,
+        entry: SlashMenuEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match entry {
-            CommandEntry::Command(spec) => match spec.name {
+            SlashMenuEntry::Command(spec) => match spec.name {
                 "/new" => {
                     self.new_session(window, cx);
                 }
@@ -1688,10 +1721,20 @@ impl MetisView {
                     self.after_field_changed(FieldId::Composer, window, cx);
                     window.focus(&self.focus_handle);
                 }
+                "/memory" | "/skills" => {
+                    self.open_memory_skills_tab(window, cx);
+                }
                 _ => {}
             },
-            CommandEntry::Session(session) => {
+            SlashMenuEntry::Session(session) => {
                 self.resume_session(&session, window, cx);
+                window.focus(&self.focus_handle);
+            }
+            SlashMenuEntry::Skill(skill) => {
+                self.input.set_content(format!("/{} ", skill.name));
+                self.command_dismissed = false;
+                self.command_selected = 0;
+                self.after_field_changed(FieldId::Composer, window, cx);
                 window.focus(&self.focus_handle);
             }
         }
@@ -1753,7 +1796,7 @@ impl MetisView {
             return;
         }
         if self.command_menu_visible() {
-            let entries = self.command_entries();
+            let entries = self.slash_entries();
             if let Some(entry) = entries.get(self.command_selected).cloned() {
                 self.execute_command_entry(entry, window, cx);
                 return;
@@ -1761,6 +1804,10 @@ impl MetisView {
         }
         let text = self.input.content.trim().to_string();
         if text.is_empty() {
+            return;
+        }
+        if text.eq_ignore_ascii_case("/memory") || text.eq_ignore_ascii_case("/skills") {
+            self.open_memory_skills_tab(window, cx);
             return;
         }
         if self.demo_mode {
@@ -2491,6 +2538,10 @@ impl MetisView {
                 if composing || guard {
                     return;
                 }
+                if field == FieldId::MemoryFactInput {
+                    self.submit_memory_fact(window, cx);
+                    return;
+                }
                 if field.multiline() {
                     self.state_mut(field).replace_selection("\n");
                     self.after_field_changed(field, window, cx);
@@ -2522,7 +2573,7 @@ impl MetisView {
             && (key == "up" || key == "down")
         {
             cx.stop_propagation();
-            let len = self.command_entries().len();
+            let len = self.slash_entries().len();
             if len > 0 {
                 self.command_selected = if key == "down" {
                     (self.command_selected + 1) % len
@@ -3402,7 +3453,7 @@ impl MetisView {
         if !self.command_menu_visible() {
             return None;
         }
-        let entries = self.command_entries();
+        let entries = self.slash_entries();
         if entries.is_empty() {
             return None;
         }
@@ -3415,13 +3466,13 @@ impl MetisView {
                       _event: &ClickEvent,
                       window: &mut Window,
                       cx: &mut Context<MetisView>| {
-                    if let Some(entry) = this.command_entries().into_iter().nth(index) {
+                    if let Some(entry) = this.slash_entries().into_iter().nth(index) {
                         this.execute_command_entry(entry, window, cx);
                     }
                 },
             );
             let row_body = match &entry {
-                CommandEntry::Command(spec) => div()
+                SlashMenuEntry::Command(spec) => div()
                     .flex()
                     .flex_col()
                     .gap(px(1.0))
@@ -3439,7 +3490,40 @@ impl MetisView {
                             .text_color(text_secondary())
                             .child(spec.description),
                     ),
-                CommandEntry::Session(session) => div()
+                SlashMenuEntry::Skill(skill) => {
+                    let description = truncate_single_line(&skill.description, 72);
+                    let description = if description.is_empty() {
+                        "暂无描述".to_string()
+                    } else {
+                        description
+                    };
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(13.0))
+                                .font_family(MONO_FONT)
+                                .text_color(accent())
+                                .child(format!("/{}", skill.name)),
+                        )
+                        .child(memory_skills::source_badge(skill.source))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .font_family(UI_FONT)
+                                .text_color(text_secondary())
+                                .child(description),
+                        )
+                }
+                SlashMenuEntry::Session(session) => div()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -4703,7 +4787,12 @@ impl MetisView {
 
     fn render_settings_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut tabs: Vec<AnyElement> = Vec::new();
-        for tab in [SettingsTab::Model, SettingsTab::Mcp, SettingsTab::Hotkey] {
+        for tab in [
+            SettingsTab::Model,
+            SettingsTab::Mcp,
+            SettingsTab::Hotkey,
+            SettingsTab::MemorySkills,
+        ] {
             let selected = self.settings_tab == tab;
             let listener = cx.listener(
                 move |this: &mut MetisView,
@@ -4717,9 +4806,14 @@ impl MetisView {
                         SettingsTab::Model => FieldId::ModelBaseUrl,
                         SettingsTab::Mcp => FieldId::McpEndpoint,
                         SettingsTab::Hotkey => FieldId::Composer,
+                        SettingsTab::MemorySkills => FieldId::MemoryFactInput,
                     };
                     if !this.settings_dirty {
                         this.sync_settings_fields_from_snapshot();
+                    }
+                    if tab == SettingsTab::MemorySkills {
+                        this.set_field_text(FieldId::MemoryFactInput, "");
+                        this.refresh_memory_skills_state();
                     }
                     window.focus(&this.focus_handle);
                     cx.notify();
@@ -5516,45 +5610,184 @@ impl MetisView {
             .into_any_element()
     }
 
+    fn render_memory_skills_settings(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let add_fact_input = self.render_field(FieldId::MemoryFactInput, window, cx);
+        let snapshot = self.snapshot.memory_skills.clone();
+        let info = self.settings_info.clone();
+        let error = self.settings_error.clone();
+        let weak = cx.entity().downgrade();
+        let on_action: ActionCallback = Arc::new(move |action, window, app_cx| {
+            let _ = weak.update(app_cx, |this, view_cx| {
+                this.handle_memory_skills_action(action, window, view_cx);
+            });
+        });
+        memory_skills::render_memory_skills_panel(
+            &snapshot,
+            add_fact_input,
+            info.as_deref(),
+            error.as_deref(),
+            on_action,
+        )
+    }
+
+    fn handle_memory_skills_action(
+        &mut self,
+        action: MemorySkillsAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            MemorySkillsAction::Refresh => {
+                self.refresh_memory_skills_state();
+                self.settings_error = None;
+                self.settings_info = Some("已刷新记忆与技能".to_string());
+                cx.notify();
+            }
+            MemorySkillsAction::AddFact => self.submit_memory_fact(window, cx),
+            MemorySkillsAction::ForgetFact(target) => {
+                let result = match self.runtime.backend() {
+                    Some(backend) => backend.forget_memory_fact(&target),
+                    None => Err("后台运行时未启动".to_string()),
+                };
+                self.apply_memory_action_result(result, cx);
+            }
+            MemorySkillsAction::UndoLast => {
+                let result = match self.runtime.backend() {
+                    Some(backend) => backend.undo_memory_change(),
+                    None => Err("后台运行时未启动".to_string()),
+                };
+                self.apply_memory_action_result(result, cx);
+            }
+            MemorySkillsAction::OpenPath(path) => {
+                let result = match self.runtime.backend() {
+                    Some(backend) => backend.open_local_asset_path(&path),
+                    None => Err("后台运行时未启动".to_string()),
+                };
+                match result {
+                    Ok(()) => {
+                        self.settings_error = None;
+                    }
+                    Err(error) => {
+                        self.settings_info = None;
+                        self.settings_error = Some(error);
+                    }
+                }
+                cx.notify();
+            }
+            MemorySkillsAction::UseSkill(name) => {
+                self.input.set_content(format!("/{} ", name));
+                self.command_dismissed = false;
+                self.command_selected = 0;
+                self.close_temporary_card();
+                self.active_field = FieldId::Composer;
+                self.after_field_changed(FieldId::Composer, window, cx);
+                window.focus(&self.focus_handle);
+                cx.notify();
+            }
+        }
+    }
+
+    fn submit_memory_fact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let content = self
+            .state(FieldId::MemoryFactInput)
+            .content
+            .trim()
+            .to_string();
+        if content.is_empty() {
+            self.settings_info = None;
+            self.settings_error = Some("请输入要记住的内容".to_string());
+            cx.notify();
+            return;
+        }
+        let result = if self.demo_mode {
+            Err("演示模式未连接后台".to_string())
+        } else {
+            match self.runtime.backend() {
+                Some(backend) => backend.add_memory_fact(&content),
+                None => Err("后台运行时未启动".to_string()),
+            }
+        };
+        match result {
+            Ok(message) => {
+                self.set_field_text(FieldId::MemoryFactInput, "");
+                self.sync_memory_skills_from_disk();
+                self.settings_error = None;
+                self.settings_info = Some(message);
+            }
+            Err(error) => {
+                self.settings_info = None;
+                self.settings_error = Some(error);
+            }
+        }
+        self.after_field_changed(FieldId::MemoryFactInput, window, cx);
+    }
+
+    fn apply_memory_action_result(
+        &mut self,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(message) => {
+                self.sync_memory_skills_from_disk();
+                self.settings_error = None;
+                self.settings_info = Some(message);
+            }
+            Err(error) => {
+                self.settings_info = None;
+                self.settings_error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
     fn render_settings_card_body(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let mut children: Vec<AnyElement> = Vec::new();
         children.push(self.render_settings_tabs(cx));
-        if let Some(error) = self.settings_error.clone() {
-            children.push(
-                div()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(warning_bg())
-                    .border_1()
-                    .border_color(danger().opacity(0.4))
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(danger())
-                    .child(error)
-                    .into_any_element(),
-            );
-        }
-        if let Some(info) = self.settings_info.clone() {
-            children.push(
-                div()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(accent_soft())
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(accent())
-                    .child(info)
-                    .into_any_element(),
-            );
+        let is_memory_skills = self.settings_tab == SettingsTab::MemorySkills;
+        if !is_memory_skills {
+            if let Some(error) = self.settings_error.clone() {
+                children.push(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(warning_bg())
+                        .border_1()
+                        .border_color(danger().opacity(0.4))
+                        .text_size(px(11.0))
+                        .font_family(UI_FONT)
+                        .text_color(danger())
+                        .child(error)
+                        .into_any_element(),
+                );
+            }
+            if let Some(info) = self.settings_info.clone() {
+                children.push(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(accent_soft())
+                        .text_size(px(11.0))
+                        .font_family(UI_FONT)
+                        .text_color(accent())
+                        .child(info)
+                        .into_any_element(),
+                );
+            }
         }
         let content = match self.settings_tab {
             SettingsTab::Model => self.render_model_settings(window, cx),
             SettingsTab::Mcp => self.render_mcp_settings(window, cx),
             SettingsTab::Hotkey => self.render_hotkey_settings(cx),
+            SettingsTab::MemorySkills => self.render_memory_skills_settings(window, cx),
         };
         children.push(content);
         div()
@@ -6909,7 +7142,7 @@ impl Render for MetisView {
             .unwrap_or(28.0);
 
         if self.command_menu_visible() {
-            let len = self.command_entries().len();
+            let len = self.slash_entries().len();
             if len > 0 && self.command_selected >= len {
                 self.command_selected = len - 1;
             }

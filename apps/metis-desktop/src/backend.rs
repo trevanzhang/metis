@@ -7,12 +7,13 @@
 //! loopback mock servers.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use metis_agent::adapter::{
     AdapterConfig, AdapterError, AgentAdapter, ApprovalHandler, ApprovalRequest, RunOutcome,
     RunRequest,
@@ -24,8 +25,9 @@ use metis_agent::policy::{MetisToolPolicy, ReadOnlyToolPolicy, ToolPolicy};
 use metis_agent::provider::ProviderConfig;
 use metis_core::{
     AccessMode, AppConfig, AppEvent, AppEventKind, AppPaths, CURRENT_MESSAGE_FORMAT_VERSION,
-    ChatMessage, ClearSummary, ConfigStore, MessageRole, QueueState, QueuedMessage, RecoveryReport,
-    RunState, RunStatus, SessionCoordinator, SessionInfo, SessionSearchHit, SourceLink, Store,
+    ChatMessage, ClearSummary, ConfigStore, MemoryActor, MemoryError, MemoryStore, MessageRole,
+    QueueState, QueuedMessage, RecoveryReport, RunState, RunStatus, SessionCoordinator,
+    SessionInfo, SessionSearchHit, SkillCatalog, SkillEntry, SkillSource, SourceLink, Store,
     ToolCallRecord, ToolPhase, TranslationContext,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -33,12 +35,28 @@ use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use crate::credentials::{CredentialStore, MODEL_CREDENTIAL_REF, mcp_credential_ref};
+use crate::state::{
+    MemoryFactItem, MemoryHistoryItem, MemorySkillsSnapshot, SkillMenuItem, SkillSourceKind,
+    format_skill_invocation_prompt, parse_skill_invocation,
+};
 
 pub const DEFAULT_MCP_SERVER_NAME: &str = "magpie";
 pub const DEFAULT_MCP_ALLOWED_TOOLS: [&str; 2] = ["web_search", "web_fetch"];
 pub const DEFAULT_SESSION_TITLE: &str = "新会话";
 
-fn build_chat_system_prompt(mcp_connected: bool) -> String {
+/// Seed content written when the user opens SOUL.md before it exists.
+const SOUL_TEMPLATE: &str = "# Soul\n\n## How I work\n\n## Never\n";
+
+/// Build the chat system prompt with the base desktop instructions plus the
+/// progressive-disclosure memory and skill sections read from disk.
+///
+/// Reads `SOUL.md`, `MEMORY.md`, `memory/` topics and the skill roots on every
+/// call so edits made by the user or the Agent take effect on the next turn.
+fn build_chat_system_prompt(
+    paths: &AppPaths,
+    shared_skills_dir: Option<&Path>,
+    mcp_connected: bool,
+) -> String {
     let env_line = if cfg!(windows) {
         "环境：Windows，Shell 为 PowerShell，工作区：~/.metis/workspace/。"
     } else if cfg!(target_os = "macos") {
@@ -51,13 +69,166 @@ fn build_chat_system_prompt(mcp_connected: bool) -> String {
     } else {
         "未连接联网搜索工具，无法联网时如实说明。"
     };
-    format!(
+    let mut prompt = format!(
         "你是 Metis 桌面助手，用用户的语言简洁回答；不要啰嗦、不要提前预告步骤。\n\
 {env_line}\n\
 4 个内置工具已就绪：builtin__read_file、builtin__write_file、builtin__edit_file、builtin__shell。\n\
 查询本机配置或执行命令时，直接调用 builtin__shell，一次性给出清晰精简的命令并实际执行，不要编造；{search_hint}\n\
 不要声称执行了未执行的操作。"
-    )
+    );
+    if let Some(memory) = MemoryStore::new(paths.clone()).format_prompt_section() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&memory);
+    }
+    if let Some(skills) =
+        SkillCatalog::discover_for_paths(paths, shared_skills_dir).format_prompt_section(6000)
+    {
+        prompt.push_str("\n\n");
+        prompt.push_str(&skills);
+    }
+    prompt
+}
+
+fn skill_item_from_entry(skill: &SkillEntry) -> SkillMenuItem {
+    let source = match &skill.source {
+        SkillSource::MetisHome => SkillSourceKind::MetisHome,
+        SkillSource::SharedAgents => SkillSourceKind::SharedAgents,
+        SkillSource::Custom(_) => SkillSourceKind::Custom,
+    };
+    SkillMenuItem {
+        name: skill.name.clone(),
+        description: skill.description.clone(),
+        source,
+        skill_file: skill.skill_file.display().to_string(),
+    }
+}
+
+/// Build the Settings "记忆与技能" view-model snapshot directly from disk.
+pub fn build_memory_skills_snapshot(
+    paths: &AppPaths,
+    shared_skills_dir: Option<&Path>,
+) -> MemorySkillsSnapshot {
+    let skills = SkillCatalog::discover_for_paths(paths, shared_skills_dir)
+        .visible_skills()
+        .into_iter()
+        .map(skill_item_from_entry)
+        .collect();
+    let store = MemoryStore::new(paths.clone());
+    let memory_facts = store
+        .list_facts()
+        .into_iter()
+        .map(|fact| MemoryFactItem {
+            raw_line: fact.raw_line,
+            date: fact.date,
+            text: fact.text,
+        })
+        .collect();
+    let topic_files = store.list_topics();
+    let has_soul = store.read_soul().is_some();
+    let history = store
+        .history(10)
+        .into_iter()
+        .map(|entry| MemoryHistoryItem {
+            id: entry.id,
+            time_label: entry
+                .at
+                .with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+            actor_label: match entry.actor {
+                MemoryActor::User => "用户",
+                MemoryActor::Agent => "Agent",
+                MemoryActor::Undo => "撤销",
+            }
+            .to_string(),
+            added: entry.added,
+            removed: entry.removed,
+            undoable: entry.undoable,
+        })
+        .collect();
+    MemorySkillsSnapshot {
+        skills,
+        metis_skills_dir: paths.skills_dir().display().to_string(),
+        shared_skills_dir: shared_skills_dir.map(|dir| dir.display().to_string()),
+        memory_facts,
+        topic_files,
+        has_soul,
+        soul_path: paths.soul_path().display().to_string(),
+        memory_path: paths.memory_index_path().display().to_string(),
+        memory_dir: paths.memory_dir().display().to_string(),
+        history,
+    }
+}
+
+fn memory_error_text(error: MemoryError) -> String {
+    match error {
+        MemoryError::SecretDetected { reason } => {
+            format!("检测到疑似敏感信息，已拒绝写入记忆：{reason}")
+        }
+        MemoryError::FactNotFound { query } => format!("未找到匹配的记忆：{query}"),
+        MemoryError::AmbiguousFact { query, matches } => {
+            format!("“{query}” 匹配到 {matches} 条记忆，请指定更完整的文本")
+        }
+        MemoryError::NothingToUndo => "没有可撤销的记忆修改".to_string(),
+        MemoryError::EmptyFact => "记忆内容不能为空".to_string(),
+        other @ (MemoryError::AccidentalWipe { .. } | MemoryError::Io { .. }) => other.to_string(),
+    }
+}
+
+/// Prepare a known local memory/skill asset before handing it to the OS
+/// shell: ensure directories and seed MEMORY.md / SOUL.md when missing.
+fn prepare_local_asset_path(
+    paths: &AppPaths,
+    shared_skills_dir: Option<&Path>,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空".to_string());
+    }
+    let target = PathBuf::from(trimmed);
+    let store = MemoryStore::new(paths.clone());
+    if target == paths.skills_dir()
+        || target == paths.memory_dir()
+        || shared_skills_dir.is_some_and(|dir| dir == target.as_path())
+    {
+        std::fs::create_dir_all(&target)
+            .map_err(|error| format!("创建目录失败 {}：{error}", target.display()))?;
+    } else if target == paths.memory_index_path() {
+        store
+            .ensure_layout()
+            .map_err(|error| format!("初始化记忆文件失败：{error}"))?;
+    } else if target == paths.soul_path() {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("创建目录失败 {}：{error}", parent.display()))?;
+        }
+        if !target.exists() {
+            std::fs::write(&target, SOUL_TEMPLATE)
+                .map_err(|error| format!("创建 SOUL.md 失败：{error}"))?;
+        }
+    }
+    Ok(target)
+}
+
+fn open_local_path_with_system(target: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::windows::window::open_local_path(target)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(opener)
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("无法打开路径 {}：{error}", target.display()))
+    }
 }
 
 const TRANSLATION_SYSTEM_PROMPT: &str = "你是一个独立的翻译引擎。将用户消息翻译为中文；如果原文主要是中文，则翻译为英文。\n\
@@ -218,6 +389,7 @@ pub struct StateSnapshot {
     pub hotkey: HotkeyView,
     pub access_mode: AccessMode,
     pub recovery: RecoveryReport,
+    pub memory_skills: MemorySkillsSnapshot,
 }
 
 impl StateSnapshot {
@@ -253,6 +425,7 @@ impl StateSnapshot {
             },
             access_mode: AccessMode::Restricted,
             recovery: RecoveryReport::default(),
+            memory_skills: MemorySkillsSnapshot::default(),
         }
     }
 }
@@ -491,6 +664,7 @@ struct RuntimeState {
 
 struct BackendInner {
     paths: AppPaths,
+    shared_skills_dir: Option<PathBuf>,
     store: Store,
     config_store: ConfigStore,
     credentials: Arc<dyn CredentialStore>,
@@ -525,11 +699,24 @@ impl Backend {
         credentials: Arc<dyn CredentialStore>,
         event_tx: UnboundedSender<BackendEvent>,
     ) -> Result<Self, String> {
+        let shared_skills_dir = AppPaths::resolve_shared_skills_dir();
+        Self::open_with_shared_skills_dir(paths, shared_skills_dir, credentials, event_tx)
+    }
+
+    /// Open the backend with an explicit shared skills root (used by tests and
+    /// by callers that override the default `~/.agents/skills` location).
+    pub fn open_with_shared_skills_dir(
+        paths: AppPaths,
+        shared_skills_dir: Option<PathBuf>,
+        credentials: Arc<dyn CredentialStore>,
+        event_tx: UnboundedSender<BackendEvent>,
+    ) -> Result<Self, String> {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|error| format!("需要 Tokio runtime 才能启动后端：{error}"))?;
         paths
             .ensure_directories()
             .map_err(|error| format!("创建 Metis 目录失败：{error}"))?;
+        let _ = MemoryStore::new(paths.clone()).ensure_layout();
         let store = Store::open(paths.database_path())
             .map_err(|error| format!("打开 SQLite 数据库失败：{error}"))?;
         let config_store = ConfigStore::from_paths(&paths);
@@ -603,6 +790,7 @@ impl Backend {
         let access_mode = Arc::new(RwLock::new(config.access_mode));
         let inner = Arc::new(BackendInner {
             paths,
+            shared_skills_dir,
             store,
             config_store,
             credentials,
@@ -648,6 +836,65 @@ impl Backend {
 
     pub fn take_startup_notice(&self) -> Option<Notice> {
         lock(&self.inner.startup_notice).take()
+    }
+
+    // ---- memory & skills --------------------------------------------------
+
+    /// Re-read `SOUL.md`, `MEMORY.md`, topics and skill directories from disk,
+    /// broadcast a fresh snapshot, and return the rebuilt view-model.
+    pub fn refresh_memory_skills(&self) -> MemorySkillsSnapshot {
+        self.inner.emit_snapshot();
+        build_memory_skills_snapshot(&self.inner.paths, self.inner.shared_skills_dir.as_deref())
+    }
+
+    /// Append one long-term memory fact to `MEMORY.md` as the user.
+    pub fn add_memory_fact(&self, fact: &str) -> Result<String, String> {
+        let entry = MemoryStore::new(self.inner.paths.clone())
+            .add_fact(fact, MemoryActor::User)
+            .map_err(memory_error_text)?;
+        self.inner.emit_snapshot();
+        let closed = if entry.removed.is_empty() {
+            String::new()
+        } else {
+            format!("，替换 {} 条", entry.removed.len())
+        };
+        Ok(format!(
+            "已写入 MEMORY.md：新增 {} 条{closed}",
+            entry.added.len()
+        ))
+    }
+
+    /// Remove one fact from `MEMORY.md` by exact line or unique substring.
+    pub fn forget_memory_fact(&self, target: &str) -> Result<String, String> {
+        let entry = MemoryStore::new(self.inner.paths.clone())
+            .forget_fact(target, MemoryActor::User)
+            .map_err(memory_error_text)?;
+        self.inner.emit_snapshot();
+        Ok(format!(
+            "已从 MEMORY.md 移除 {} 条记忆",
+            entry.removed.len()
+        ))
+    }
+
+    /// Undo the newest undoable memory change and record the undo entry.
+    pub fn undo_memory_change(&self) -> Result<String, String> {
+        MemoryStore::new(self.inner.paths.clone())
+            .undo_last_change()
+            .map_err(memory_error_text)?;
+        self.inner.emit_snapshot();
+        Ok("已撤销最近一次记忆修改".to_string())
+    }
+
+    /// Reveal a memory or skill asset in the OS shell, creating missing
+    /// directories and seeding `MEMORY.md` / `SOUL.md` as needed.
+    pub fn open_local_asset_path(&self, raw_path: &str) -> Result<(), String> {
+        let target = prepare_local_asset_path(
+            &self.inner.paths,
+            self.inner.shared_skills_dir.as_deref(),
+            raw_path,
+        )?;
+        self.inner.emit_snapshot();
+        open_local_path_with_system(&target)
     }
 
     // ---- drafts, scroll, session commands --------------------------------
@@ -1729,6 +1976,8 @@ impl BackendInner {
         let current = active_session_id
             .as_deref()
             .and_then(|session_id| self.build_session_view(session_id));
+        let memory_skills =
+            build_memory_skills_snapshot(&self.paths, self.shared_skills_dir.as_deref());
         StateSnapshot {
             active_session_id,
             sessions,
@@ -1741,6 +1990,7 @@ impl BackendInner {
             },
             access_mode: self.access_mode(),
             recovery,
+            memory_skills,
         }
     }
 
@@ -2246,6 +2496,9 @@ impl BackendInner {
         prompt: String,
         history: Vec<ChatMessage>,
     ) -> Result<(), String> {
+        // Expand a leading `/skill-name [request]` only for the model request;
+        // the persisted user message keeps the raw text.
+        let prompt = self.expand_skill_invocation(&prompt);
         let now = run.created_at;
         let assistant = ChatMessage {
             id: format!("assistant-{}", run.id),
@@ -2412,6 +2665,17 @@ impl BackendInner {
         Ok(true)
     }
 
+    /// Turn a leading `/skill-name [request]` into the read-file directive sent
+    /// to the model. Runs at dispatch time so submit, queued dispatch, retry
+    /// and regenerate all see the latest skill roots.
+    fn expand_skill_invocation(&self, prompt: &str) -> String {
+        let snapshot = build_memory_skills_snapshot(&self.paths, self.shared_skills_dir.as_deref());
+        match parse_skill_invocation(prompt, &snapshot.skills) {
+            Some((skill, request)) => format_skill_invocation_prompt(skill, request),
+            None => prompt.to_string(),
+        }
+    }
+
     fn build_chat_adapter(
         self: &Arc<Self>,
         config: &AppConfig,
@@ -2433,7 +2697,11 @@ impl BackendInner {
         )
         .map_err(|error| error.to_string())?
         .with_timeout(MODEL_PROVIDER_TIMEOUT)
-        .with_system_prompt(build_chat_system_prompt(mcp_connected));
+        .with_system_prompt(build_chat_system_prompt(
+            &self.paths,
+            self.shared_skills_dir.as_deref(),
+            mcp_connected,
+        ));
         let policy: Arc<dyn ToolPolicy> = Arc::new(
             MetisToolPolicy::new(self.paths.clone())
                 .with_access_mode(Arc::clone(&self.access_mode))
@@ -3041,5 +3309,35 @@ mod tests {
         assert!(looks_like_search_request("帮我联网搜索一下 Rust 2024"));
         assert!(looks_like_search_request("search the web for gpui"));
         assert!(!looks_like_search_request("帮我解释一下 Rust 的所有权"));
+    }
+
+    #[test]
+    fn prepare_local_asset_path_seeds_soul_and_memory_index() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = AppPaths::from_home(dir.path());
+        std::fs::create_dir_all(&paths.home_dir).expect("create home");
+
+        let soul = prepare_local_asset_path(&paths, None, &paths.soul_path().display().to_string())
+            .expect("prepare SOUL.md");
+        assert_eq!(soul, paths.soul_path());
+        assert_eq!(
+            std::fs::read_to_string(&soul).expect("read SOUL.md"),
+            SOUL_TEMPLATE
+        );
+
+        let memory = prepare_local_asset_path(
+            &paths,
+            None,
+            &paths.memory_index_path().display().to_string(),
+        )
+        .expect("prepare MEMORY.md");
+        assert!(memory.is_file());
+        assert!(paths.memory_dir().is_dir());
+
+        let skills =
+            prepare_local_asset_path(&paths, None, &paths.skills_dir().display().to_string())
+                .expect("prepare skills dir");
+        assert!(skills.is_dir());
+        assert!(prepare_local_asset_path(&paths, None, "   ").is_err());
     }
 }

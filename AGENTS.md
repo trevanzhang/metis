@@ -20,7 +20,7 @@ Metis 是一款极简原生桌面端 Agent（Rust + GPUI + yoagent）：内置�
 
 ## Git 与版本规范
 
-- **分支策略**：严禁直接在 `main` / `master` 分支开发或提交。新任务必须基于最新主分支切出独立分支，命名遵循 `feat/<desc>`、`fix/<desc>`、`chore/<desc>`。
+- **分支策略**：`master` 为稳定发布分支，`develop` 为日常开发集成分支；严禁直接在 `main` / `master` 开发或提交。新任务必须基于最新 `develop` 切出独立分支（`feat/<desc>`、`fix/<desc>`、`chore/<desc>`），完成后合回 `develop`；仅发版时经确认从 `develop` 合入 `master` 并打 tag。
 - **提交规范**：遵循 Conventional Commits（`feat|fix|refactor|docs|test|chore(scope): subject`），保持原子化提交，单次 Commit 只做一件事。
 - **最小化 Diff**：严禁顺手重构或格式化与当前任务无关的文件；`git commit` 前须确保下方全部验证门禁通过。
 - **版本机制**：遵循 SemVer，以根 `Cargo.toml` 的 `[workspace.package].version` 为唯一版本源；`0.x.y` 阶段次版本号（`MINOR`）对应功能里程碑、修订号（`PATCH`）对应缺陷修复；发布时同步更新 `CHANGELOG.md` 并打 `vX.Y.Z` tag。

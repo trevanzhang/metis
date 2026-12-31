@@ -4,8 +4,8 @@
 
 ## 1. 分支策略
 
-- 严禁直接在 `main` / `master` 分支开发或提交。
-- 新任务必须基于最新主分支切出独立分支：
+- `master` 为稳定发布分支，`develop` 为日常开发集成分支；严禁直接在 `main` / `master` 分支开发或提交。
+- 新任务必须基于最新 `develop` 切出独立分支，完成后经审核合并回 `develop`：
   - 新功能：`feat/<short-desc>`（例如 `feat/skill-sync`）
   - 缺陷修复：`fix/<short-desc>`（例如 `fix/taskbar-icon`）
   - 工程、文档与杂项：`chore/<short-desc>`（例如 `chore/release-0.1.0`）
@@ -61,8 +61,8 @@ Metis 遵循 [Semantic Versioning 2.0.0](https://semver.org/)，唯一版本源�
 
 ### 发版步骤
 
-1. 从最新主分支切出发布分支 `chore/release-vX.Y.Z`。
+1. 从最新 `develop` 切出发布分支 `chore/release-vX.Y.Z`。
 2. 更新根 [Cargo.toml](Cargo.toml) 的版本号，运行 `cargo check --workspace --locked` 同步 `Cargo.lock`。
 3. 在 [CHANGELOG.md](CHANGELOG.md) 中将 `[Unreleased]` 整理归档至 `[X.Y.Z] - YYYY-MM-DD`。
-4. 跑完第 3 节全量验证门禁与 Release 构建，提交 `chore(release): prepare vX.Y.Z` 并经审核合入主分支。
-5. 在主分支对应提交上打 annotated tag：`git tag -a vX.Y.Z -m "Release vX.Y.Z"`，经人工确认后再推送分支与 tag 并发布 Release 产物。
+4. 跑完第 3 节全量验证门禁与 Release 构建，提交 `chore(release): prepare vX.Y.Z` 并经审核先合入 `develop`，再合入 `master`。
+5. 在 `master` 对应提交上打 annotated tag：`git tag -a vX.Y.Z -m "Release vX.Y.Z"`，经人工确认后再推送分支与 tag 并发布 Release 产物。

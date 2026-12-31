@@ -34,8 +34,7 @@ use gpui::{
 use metis_agent::ConnectionErrorKind;
 use metis_agent::connection::ConnectionTestResult;
 use metis_core::{
-    AccessMode, AppEvent, AppEventKind, AppPaths, ChatMessage, MessageRole, RunStatus, SourceLink,
-    ToolPhase,
+    AccessMode, AppEvent, AppEventKind, AppPaths, MessageRole, RunStatus, SourceLink, ToolPhase,
 };
 
 use crate::backend::{
@@ -918,7 +917,14 @@ impl MetisView {
     }
 
     fn apply_snapshot(&mut self, snapshot: StateSnapshot, cx: &mut Context<Self>) {
-        self.resume_sessions = snapshot.sessions.iter().map(summary_to_resume).collect();
+        let resume_history_changed = snapshot.sessions != self.snapshot.sessions;
+        if resume_history_changed {
+            update_resume_rows(
+                &mut self.resume_sessions,
+                &self.snapshot.sessions,
+                &snapshot.sessions,
+            );
+        }
         let active = snapshot.active_session_id.clone();
         let previous = self.loaded_session_id.clone();
         let session_changed = previous.as_deref() != active.as_deref()
@@ -946,7 +952,7 @@ impl MetisView {
                         })
                 })
             });
-        if let Some(current) = snapshot.current.clone() {
+        if let Some(current) = snapshot.current.as_ref() {
             self.session_id = current.id.clone();
             self.session_title = if current.messages.is_empty() && current.title == "新会话" {
                 None
@@ -958,15 +964,11 @@ impl MetisView {
                 .active_run
                 .as_ref()
                 .map(|run| format!("assistant-{}", run.id));
-            let messages: Vec<_> = current
-                .messages
-                .iter()
-                .map(|message| chat_message_to_display(message, active_assistant.as_deref()))
-                .collect();
-            self.message_layout
-                .borrow_mut()
-                .reconcile(&self.messages, &messages);
-            self.messages = messages;
+            self.message_layout.borrow_mut().reconcile(
+                &mut self.messages,
+                &current.messages,
+                active_assistant.as_deref(),
+            );
             self.busy = current.active_run.is_some();
             self.active_run_id = current.active_run.as_ref().map(|run| run.id.clone());
             self.active_assistant_id = active_assistant;
@@ -1061,7 +1063,6 @@ impl MetisView {
         }
         self.access_mode_toggle
             .sync_from_backend(snapshot.access_mode);
-        let resume_history_changed = snapshot.sessions != self.snapshot.sessions;
         if resume_history_changed && self.resume_search.active() {
             // History or draft presence changed while `/resume <query>` is
             // cached: drop the stale result set and let the sync below issue
@@ -2252,23 +2253,23 @@ impl MetisView {
 
     // ----- Commands and send ----------------------------------------------
 
-    fn command_sessions(&self) -> Vec<ResumeSession> {
+    fn command_sessions(&self) -> &[ResumeSession] {
         let Some(cmd) = parse_command_input(&self.input.content) else {
-            return self.resume_sessions.clone();
+            return &self.resume_sessions;
         };
         if cmd.name.eq_ignore_ascii_case("resume") && !cmd.args.is_empty() && !self.demo_mode {
             if self.resume_search.matches(&cmd.args, self.session_epoch) {
-                return self.resume_search.results.clone();
+                return &self.resume_search.results;
             }
-            return Vec::new();
+            return &[];
         }
-        self.resume_sessions.clone()
+        &self.resume_sessions
     }
 
     fn slash_entries(&self) -> Vec<SlashMenuEntry> {
         slash_menu_entries(
             &self.input.content,
-            &self.command_sessions(),
+            self.command_sessions(),
             &self.snapshot.memory_skills.skills,
         )
     }
@@ -6809,8 +6810,8 @@ impl MetisView {
                 .child("任务")
                 .into_any_element(),
         );
-        if let Some(current) = self.snapshot.current.clone() {
-            if let Some(run) = current.active_run.clone() {
+        if let Some(current) = self.snapshot.current.as_ref() {
+            if let Some(run) = current.active_run.as_ref() {
                 let stop = Self::action_button(
                     "tasks-stop",
                     "停止",
@@ -6916,9 +6917,10 @@ impl MetisView {
                 children.push(row.into_any_element());
             }
         }
-        let sessions = self.snapshot.sessions.clone();
-        let relevant: Vec<SessionSummary> = sessions
-            .into_iter()
+        let relevant: Vec<_> = self
+            .snapshot
+            .sessions
+            .iter()
             .filter(|summary| {
                 summary.queue_len > 0
                     || matches!(
@@ -6946,7 +6948,7 @@ impl MetisView {
         } else {
             let mut rows: Vec<AnyElement> = Vec::new();
             for summary in relevant {
-                let resume = summary_to_resume(&summary);
+                let resume = summary_to_resume(summary);
                 let owned = resume.clone();
                 let listener = cx.listener(
                     move |this: &mut MetisView,
@@ -8127,20 +8129,25 @@ fn summary_to_resume(summary: &SessionSummary) -> ResumeSession {
     }
 }
 
-fn chat_message_to_display(
-    message: &ChatMessage,
-    active_assistant: Option<&str>,
-) -> DisplayMessage {
-    let streaming =
-        message.role == MessageRole::Assistant && active_assistant == Some(message.id.as_str());
-    DisplayMessage {
-        id: message.id.clone(),
-        role: message.role,
-        content: message.content.clone(),
-        sources: message.sources.clone(),
-        streaming,
-        created_at: message.created_at,
-    }
+// A single draft or run can move a session to the top of the list.
+// Reuse formatted rows by ID, never by their previous position.
+fn update_resume_rows(
+    rows: &mut Vec<ResumeSession>,
+    old: &[SessionSummary],
+    new: &[SessionSummary],
+) {
+    let mut previous: HashMap<_, _> = old
+        .iter()
+        .zip(rows.drain(..))
+        .map(|(summary, row)| (summary.id.as_str(), (summary, row)))
+        .collect();
+    rows.extend(
+        new.iter()
+            .map(|summary| match previous.remove(summary.id.as_str()) {
+                Some((before, row)) if before == summary => row,
+                _ => summary_to_resume(summary),
+            }),
+    );
 }
 
 fn messages_for_session(id: &str) -> Vec<DisplayMessage> {
@@ -8169,6 +8176,31 @@ fn messages_for_session(id: &str) -> Vec<DisplayMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_rows_follow_reordering_removal_and_replacement() {
+        let make = |id: &str| SessionSummary {
+            id: id.into(),
+            title: id.into(),
+            summary: "body".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            status: Some(RunStatus::Succeeded),
+            queue_len: 0,
+            has_draft: false,
+        };
+        let old = vec![make("one"), make("two"), make("three")];
+        let mut rows: Vec<_> = old.iter().map(summary_to_resume).collect();
+        let reused = rows[2].title.as_ptr();
+        let mut new = vec![old[2].clone(), make("four"), old[0].clone()];
+        new[2].queue_len = 2;
+        new[2].summary = "changed".into();
+        update_resume_rows(&mut rows, &old, &new);
+        assert_eq!(rows, new.iter().map(summary_to_resume).collect::<Vec<_>>());
+        assert_eq!(rows[0].title.as_ptr(), reused);
+        update_resume_rows(&mut rows, &new, &[]);
+        assert!(rows.is_empty());
+    }
 
     #[test]
     fn messages_for_known_sessions_are_non_empty() {

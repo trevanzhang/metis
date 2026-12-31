@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use crate::state::DisplayMessage;
+use metis_core::{ChatMessage, MessageRole};
 
 pub(super) const GAP: f32 = 20.0;
 const TOP: f32 = 16.0;
@@ -41,10 +42,46 @@ impl MessageLayout {
         self.tops.clear();
     }
 
-    pub fn reconcile(&mut self, old: &[DisplayMessage], new: &[DisplayMessage]) {
-        let prefix = old.len().saturating_sub(1);
-        if old.len() != new.len() || old[..prefix] != new[..prefix] {
+    /// Compare against the displayed text, including any live deltas since
+    /// the previous snapshot. Only allocate rows whose visible data changed.
+    pub fn reconcile(
+        &mut self,
+        rows: &mut Vec<DisplayMessage>,
+        messages: &[ChatMessage],
+        active: Option<&str>,
+    ) {
+        if rows.len() != messages.len() {
             self.clear();
+            rows.truncate(messages.len());
+        }
+        for (i, message) in messages.iter().enumerate() {
+            let streaming = message.role == MessageRole::Assistant && active == Some(&message.id);
+            if let Some(row) = rows.get(i)
+                && row.id == message.id
+                && row.role == message.role
+                && row.streaming == streaming
+                && row.created_at == message.created_at
+                && row.content == message.content
+                && row.sources == message.sources
+            {
+                continue;
+            }
+            let row = DisplayMessage {
+                id: message.id.clone(),
+                role: message.role,
+                content: message.content.clone(),
+                sources: message.sources.clone(),
+                streaming,
+                created_at: message.created_at,
+            };
+            if let Some(existing) = rows.get_mut(i) {
+                *existing = row;
+                if i + 1 < messages.len() {
+                    self.clear();
+                }
+            } else {
+                rows.push(row);
+            }
         }
     }
 
@@ -210,17 +247,42 @@ mod tests {
     #[test]
     fn snapshot_reuses_tail_changes_but_not_edits_to_history() {
         let mut layout = measured(100);
-        let old: Vec<_> = (0..100)
+        let mut old: Vec<_> = (0..100)
             .map(|i| DisplayMessage::assistant(i.to_string(), "text"))
             .collect();
-        let mut new = old.clone();
+        let mut new: Vec<_> = old
+            .iter()
+            .map(|m| ChatMessage {
+                id: m.id.clone(),
+                session_id: "s".into(),
+                role: m.role,
+                content: m.content.clone(),
+                sources: vec![],
+                created_at: m.created_at,
+                format_version: 1,
+                provider_metadata: None,
+            })
+            .collect();
+        let first_ptr = old[0].content.as_ptr();
         new[99].content.push_str("more");
-        layout.reconcile(&old, &new);
+        layout.reconcile(&mut old, &new, None);
         assert!(!layout.plan(SIZE, 100, 0., 500., false).full);
         assert!(layout.top(99).is_some());
         new[2].content = "edit".into();
-        layout.reconcile(&old, &new);
+        layout.reconcile(&mut old, &new, None);
         assert_eq!(layout.top(99), None);
+        assert_eq!(old[0].content.as_ptr(), first_ptr);
+        assert_eq!(old[2].content, "edit");
+        assert_eq!(old[99].content, "textmore");
+        old[99].content.push_str("local delta");
+        layout.reconcile(&mut old, &new, Some("99"));
+        assert!(old[99].streaming);
+        assert_eq!(old[99].content, "textmore");
+        layout.reconcile(&mut old, &new[..50], None);
+        assert_eq!(old.len(), 50);
+        layout.reconcile(&mut old, &new, None);
+        assert_eq!(old.len(), 100);
+        assert!(!old[99].streaming);
         assert!(layout.plan(SIZE, 100, 0., 500., false).full);
     }
 }

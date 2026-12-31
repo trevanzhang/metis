@@ -149,7 +149,36 @@ pub fn mono_font() -> Font {
     font(MONO_FONT)
 }
 
-/// Small tooltip view used by top-bar buttons.
+/// Light, high-contrast tooltip surface (readable against the dark window).
+pub fn tooltip_bg() -> Hsla {
+    rgb(0xECEEF2).into()
+}
+/// Tooltip text colour (dark ink on the light tooltip bubble).
+pub fn tooltip_text() -> Hsla {
+    rgb(0x16181D).into()
+}
+/// Soft 1 DIP outline around the light tooltip bubble.
+pub fn tooltip_border() -> Hsla {
+    rgb(0xD2D6DF).into()
+}
+/// Message action icon resting colour.
+pub fn action_icon() -> Hsla {
+    rgb(0x8B92A5).into()
+}
+/// Message action icon hover disc.
+pub fn action_hover_bg() -> Hsla {
+    rgb(0x2A2D38).into()
+}
+/// Message action icon colour while its button is hovered.
+pub fn action_hover_icon() -> Hsla {
+    rgb(0xF2F3F5).into()
+}
+/// Short-lived success feedback (copied check mark).
+pub fn action_copied() -> Hsla {
+    rgb(0x5ED08E).into()
+}
+
+/// Small tooltip view used by top-bar and message action buttons.
 pub struct TooltipView {
     pub text: SharedString,
 }
@@ -157,14 +186,14 @@ pub struct TooltipView {
 impl Render for TooltipView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px(px(8.0))
+            .px(px(10.0))
             .py(px(5.0))
-            .rounded(px(6.0))
-            .bg(rgb(0x2B2B30))
+            .rounded(px(8.0))
+            .bg(tooltip_bg())
             .border_1()
-            .border_color(rgb(0x4A4A52))
+            .border_color(tooltip_border())
             .text_size(px(12.0))
-            .text_color(text_primary())
+            .text_color(tooltip_text())
             .font_family(UI_FONT)
             .child(self.text.clone())
     }

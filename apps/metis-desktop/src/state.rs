@@ -4,8 +4,10 @@
 //! decisions and preview queue semantics here makes them unit-testable without
 //! opening a GPUI window.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use metis_core::{AccessMode, MessageRole, SourceLink};
 
 /// How long after an IME composition commit the same physical key press is
@@ -407,6 +409,7 @@ pub struct DisplayMessage {
     pub content: String,
     pub sources: Vec<SourceLink>,
     pub streaming: bool,
+    pub created_at: DateTime<Utc>,
 }
 
 impl DisplayMessage {
@@ -417,6 +420,7 @@ impl DisplayMessage {
             content: content.into(),
             sources: Vec::new(),
             streaming: false,
+            created_at: Utc::now(),
         }
     }
 
@@ -427,6 +431,7 @@ impl DisplayMessage {
             content: content.into(),
             sources: Vec::new(),
             streaming: false,
+            created_at: Utc::now(),
         }
     }
 
@@ -437,8 +442,114 @@ impl DisplayMessage {
             content: content.into(),
             sources: Vec::new(),
             streaming: false,
+            created_at: Utc::now(),
         }
     }
+
+    pub fn with_created_at(mut self, created_at: DateTime<Utc>) -> Self {
+        self.created_at = created_at;
+        self
+    }
+}
+
+/// How long the copied check-mark feedback stays active before reverting.
+pub const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
+
+/// Which copy button produced the feedback state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyTarget {
+    Answer,
+    Question,
+}
+
+/// One active copy feedback entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyFeedback {
+    pub message_id: String,
+    pub target: CopyTarget,
+    pub started_at: Instant,
+}
+
+/// Pure state for message-level actions: short copy feedback and per-message
+/// source list expansion.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MessageActionState {
+    copied: Option<CopyFeedback>,
+    expanded_sources: BTreeSet<String>,
+}
+
+impl MessageActionState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a copy action and start its 1.5s feedback window.
+    pub fn mark_copied(&mut self, message_id: &str, target: CopyTarget, now: Instant) {
+        self.copied = Some(CopyFeedback {
+            message_id: message_id.to_string(),
+            target,
+            started_at: now,
+        });
+    }
+
+    /// Whether the given button is currently showing its copied feedback.
+    pub fn is_copied(&self, message_id: &str, target: CopyTarget, now: Instant) -> bool {
+        self.copied.as_ref().is_some_and(|feedback| {
+            feedback.message_id == message_id
+                && feedback.target == target
+                && now.saturating_duration_since(feedback.started_at) < COPY_FEEDBACK_DURATION
+        })
+    }
+
+    /// Drop expired copy feedback. Returns `true` when state changed and a
+    /// repaint is needed.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        let expired = self.copied.as_ref().is_some_and(|feedback| {
+            now.saturating_duration_since(feedback.started_at) >= COPY_FEEDBACK_DURATION
+        });
+        if expired {
+            self.copied = None;
+        }
+        expired
+    }
+
+    /// Toggle a message's source list expansion, independent of other
+    /// messages. Returns the new expanded state.
+    pub fn toggle_sources(&mut self, message_id: &str) -> bool {
+        if self.expanded_sources.contains(message_id) {
+            self.expanded_sources.remove(message_id);
+            false
+        } else {
+            self.expanded_sources.insert(message_id.to_string());
+            true
+        }
+    }
+
+    pub fn sources_expanded(&self, message_id: &str) -> bool {
+        self.expanded_sources.contains(message_id)
+    }
+
+    /// Clear all transient state (called when switching or clearing sessions).
+    pub fn clear(&mut self) {
+        self.copied = None;
+        self.expanded_sources.clear();
+    }
+}
+
+/// Compute the negative vertical scroll offset that aligns a message's top
+/// edge with the top of the conversation viewport.
+///
+/// `message_top` is the message's top offset inside the scroll content
+/// (in DIP). The result is clamped so content shorter than one screen yields
+/// `0.0` and offsets past the bottom stop at `-max_scroll`.
+pub fn scroll_offset_for_message_top(
+    message_top: f32,
+    content_height: f32,
+    viewport_height: f32,
+) -> f32 {
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    let target = message_top.max(0.0).min(max_scroll);
+    if target <= 0.0 { 0.0 } else { -target }
 }
 
 /// The welcome page is only shown for a genuinely empty, new session. Once a
@@ -1021,6 +1132,77 @@ mod tests {
         assert_eq!(toggle.switch_to_full_access(), AccessMode::FullAccess);
         assert_eq!(toggle.mode(), AccessMode::FullAccess);
         assert!(!toggle.menu_open());
+    }
+
+    #[test]
+    fn copy_feedback_is_per_button_and_expires_after_1_5s() {
+        let mut actions = MessageActionState::new();
+        let start = Instant::now();
+        actions.mark_copied("m1", CopyTarget::Answer, start);
+
+        assert!(actions.is_copied("m1", CopyTarget::Answer, start));
+        assert!(!actions.is_copied("m1", CopyTarget::Question, start));
+        assert!(!actions.is_copied("m2", CopyTarget::Answer, start));
+
+        let almost = start + COPY_FEEDBACK_DURATION - Duration::from_millis(1);
+        assert!(actions.is_copied("m1", CopyTarget::Answer, almost));
+        assert!(!actions.expire(almost));
+
+        let expired_at = start + COPY_FEEDBACK_DURATION;
+        assert!(!actions.is_copied("m1", CopyTarget::Answer, expired_at));
+        assert!(actions.expire(expired_at));
+        assert!(!actions.expire(expired_at));
+    }
+
+    #[test]
+    fn copy_feedback_latest_click_restarts_the_window() {
+        let mut actions = MessageActionState::new();
+        let start = Instant::now();
+        actions.mark_copied("m1", CopyTarget::Answer, start);
+        let second = start + Duration::from_millis(900);
+        actions.mark_copied("m1", CopyTarget::Question, second);
+
+        assert!(!actions.is_copied("m1", CopyTarget::Answer, second));
+        assert!(actions.is_copied("m1", CopyTarget::Question, second));
+        // The first click's deadline no longer clears the second window.
+        assert!(!actions.expire(start + COPY_FEEDBACK_DURATION));
+        assert!(actions.is_copied("m1", CopyTarget::Question, start + COPY_FEEDBACK_DURATION));
+        assert!(actions.expire(second + COPY_FEEDBACK_DURATION));
+    }
+
+    #[test]
+    fn sources_capsule_expands_independently_per_message() {
+        let mut actions = MessageActionState::new();
+        assert!(!actions.sources_expanded("a1"));
+        assert!(actions.toggle_sources("a1"));
+        assert!(actions.toggle_sources("a2"));
+        assert!(actions.sources_expanded("a1"));
+        assert!(actions.sources_expanded("a2"));
+
+        assert!(!actions.toggle_sources("a1"));
+        assert!(!actions.sources_expanded("a1"));
+        assert!(actions.sources_expanded("a2"));
+
+        actions.clear();
+        assert!(!actions.sources_expanded("a2"));
+    }
+
+    #[test]
+    fn scroll_to_top_offset_clamps_and_handles_short_content() {
+        // Normal alignment.
+        assert_eq!(scroll_offset_for_message_top(300.0, 2000.0, 600.0), -300.0);
+        // Past the bottom: clamped to max scroll.
+        assert_eq!(
+            scroll_offset_for_message_top(3000.0, 2000.0, 600.0),
+            -1400.0
+        );
+        // Content shorter than one screen: stay at 0.
+        assert_eq!(scroll_offset_for_message_top(120.0, 400.0, 600.0), 0.0);
+        // Exactly one screen.
+        assert_eq!(scroll_offset_for_message_top(120.0, 600.0, 600.0), 0.0);
+        // Negative or zero message top.
+        assert_eq!(scroll_offset_for_message_top(-40.0, 2000.0, 600.0), 0.0);
+        assert_eq!(scroll_offset_for_message_top(0.0, 2000.0, 600.0), 0.0);
     }
 
     #[test]

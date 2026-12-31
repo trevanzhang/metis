@@ -8,6 +8,7 @@
 pub mod fields;
 pub mod input;
 pub mod markdown_view;
+pub mod message_actions;
 pub mod text_layout;
 pub mod theme;
 
@@ -18,7 +19,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, EntityInputHandler, FocusHandle,
     Focusable, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -55,12 +56,12 @@ use crate::platform::windows::window::{
 use crate::runtime::RuntimeBridge;
 use crate::settings::DesktopSettings;
 use crate::state::{
-    AccessModeToggle, CommandEntry, DemoState, DisplayMessage, EnterAction, EscContext, EscOutcome,
-    FICTIONAL_LONG_DRAFT, MODEL_LABEL_MAX_CHARS, QueueModel, ReadingState, ResumeSession,
-    TextSelection, apply_stream_delta, command_menu_entries, command_menu_open,
-    fictional_resume_messages, fictional_resume_sessions, fictional_running_messages,
-    model_short_name, model_tooltip, parse_command_input, resolve_enter, resolve_esc,
-    should_show_welcome,
+    AccessModeToggle, COPY_FEEDBACK_DURATION, CommandEntry, CopyTarget, DemoState, DisplayMessage,
+    EnterAction, EscContext, EscOutcome, FICTIONAL_LONG_DRAFT, MODEL_LABEL_MAX_CHARS,
+    MessageActionState, QueueModel, ReadingState, ResumeSession, TextSelection, apply_stream_delta,
+    command_menu_entries, command_menu_open, fictional_resume_messages, fictional_resume_sessions,
+    fictional_running_messages, model_short_name, model_tooltip, parse_command_input,
+    resolve_enter, resolve_esc, scroll_offset_for_message_top, should_show_welcome,
 };
 
 use fields::{
@@ -207,6 +208,8 @@ pub struct MetisView {
 
     selection: Option<TextSelection>,
     copied_code_key: Option<String>,
+    message_actions: MessageActionState,
+    message_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     reading: ReadingState,
     scroll_handle: ScrollHandle,
 
@@ -291,6 +294,8 @@ impl MetisView {
             tool_steps_expanded: false,
             selection: None,
             copied_code_key: None,
+            message_actions: MessageActionState::new(),
+            message_bounds: Rc::new(RefCell::new(Vec::new())),
             reading: ReadingState::default(),
             scroll_handle: ScrollHandle::new(),
             command_dismissed: false,
@@ -774,6 +779,8 @@ impl MetisView {
             }
             if session_changed {
                 self.selection = None;
+                self.message_actions.clear();
+                self.message_bounds.borrow_mut().clear();
                 self.command_dismissed = false;
                 self.command_selected = 0;
                 self.tool_steps_expanded = false;
@@ -816,6 +823,8 @@ impl MetisView {
             self.is_new_session = true;
             self.messages.clear();
             self.selection = None;
+            self.message_actions.clear();
+            self.message_bounds.borrow_mut().clear();
             self.busy = false;
             self.active_run_id = None;
             self.active_assistant_id = None;
@@ -1386,6 +1395,8 @@ impl MetisView {
         self.demo_state = state;
         self.resume_sessions = self.fictional_sessions.clone();
         self.messages.clear();
+        self.message_actions.clear();
+        self.message_bounds.borrow_mut().clear();
         self.busy = false;
         self.active_run_id = None;
         self.active_assistant_id = None;
@@ -1530,6 +1541,8 @@ impl MetisView {
             self.session_title = None;
             self.is_new_session = true;
             self.messages.clear();
+            self.message_actions.clear();
+            self.message_bounds.borrow_mut().clear();
             self.busy = false;
             self.active_run_id = None;
             self.active_assistant_id = None;
@@ -1578,6 +1591,8 @@ impl MetisView {
             self.session_title = Some(session.title.clone());
             self.is_new_session = false;
             self.messages = messages_for_session(&session.id);
+            self.message_actions.clear();
+            self.message_bounds.borrow_mut().clear();
             self.busy = false;
             self.active_run_id = None;
             self.active_assistant_id = None;
@@ -1694,6 +1709,7 @@ impl MetisView {
             content: String::new(),
             sources: Vec::new(),
             streaming: true,
+            created_at: Utc::now(),
         });
         let generation = self.sim_generation;
         cx.spawn(async move |weak, cx| {
@@ -1941,6 +1957,94 @@ impl MetisView {
     fn jump_to_bottom(&mut self, cx: &mut Context<Self>) {
         self.reading.jump_to_bottom();
         self.scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    // ----- Message actions -------------------------------------------------
+
+    /// Regenerate an assistant reply.
+    ///
+    /// Phase 2B merge hook: switch to
+    /// `self.runtime.regenerate(&self.session_id, &message_id)` once the
+    /// runtime worker lands; currently falls back to the existing last-turn
+    /// retry path.
+    fn trigger_regenerate_message(&mut self, message_id: String, cx: &mut Context<Self>) {
+        // Phase 2B merge hook: switch to self.runtime.regenerate(&self.session_id, &message_id)
+        let _ = message_id;
+        let session_id = self.session_id.clone();
+        let result = self
+            .runtime
+            .backend()
+            .map(|backend| backend.retry_last(&session_id));
+        match result {
+            Some(Ok(())) => {
+                self.notice = None;
+                self.reading = ReadingState::default();
+            }
+            Some(Err(error)) => {
+                self.set_notice(NoticeLevel::Error, error, None);
+            }
+            None => self.set_notice(NoticeLevel::Error, "后台运行时未启动", None),
+        }
+        cx.notify();
+    }
+
+    /// Copy a message's raw content to the clipboard and show the 1.5s
+    /// `已复制` check-mark feedback.
+    fn copy_message_content(
+        &mut self,
+        message_id: &str,
+        content: &str,
+        target: CopyTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if content.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(content.to_string()));
+        self.message_actions
+            .mark_copied(message_id, target, Instant::now());
+        cx.notify();
+        cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(COPY_FEEDBACK_DURATION).await;
+            let _ = weak.update_in(cx, |view, _window, cx| {
+                if view.message_actions.expire(Instant::now()) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Align a message's top edge with the top of the conversation viewport,
+    /// updating the reading state so auto-scroll does not pull the view back
+    /// down.
+    fn scroll_message_to_top(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .messages
+            .iter()
+            .position(|message| message.id == message_id)
+        else {
+            return;
+        };
+        let container = self.scroll_handle.bounds();
+        let viewport_height = f32::from(container.size.height).max(0.0);
+        let max_scroll = f32::from(self.scroll_handle.max_offset().height).max(0.0);
+        let content_height = viewport_height + max_scroll;
+        let scroll_y = f32::from(self.scroll_handle.offset().y);
+        let message_top = {
+            let bounds = self.message_bounds.borrow();
+            let Some(item_bounds) = bounds.get(index) else {
+                return;
+            };
+            // Prepainted child bounds include the current scroll offset.
+            f32::from(item_bounds.top() - container.top()) - scroll_y
+        };
+        let offset = scroll_offset_for_message_top(message_top, content_height, viewport_height);
+        self.scroll_handle.set_offset(point(px(0.0), px(offset)));
+        self.reading.on_user_scroll((max_scroll + offset).max(0.0));
+        self.save_current_scroll_anchor();
         cx.notify();
     }
 
@@ -2728,8 +2832,13 @@ impl MetisView {
         let selection = self.selection.clone();
         let copied_key = self.copied_code_key.clone();
         let messages = self.messages.clone();
+        let now_local = Local::now();
+        let now_instant = Instant::now();
         let mut rendered: Vec<AnyElement> = Vec::new();
         for message in &messages {
+            let group_name = SharedString::from(format!("msg-{}", message.id));
+            let timestamp =
+                message_actions::format_message_timestamp(message.created_at, now_local);
             match message.role {
                 MessageRole::System => {
                     rendered.push(
@@ -2761,26 +2870,80 @@ impl MetisView {
                         selection.as_ref(),
                         copied_key.as_deref(),
                     );
+                    let copied = self.message_actions.is_copied(
+                        &message.id,
+                        CopyTarget::Question,
+                        now_instant,
+                    );
+                    let copy_id = SharedString::from(format!("msg-copy-question-{}", message.id));
+                    let copy_message_id = message.id.clone();
+                    let copy_content = message.content.clone();
+                    let copy_listener = cx.listener(
+                        move |this: &mut MetisView,
+                              _event: &ClickEvent,
+                              window: &mut Window,
+                              cx: &mut Context<MetisView>| {
+                            this.copy_message_content(
+                                &copy_message_id,
+                                &copy_content,
+                                CopyTarget::Question,
+                                window,
+                                cx,
+                            );
+                        },
+                    );
+                    let action_row = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(message_actions::hover_timestamp(
+                            group_name.clone(),
+                            timestamp,
+                            false,
+                        ))
+                        .child(message_actions::icon_button(
+                            copy_id,
+                            if copied {
+                                message_actions::IconKind::Check
+                            } else {
+                                message_actions::IconKind::Copy
+                            },
+                            message_actions::copy_tooltip(copied, CopyTarget::Question),
+                            copied,
+                            copy_listener,
+                        ));
                     rendered.push(
                         div()
+                            .id(SharedString::from(format!("msg-user-{}", message.id)))
+                            .group(group_name)
                             .flex()
                             .justify_end()
                             .w_full()
                             .child(
                                 div()
-                                    .rounded(px(14.0))
-                                    .bg(user_bubble())
-                                    .border_1()
-                                    .border_color(user_bubble_border())
-                                    .px(px(14.0))
-                                    .py(px(10.0))
-                                    .child(content),
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .rounded(px(14.0))
+                                            .bg(user_bubble())
+                                            .border_1()
+                                            .border_color(user_bubble_border())
+                                            .px(px(14.0))
+                                            .py(px(10.0))
+                                            .child(content),
+                                    )
+                                    .child(action_row),
                             )
                             .into_any_element(),
                     );
                 }
                 MessageRole::Assistant | MessageRole::Tool => {
                     let mut column = div()
+                        .id(SharedString::from(format!("msg-assistant-{}", message.id)))
+                        .group(group_name.clone())
                         .flex()
                         .flex_col()
                         .items_start()
@@ -2794,9 +2957,30 @@ impl MetisView {
                             selection.as_ref(),
                             copied_key.as_deref(),
                         ));
-                    if !message.sources.is_empty() {
+                    if message.role == MessageRole::Assistant {
+                        if !message.streaming
+                            && (!message.content.trim().is_empty() || !message.sources.is_empty())
+                        {
+                            column = column.child(self.render_ai_action_bar(
+                                message,
+                                &group_name,
+                                &timestamp,
+                                now_instant,
+                                cx,
+                            ));
+                        }
+                        if !message.sources.is_empty()
+                            && self.message_actions.sources_expanded(&message.id)
+                        {
+                            column = column.child(self.render_sources(
+                                &message.id,
+                                &message.sources,
+                                cx,
+                            ));
+                        }
+                    } else if !message.sources.is_empty() {
                         column =
-                            column.child(self.render_sources(&message.sources, conv_width, cx));
+                            column.child(self.render_sources(&message.id, &message.sources, cx));
                     }
                     rendered.push(column.into_any_element());
                 }
@@ -2804,6 +2988,7 @@ impl MetisView {
         }
 
         let scroll = self.scroll_handle.clone();
+        let message_bounds = self.message_bounds.clone();
         let conversation = div()
             .id("conversation-scroll")
             .flex_1()
@@ -2821,6 +3006,9 @@ impl MetisView {
                     .px(px(OUTER_PADDING))
                     .pt(px(8.0))
                     .pb(px(14.0))
+                    .on_children_prepainted(move |children, _window, _cx| {
+                        *message_bounds.borrow_mut() = children;
+                    })
                     .children(rendered),
             );
 
@@ -2834,16 +3022,144 @@ impl MetisView {
             .into_any_element()
     }
 
+    fn render_ai_action_bar(
+        &self,
+        message: &DisplayMessage,
+        group_name: &SharedString,
+        timestamp: &str,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut row = div().flex().items_center().gap(px(2.0)).w_full();
+
+        let regenerate_id = SharedString::from(format!("msg-regenerate-{}", message.id));
+        let regenerate_message_id = message.id.clone();
+        let regenerate_listener = cx.listener(
+            move |this: &mut MetisView,
+                  _event: &ClickEvent,
+                  _window: &mut Window,
+                  cx: &mut Context<MetisView>| {
+                this.trigger_regenerate_message(regenerate_message_id.clone(), cx);
+            },
+        );
+        row = row.child(message_actions::icon_button(
+            regenerate_id,
+            message_actions::IconKind::Regenerate,
+            "重做",
+            false,
+            regenerate_listener,
+        ));
+
+        let answer_copied = self
+            .message_actions
+            .is_copied(&message.id, CopyTarget::Answer, now);
+        let copy_id = SharedString::from(format!("msg-copy-answer-{}", message.id));
+        let copy_message_id = message.id.clone();
+        let copy_content = message.content.clone();
+        let copy_listener = cx.listener(
+            move |this: &mut MetisView,
+                  _event: &ClickEvent,
+                  window: &mut Window,
+                  cx: &mut Context<MetisView>| {
+                this.copy_message_content(
+                    &copy_message_id,
+                    &copy_content,
+                    CopyTarget::Answer,
+                    window,
+                    cx,
+                );
+            },
+        );
+        row = row.child(message_actions::icon_button(
+            copy_id,
+            if answer_copied {
+                message_actions::IconKind::Check
+            } else {
+                message_actions::IconKind::Copy
+            },
+            message_actions::copy_tooltip(answer_copied, CopyTarget::Answer),
+            answer_copied,
+            copy_listener,
+        ));
+
+        let scroll_id = SharedString::from(format!("msg-scroll-top-{}", message.id));
+        let scroll_message_id = message.id.clone();
+        let scroll_listener = cx.listener(
+            move |this: &mut MetisView,
+                  _event: &ClickEvent,
+                  _window: &mut Window,
+                  cx: &mut Context<MetisView>| {
+                this.scroll_message_to_top(&scroll_message_id, cx);
+            },
+        );
+        row = row.child(message_actions::icon_button(
+            scroll_id,
+            message_actions::IconKind::ArrowUp,
+            "将此消息滚动到顶部",
+            false,
+            scroll_listener,
+        ));
+
+        if !message.sources.is_empty() {
+            let expanded = self.message_actions.sources_expanded(&message.id);
+            let capsule_id = SharedString::from(format!("msg-sources-{}", message.id));
+            let sources_message_id = message.id.clone();
+            let toggle_listener = cx.listener(
+                move |this: &mut MetisView,
+                      _event: &ClickEvent,
+                      _window: &mut Window,
+                      cx: &mut Context<MetisView>| {
+                    this.message_actions.toggle_sources(&sources_message_id);
+                    cx.notify();
+                },
+            );
+            let mut capsule = div()
+                .id(capsule_id)
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(24.0))
+                .px(px(9.0))
+                .ml(px(4.0))
+                .rounded_full()
+                .border_1()
+                .border_color(if expanded { accent_border() } else { divider() })
+                .text_size(px(11.0))
+                .font_family(UI_FONT)
+                .text_color(if expanded { accent() } else { text_secondary() })
+                .cursor_pointer()
+                .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
+                .on_click(toggle_listener)
+                .child(message_actions::sources_capsule_label(
+                    message.sources.len(),
+                ));
+            capsule = if expanded {
+                capsule.bg(accent_soft())
+            } else {
+                capsule.bg(surface())
+            };
+            row = row.child(capsule);
+        }
+
+        row = row.child(message_actions::hover_timestamp(
+            group_name.clone(),
+            timestamp.to_string(),
+            true,
+        ));
+        row.into_any_element()
+    }
+
     fn render_sources(
         &self,
+        message_id: &str,
         sources: &[metis_core::SourceLink],
-        _conv_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut rows: Vec<AnyElement> = Vec::new();
-        for source in sources {
+        for (index, source) in sources.iter().enumerate() {
             let url = source.url.clone();
-            let source_row_id = SharedString::from(format!("source-row-{url}"));
+            let tooltip_url = source.url.clone();
+            let source_row_id = SharedString::from(format!("source-row-{message_id}-{index}"));
             let listener = cx.listener(
                 move |_this: &mut MetisView,
                       _event: &ClickEvent,
@@ -2852,55 +3168,59 @@ impl MetisView {
                     let _ = open_external_url(&url);
                 },
             );
-            let mut row = div()
-                .id(source_row_id)
+            let domain = message_actions::url_domain(&source.url);
+            let mut title_row = div()
                 .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .cursor_pointer()
-                .on_click(listener)
+                .items_center()
+                .gap(px(8.0))
+                .min_w(px(0.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
                         .font_family(UI_FONT)
-                        .text_color(accent())
-                        .underline()
+                        .text_color(text_primary())
+                        .truncate()
                         .child(source.title.clone()),
-                )
-                .child(
+                );
+            if !domain.is_empty() {
+                title_row = title_row.child(
                     div()
+                        .flex_none()
                         .text_size(px(11.0))
                         .font_family(MONO_FONT)
                         .text_color(text_muted())
-                        .truncate()
-                        .child(source.url.clone()),
-                );
-            if let Some(snippet) = &source.snippet {
-                row = row.child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_secondary())
-                        .child(snippet.clone()),
+                        .child(domain),
                 );
             }
-            rows.push(row.into_any_element());
+            rows.push(
+                div()
+                    .id(source_row_id)
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(surface_hover()))
+                    .tooltip(tooltip_string(tooltip_url))
+                    .on_click(listener)
+                    .child(title_row)
+                    .into_any_element(),
+            );
         }
         div()
             .w_full()
-            .pt(px(8.0))
-            .border_t_1()
+            .p(px(6.0))
+            .rounded(px(8.0))
+            .bg(surface())
+            .border_1()
             .border_color(divider())
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_muted())
-                    .child("来源（点击用默认浏览器打开）"),
-            )
+            .gap(px(2.0))
             .children(rows)
             .into_any_element()
     }
@@ -6205,6 +6525,8 @@ impl MetisView {
                 |this, _window, cx| {
                     if this.demo_mode {
                         this.messages.clear();
+                        this.message_actions.clear();
+                        this.message_bounds.borrow_mut().clear();
                         this.queue = QueueModel::new();
                         this.session_title = None;
                         this.is_new_session = true;
@@ -6218,6 +6540,8 @@ impl MetisView {
                         match result {
                             Some(Ok(_)) => {
                                 this.messages.clear();
+                                this.message_actions.clear();
+                                this.message_bounds.borrow_mut().clear();
                                 this.queue = QueueModel::new();
                                 this.session_title = None;
                                 this.is_new_session = true;
@@ -6781,6 +7105,7 @@ fn chat_message_to_display(
         content: message.content.clone(),
         sources: message.sources.clone(),
         streaming,
+        created_at: message.created_at,
     }
 }
 

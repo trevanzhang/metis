@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use crate::backend::BackendEvent;
+use crate::runtime::UiEvent;
 
 pub mod windows;
 
@@ -31,4 +32,7 @@ pub enum PlatformEvent {
     /// Backend events (snapshots, streaming `AppEvent`s, translation deltas,
     /// connection test results) forwarded from the Tokio runtime bridge.
     Backend(BackendEvent),
+    /// Completed background UI command (submit, session switch, settings,
+    /// search, ...) delivered from the ordered runtime workers.
+    Ui(UiEvent),
 }

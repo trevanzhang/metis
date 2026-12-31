@@ -16,7 +16,7 @@ pub mod text_layout;
 pub mod theme;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -40,7 +40,7 @@ use metis_core::{
 use crate::backend::{
     BackendEvent, McpSettingsInput, McpStateView, McpTestReport, ModelSettingsInput, Notice,
     NoticeAction, NoticeLevel, SessionSummary, SessionView, StateSnapshot, SubmitError,
-    TranslationEvent,
+    SubmitOutcomeView, TranslationEvent,
 };
 use crate::platform::PlatformEvent;
 
@@ -56,7 +56,7 @@ use crate::platform::windows::window::{
     hide_window, hwnd_from_raw, open_external_url, place_show_focus, restore_foreground,
     should_hide_now, show_and_focus, snapshot_placement,
 };
-use crate::runtime::RuntimeBridge;
+use crate::runtime::{MemoryActionKind, OperationKind, RuntimeBridge, SettingsApply, UiEvent};
 use crate::settings::{DesktopSettings, ThemePreference};
 use crate::state::{
     AccessModeToggle, COPY_FEEDBACK_DURATION, CopyTarget, DemoState, DisplayMessage, EnterAction,
@@ -157,6 +157,93 @@ impl TranslationUi {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+struct ResumeSearchState {
+    request_id: u64,
+    query: String,
+    pending: bool,
+    results: Vec<ResumeSession>,
+    session_epoch: u64,
+}
+
+impl ResumeSearchState {
+    fn active(&self) -> bool {
+        !self.query.is_empty()
+    }
+
+    fn invalidate(&mut self) {
+        self.request_id = self.request_id.wrapping_add(1);
+        self.query.clear();
+        self.pending = false;
+        self.results.clear();
+    }
+
+    /// Start a new request only when the query or session epoch changed.
+    /// Returns `None` for a stable input so holding a key or clicking inside
+    /// the field never re-runs the same SQLite query.
+    fn begin(&mut self, query: &str, session_epoch: u64) -> Option<u64> {
+        if !self.query.is_empty() && self.query == query && self.session_epoch == session_epoch {
+            return None;
+        }
+        self.request_id = self.request_id.wrapping_add(1);
+        self.query = query.to_string();
+        self.pending = true;
+        self.results.clear();
+        self.session_epoch = session_epoch;
+        Some(self.request_id)
+    }
+
+    fn matches(&self, query: &str, session_epoch: u64) -> bool {
+        !self.pending && self.query == query && self.session_epoch == session_epoch
+    }
+
+    fn mark_failed(&mut self, request_id: u64) {
+        if self.request_id == request_id {
+            self.pending = false;
+            self.results.clear();
+        }
+    }
+
+    fn apply_result(
+        &mut self,
+        request_id: u64,
+        query: &str,
+        session_epoch: u64,
+        results: Vec<ResumeSession>,
+    ) -> bool {
+        if !self.pending
+            || self.request_id != request_id
+            || self.query != query
+            || self.session_epoch != session_epoch
+        {
+            return false;
+        }
+        self.pending = false;
+        self.results = results;
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingSubmit {
+    session_hint: Option<String>,
+    session_epoch: u64,
+    content: String,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSteer {
+    session_id: String,
+    session_epoch: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSwitch {
+    origin: Option<String>,
+    /// `None` represents a newly created session whose id is not known yet.
+    target: Option<String>,
+}
+
 /// Dependencies handed to the view by `main` once the platform services and
 /// Tokio bridge are running.
 pub struct ViewDeps {
@@ -182,7 +269,6 @@ struct TopBarIconSpec {
 }
 
 pub struct MetisView {
-    paths: AppPaths,
     settings: DesktopSettings,
     resolved_theme: ResolvedTheme,
     env_theme_override: Option<String>,
@@ -211,6 +297,12 @@ pub struct MetisView {
     loaded_session_id: Option<String>,
     last_loaded_draft: String,
     pending_scroll_restore: Option<f32>,
+    session_epoch: u64,
+    request_counter: u64,
+    resume_search: ResumeSearchState,
+    pending_submits: HashMap<u64, PendingSubmit>,
+    pending_steers: HashMap<u64, PendingSteer>,
+    pending_switches: VecDeque<PendingSwitch>,
 
     messages: Vec<DisplayMessage>,
     fictional_sessions: Vec<ResumeSession>,
@@ -282,7 +374,6 @@ impl MetisView {
         );
         theme::set_active_theme(resolved_theme);
         let mut view = Self {
-            paths: deps.paths,
             settings: deps.settings,
             resolved_theme,
             env_theme_override,
@@ -309,6 +400,12 @@ impl MetisView {
             loaded_session_id: Some("__uninitialized__".into()),
             last_loaded_draft: String::new(),
             pending_scroll_restore: None,
+            session_epoch: 0,
+            request_counter: 0,
+            resume_search: ResumeSearchState::default(),
+            pending_submits: HashMap::new(),
+            pending_steers: HashMap::new(),
+            pending_switches: VecDeque::new(),
             messages: Vec::new(),
             fictional_sessions,
             resume_sessions: Vec::new(),
@@ -567,8 +664,8 @@ impl MetisView {
         {
             self.settings.remember_placement(&key, placement);
         }
-        if let Err(error) = self.settings.save(&self.paths) {
-            tracing::warn!(%error, "failed to persist desktop settings");
+        if !self.runtime.save_desktop_settings(self.settings.clone()) {
+            tracing::warn!("failed to queue desktop settings save");
         }
     }
 
@@ -584,6 +681,7 @@ impl MetisView {
         self.save_current_scroll_anchor();
         self.save_composer_draft();
         self.persist_settings();
+        self.runtime.request_flush();
         if self.hwnd != 0 {
             hide_window(hwnd_from_raw(self.hwnd));
         }
@@ -675,12 +773,18 @@ impl MetisView {
                 self.show_window("second-instance", window, cx);
             }
             PlatformEvent::Backend(event) => self.handle_backend_event(event, window, cx),
+            PlatformEvent::Ui(event) => self.handle_ui_event(event, window, cx),
         }
     }
 
     fn next_message_id(&mut self) -> u64 {
         self.message_counter += 1;
         self.message_counter
+    }
+
+    fn next_request_id(&mut self) -> u64 {
+        self.request_counter = self.request_counter.wrapping_add(1);
+        self.request_counter
     }
 
     fn current_session(&self) -> Option<&SessionView> {
@@ -725,24 +829,14 @@ impl MetisView {
         }
     }
 
-    /// Ask the backend to re-scan memory files and skill roots, then update the
-    /// local snapshot immediately (the backend also broadcasts a snapshot).
+    /// Ask the backend to re-scan memory files and skill roots on the ordered
+    /// worker; the resulting snapshot arrives through the platform channel.
     fn refresh_memory_skills_state(&mut self) {
         if self.demo_mode {
             return;
         }
-        if let Some(backend) = self.runtime.backend() {
-            self.snapshot.memory_skills = backend.refresh_memory_skills();
-        }
-    }
-
-    /// Refresh the memory/skills snapshot from disk without broadcasting.
-    fn sync_memory_skills_from_disk(&mut self) {
-        if self.demo_mode {
-            return;
-        }
-        if let Some(backend) = self.runtime.backend() {
-            self.snapshot.memory_skills = backend.snapshot().memory_skills;
+        if let Err(error) = self.runtime.refresh_memory_skills() {
+            tracing::warn!(%error, "failed to queue memory/skills refresh");
         }
     }
 
@@ -750,13 +844,14 @@ impl MetisView {
         self.input.set_content("");
         self.command_dismissed = false;
         self.command_selected = 0;
+        self.sync_resume_search();
         self.open_settings_tab(SettingsTab::MemorySkills);
         window.focus(&self.focus_handle);
         cx.notify();
     }
 
-    /// Switch the builtin-tool access mode through the backend (persisted to
-    /// `config.toml`) or locally in demo mode.
+    /// Switch the builtin-tool access mode through the ordered worker
+    /// (persisted to `config.toml`) or locally in demo mode.
     fn set_access_mode(&mut self, mode: AccessMode, cx: &mut Context<Self>) {
         if self.demo_mode {
             self.access_mode_toggle.select(mode);
@@ -764,23 +859,15 @@ impl MetisView {
             cx.notify();
             return;
         }
-        let result = self
-            .runtime
-            .backend()
-            .map(|backend| backend.set_access_mode(mode));
-        match result {
-            Some(Ok(())) => {
+        match self.runtime.set_access_mode(mode) {
+            Ok(()) => {
+                // Show the selection immediately; the result event confirms
+                // or rolls the toggle back to the last snapshot mode.
                 self.access_mode_toggle.select(mode);
-                self.snapshot.access_mode = mode;
-                self.notice = None;
             }
-            Some(Err(error)) => {
+            Err(error) => {
                 self.access_mode_toggle.close_menu();
                 self.set_notice(NoticeLevel::Error, error, None);
-            }
-            None => {
-                self.access_mode_toggle.close_menu();
-                self.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
             }
         }
         cx.notify();
@@ -829,6 +916,20 @@ impl MetisView {
         let previous = self.loaded_session_id.clone();
         let session_changed = previous.as_deref() != active.as_deref()
             || previous.as_deref() == Some("__uninitialized__");
+        // A first-turn submit creates the backend session behind the user's
+        // back. Its snapshot belongs to the pending submit and must not reset
+        // the composer or drop text typed after pressing Enter.
+        let linked_first_turn = session_changed
+            && previous.is_none()
+            && active.is_some()
+            && snapshot.current.as_ref().is_some_and(|current| {
+                self.pending_submits.values().any(|pending| {
+                    pending.session_hint.is_none()
+                        && current.messages.iter().any(|message| {
+                            message.role == MessageRole::User && message.content == pending.content
+                        })
+                })
+            });
         if let Some(current) = snapshot.current.clone() {
             self.session_id = current.id.clone();
             self.session_title = if current.messages.is_empty() && current.title == "新会话" {
@@ -872,38 +973,50 @@ impl MetisView {
                 self.command_selected = 0;
                 self.tool_steps_expanded = false;
                 self.access_mode_toggle.close_menu();
-                if let Some(anchor) = current
-                    .scroll_anchor
-                    .as_deref()
-                    .and_then(|value| value.parse::<f32>().ok())
-                {
-                    self.pending_scroll_restore = Some(anchor);
-                    self.reading = ReadingState {
-                        at_bottom: false,
-                        user_reading_history: true,
-                    };
+                if linked_first_turn {
+                    // Keep the locally owned composer contents and the current
+                    // epoch so the pending submit result still belongs here.
+                    self.loaded_session_id = active.clone();
+                    if let Some(active_id) = active.as_deref() {
+                        self.bind_composer_draft_to_session(active_id);
+                    }
+                    if self.temporary_card.is_none() {
+                        self.active_field = FieldId::Composer;
+                    }
+                    if self.reading.should_auto_scroll() && !current.messages.is_empty() {
+                        self.scroll_handle.scroll_to_bottom();
+                    }
                 } else {
-                    self.pending_scroll_restore = Some(-1.0);
-                    self.reading = ReadingState::default();
-                }
-                self.input.set_content(current.draft.clone());
-                self.last_loaded_draft = current.draft.clone();
-                self.loaded_session_id = active.clone();
-                if self.temporary_card.is_none() {
-                    self.active_field = FieldId::Composer;
-                }
-            } else {
-                if self.input.content == self.last_loaded_draft
-                    && current.draft != self.last_loaded_draft
-                {
+                    self.session_epoch = self.session_epoch.wrapping_add(1);
+                    if let Some(anchor) = current
+                        .scroll_anchor
+                        .as_deref()
+                        .and_then(|value| value.parse::<f32>().ok())
+                    {
+                        self.pending_scroll_restore = Some(anchor);
+                        self.reading = ReadingState {
+                            at_bottom: false,
+                            user_reading_history: true,
+                        };
+                    } else {
+                        self.pending_scroll_restore = Some(-1.0);
+                        self.reading = ReadingState::default();
+                    }
                     self.input.set_content(current.draft.clone());
                     self.last_loaded_draft = current.draft.clone();
+                    self.loaded_session_id = active.clone();
+                    if self.temporary_card.is_none() {
+                        self.active_field = FieldId::Composer;
+                    }
                 }
-                if self.reading.should_auto_scroll() && !current.messages.is_empty() {
-                    self.scroll_handle.scroll_to_bottom();
-                }
+            } else if self.reading.should_auto_scroll() && !current.messages.is_empty() {
+                // The local composer is authoritative for an unchanged
+                // session: snapshots never overwrite in-progress input and
+                // stale snapshots cannot resurrect an already-sent draft.
+                self.scroll_handle.scroll_to_bottom();
             }
         } else if session_changed {
+            self.session_epoch = self.session_epoch.wrapping_add(1);
             self.loaded_session_id = None;
             self.session_id.clear();
             self.session_title = None;
@@ -928,8 +1041,28 @@ impl MetisView {
         }
         self.access_mode_toggle
             .sync_from_backend(snapshot.access_mode);
+        let resume_history_changed = snapshot.sessions != self.snapshot.sessions;
+        if resume_history_changed && self.resume_search.active() {
+            // History or draft presence changed while `/resume <query>` is
+            // cached: drop the stale result set and let the sync below issue
+            // a fresh request for the same input.
+            self.resume_search.invalidate();
+            self.runtime.cancel_session_search();
+        }
+        while let Some(front) = self.pending_switches.front() {
+            let resolved = match &front.target {
+                Some(target) => active.as_deref() == Some(target.as_str()),
+                None => active.is_some() && active != front.origin,
+            };
+            if resolved {
+                self.pending_switches.pop_front();
+            } else {
+                break;
+            }
+        }
         self.snapshot = snapshot;
         self.sync_settings_fields_from_snapshot();
+        self.sync_resume_search();
         cx.notify();
     }
 
@@ -1053,6 +1186,334 @@ impl MetisView {
         cx.notify();
     }
 
+    fn handle_ui_event(&mut self, event: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.demo_mode {
+            return;
+        }
+        match event {
+            UiEvent::Submit {
+                request_id,
+                session_hint: _,
+                resolved_session_id,
+                content: _,
+                result,
+            } => {
+                let pending = self.pending_submits.remove(&request_id);
+                let same_session = pending
+                    .as_ref()
+                    .is_some_and(|entry| entry.session_epoch == self.session_epoch);
+                match result {
+                    Ok(outcome) => {
+                        if same_session {
+                            // For a first-turn send, bind the new backend
+                            // session before its snapshot is applied so the
+                            // snapshot stays in the same-session path and
+                            // never loads an empty draft over newer typing.
+                            if let Some(entry) = pending.as_ref()
+                                && entry.session_hint.is_none()
+                                && self.loaded_session_id.is_none()
+                            {
+                                let (new_session_id, started) = match outcome {
+                                    SubmitOutcomeView::Started { session_id, .. } => {
+                                        (session_id, true)
+                                    }
+                                    SubmitOutcomeView::Queued { session_id, .. } => {
+                                        (session_id, false)
+                                    }
+                                };
+                                self.loaded_session_id = Some(new_session_id.clone());
+                                self.session_id = new_session_id.clone();
+                                // New typing that happened while the first
+                                // turn was in flight belongs to this session.
+                                self.bind_composer_draft_to_session(&new_session_id);
+                                if started {
+                                    self.reading.jump_to_bottom();
+                                    self.scroll_handle.scroll_to_bottom();
+                                }
+                            } else if matches!(outcome, SubmitOutcomeView::Started { .. }) {
+                                self.reading.jump_to_bottom();
+                                self.scroll_handle.scroll_to_bottom();
+                            }
+                            self.command_dismissed = false;
+                            self.command_selected = 0;
+                            self.mark_first_char();
+                            // The composer was cleared optimistically when
+                            // the send was queued. Any text present now was
+                            // typed after the send (even if it happens to
+                            // equal the sent text) and must be kept.
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(entry) = pending.as_ref().filter(|_| same_session) {
+                            // A first-turn failure may still have created a
+                            // backend session before failing. Adopt its id so
+                            // restored/new text stays bound to that session and
+                            // the matching snapshot cannot overwrite it.
+                            if entry.session_hint.is_none()
+                                && self.loaded_session_id.is_none()
+                                && let Some(session_id) = resolved_session_id.as_ref()
+                            {
+                                self.loaded_session_id = Some(session_id.clone());
+                                self.session_id = session_id.clone();
+                            }
+                            if self.editing_queue_id.is_none() {
+                                let restored =
+                                    merged_failed_submit_text(&entry.content, &self.input.content);
+                                self.input.set_content(restored);
+                                self.last_loaded_draft = self.input.content.clone();
+                                self.command_dismissed = false;
+                                self.command_selected = 0;
+                                self.after_field_changed(FieldId::Composer, window, cx);
+                            }
+                        } else if let Some(entry) = pending.as_ref() {
+                            // Switched away while the submit failed: retain
+                            // the unsent message as the old session's draft
+                            // (or the session the backend created for it).
+                            if let Some(session_id) =
+                                entry.session_hint.as_ref().or(resolved_session_id.as_ref())
+                            {
+                                let _ = self
+                                    .runtime
+                                    .queue_draft(session_id.clone(), entry.content.clone());
+                            }
+                        }
+                        match error {
+                            SubmitError::Empty => {}
+                            SubmitError::ModelNotConfigured(message) => {
+                                self.set_notice(
+                                    NoticeLevel::Warning,
+                                    message,
+                                    Some(NoticeAction::OpenModelSettings),
+                                );
+                            }
+                            SubmitError::Internal(message) => {
+                                self.set_notice(NoticeLevel::Error, message, None);
+                            }
+                        }
+                    }
+                }
+            }
+            UiEvent::Steer {
+                request_id,
+                session_id,
+                content,
+                result,
+            } => {
+                let pending = self.pending_steers.remove(&request_id);
+                let same_session = pending.as_ref().is_some_and(|entry| {
+                    entry.session_epoch == self.session_epoch && entry.session_id == session_id
+                });
+                if same_session {
+                    match result {
+                        Ok(()) => {
+                            if self.input.content.trim() == content {
+                                self.input.set_content("");
+                                self.command_dismissed = false;
+                                self.command_selected = 0;
+                                self.after_field_changed(FieldId::Composer, window, cx);
+                            }
+                        }
+                        Err(error) => {
+                            self.set_notice(NoticeLevel::Warning, error, None);
+                        }
+                    }
+                }
+            }
+            UiEvent::Operation { kind, result } => match kind {
+                OperationKind::AccessMode(mode) => match result {
+                    Ok(()) => {
+                        self.access_mode_toggle.select(mode);
+                        self.snapshot.access_mode = mode;
+                        self.notice = None;
+                    }
+                    Err(error) => {
+                        self.access_mode_toggle.close_menu();
+                        self.access_mode_toggle
+                            .sync_from_backend(self.snapshot.access_mode);
+                        self.set_notice(NoticeLevel::Error, error, None);
+                    }
+                },
+                OperationKind::NewSession | OperationKind::SwitchSession => match result {
+                    Ok(()) => {
+                        self.temporary_card = None;
+                        self.active_field = FieldId::Composer;
+                        window.focus(&self.focus_handle);
+                    }
+                    Err(error) => {
+                        self.pending_switches.pop_front();
+                        self.set_notice(NoticeLevel::Error, error, None);
+                    }
+                },
+                OperationKind::ResumeQueue
+                | OperationKind::RetryLast
+                | OperationKind::ResolveApproval => match result {
+                    Ok(()) => self.notice = None,
+                    Err(error) => self.set_notice(NoticeLevel::Error, error, None),
+                },
+                OperationKind::CancelActive => {
+                    if let Err(error) = result {
+                        self.set_notice(NoticeLevel::Warning, error, None);
+                    }
+                }
+                OperationKind::EditQueued | OperationKind::DeleteQueued => {
+                    if let Err(error) = result {
+                        self.set_notice(NoticeLevel::Error, error, None);
+                    }
+                }
+                OperationKind::ClearHistory => match result {
+                    Ok(()) => {
+                        self.messages.clear();
+                        self.message_actions.clear();
+                        self.message_bounds.borrow_mut().clear();
+                        self.queue = QueueModel::new();
+                        self.session_title = None;
+                        self.is_new_session = true;
+                        self.busy = false;
+                        self.active_run_id = None;
+                        self.active_assistant_id = None;
+                        self.editing_queue_id = None;
+                        self.composer_before_edit = None;
+                        self.translation.reset();
+                        self.confirm_clear_history = false;
+                        self.set_notice(NoticeLevel::Info, "已清除本地历史", None);
+                    }
+                    Err(error) => {
+                        self.confirm_clear_history = false;
+                        self.set_notice(NoticeLevel::Error, error, None);
+                    }
+                },
+            },
+            UiEvent::Settings { action, result } => match action {
+                SettingsApply::SaveModel => match result {
+                    Ok(()) => {
+                        self.settings_dirty = false;
+                        self.set_field_text(FieldId::ModelApiKey, "");
+                        self.settings_error = None;
+                        self.settings_info = Some("模型配置已保存".to_string());
+                    }
+                    Err(error) => {
+                        self.settings_error = Some(error);
+                        self.settings_info = None;
+                    }
+                },
+                SettingsApply::ClearModelKey => match result {
+                    Ok(()) => {
+                        self.set_field_text(FieldId::ModelApiKey, "");
+                        self.model_test_result = None;
+                        self.settings_error = None;
+                        self.settings_info = Some("模型 API Key 已清除".to_string());
+                    }
+                    Err(error) => {
+                        self.settings_error = Some(error);
+                        self.settings_info = None;
+                    }
+                },
+                SettingsApply::SaveMcp => match result {
+                    Ok(()) => {
+                        self.settings_dirty = false;
+                        self.set_field_text(FieldId::McpToken, "");
+                        self.mcp_test_result = None;
+                        self.settings_error = None;
+                        self.settings_info = Some("MCP 配置已保存".to_string());
+                    }
+                    Err(error) => {
+                        self.settings_error = Some(error);
+                        self.settings_info = None;
+                    }
+                },
+                SettingsApply::ClearMcpToken => match result {
+                    Ok(()) => {
+                        self.set_field_text(FieldId::McpToken, "");
+                        self.mcp_test_result = None;
+                        self.settings_error = None;
+                        self.settings_info = Some("MCP Bearer Token 已清除".to_string());
+                    }
+                    Err(error) => {
+                        self.settings_error = Some(error);
+                        self.settings_info = None;
+                    }
+                },
+                SettingsApply::SaveHotkey => {
+                    if let Err(error) = result {
+                        self.settings_error = Some(format!("保存快捷键到统一配置失败：{error}"));
+                        self.settings_info = None;
+                    }
+                }
+            },
+            UiEvent::Memory { action, result } => match (action, result) {
+                (MemoryActionKind::AddFact, Ok(message)) => {
+                    self.set_field_text(FieldId::MemoryFactInput, "");
+                    self.settings_error = None;
+                    self.settings_info = Some(message);
+                    self.after_field_changed(FieldId::MemoryFactInput, window, cx);
+                }
+                (MemoryActionKind::AddFact, Err(error)) => {
+                    self.settings_info = None;
+                    self.settings_error = Some(error);
+                    self.after_field_changed(FieldId::MemoryFactInput, window, cx);
+                }
+                (MemoryActionKind::OpenPath | MemoryActionKind::Refresh, Ok(_)) => {
+                    self.settings_error = None;
+                }
+                (_, Ok(message)) => {
+                    self.settings_error = None;
+                    self.settings_info = Some(message);
+                }
+                (_, Err(error)) => {
+                    self.settings_info = None;
+                    self.settings_error = Some(error);
+                }
+            },
+            UiEvent::TranslationStart {
+                request_id: _,
+                source,
+                result,
+            } => {
+                if let Err(error) = result
+                    && self.translation.source == source
+                {
+                    self.translation.error = Some(error);
+                    self.translation.running = false;
+                }
+            }
+            UiEvent::TranslationCommit {
+                request_id: _,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.translation.committed = true;
+                    self.translation.error = None;
+                    self.set_notice(NoticeLevel::Info, "译文已加入当前对话", None);
+                    self.close_temporary_card();
+                }
+                Err(error) => {
+                    self.translation.error = Some(error);
+                }
+            },
+            UiEvent::SessionSearch {
+                request_id,
+                query,
+                result,
+            } => {
+                let hits = match result {
+                    Ok(hits) => hits,
+                    Err(error) => {
+                        tracing::warn!(%error, "session search failed");
+                        Vec::new()
+                    }
+                };
+                let results = hits.iter().map(summary_to_resume).collect();
+                if self
+                    .resume_search
+                    .apply_result(request_id, &query, self.session_epoch, results)
+                {
+                    self.command_selected = 0;
+                }
+            }
+        }
+        cx.notify();
+    }
+
     // ----- Field state helpers --------------------------------------------
 
     fn state(&self, field: FieldId) -> &InputState {
@@ -1149,10 +1610,53 @@ impl MetisView {
             .active_session_id
             .clone()
             .or_else(|| (!self.session_id.is_empty()).then(|| self.session_id.clone()));
-        if let Some(session_id) = session_id
-            && let Some(backend) = self.runtime.backend()
-        {
-            let _ = backend.save_draft(&session_id, &self.input.content);
+        if let Some(session_id) = session_id {
+            let _ = self
+                .runtime
+                .queue_draft(session_id, self.input.content.clone());
+        }
+    }
+
+    /// Attach text typed while a first-turn submit was creating its session
+    /// to the newly created session so it is not left without a draft target.
+    fn bind_composer_draft_to_session(&mut self, session_id: &str) {
+        if self.demo_mode || self.editing_queue_id.is_some() || self.input.content.is_empty() {
+            return;
+        }
+        self.last_loaded_draft = self.input.content.clone();
+        let _ = self
+            .runtime
+            .queue_draft(session_id.to_string(), self.input.content.clone());
+    }
+
+    fn resume_search_query(&self) -> Option<String> {
+        if self.demo_mode {
+            return None;
+        }
+        let cmd = parse_command_input(&self.input.content)?;
+        if cmd.name.eq_ignore_ascii_case("resume") && !cmd.args.is_empty() {
+            Some(cmd.args)
+        } else {
+            None
+        }
+    }
+
+    fn sync_resume_search(&mut self) {
+        let epoch = self.session_epoch;
+        match self.resume_search_query() {
+            Some(query) => {
+                if let Some(request_id) = self.resume_search.begin(&query, epoch)
+                    && !self.runtime.request_session_search(request_id, query)
+                {
+                    self.resume_search.mark_failed(request_id);
+                }
+            }
+            None => {
+                if self.resume_search.active() {
+                    self.resume_search.invalidate();
+                    self.runtime.cancel_session_search();
+                }
+            }
         }
     }
 
@@ -1183,6 +1687,7 @@ impl MetisView {
             self.input_layout = Some(layout);
             self.command_selected = 0;
             self.save_composer_draft();
+            self.sync_resume_search();
         } else {
             self.field_layouts.insert(field, layout);
             if field != FieldId::TranslateInput && field != FieldId::MemoryFactInput {
@@ -1401,7 +1906,7 @@ impl MetisView {
         cx.notify();
     }
 
-    fn handle_steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_steer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.content.trim().to_string();
         if text.is_empty() {
             return;
@@ -1419,23 +1924,24 @@ impl MetisView {
             return;
         }
         if self.busy && !self.session_id.is_empty() {
-            let Some(backend) = self.runtime.backend() else {
-                self.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+            if !self.pending_switches.is_empty() {
                 cx.notify();
                 return;
-            };
-            match backend.steer(&self.session_id, text) {
-                Ok(()) => {
-                    self.input.set_content("");
-                    self.command_dismissed = false;
-                    self.command_selected = 0;
-                    self.after_field_changed(FieldId::Composer, window, cx);
-                }
-                Err(error) => {
-                    self.set_notice(NoticeLevel::Warning, error, None);
-                    cx.notify();
-                }
             }
+            let request_id = self.next_request_id();
+            let session_id = self.session_id.clone();
+            self.pending_steers.insert(
+                request_id,
+                PendingSteer {
+                    session_id: session_id.clone(),
+                    session_epoch: self.session_epoch,
+                },
+            );
+            if let Err(error) = self.runtime.steer(request_id, session_id, text) {
+                self.pending_steers.remove(&request_id);
+                self.set_notice(NoticeLevel::Error, error, None);
+            }
+            cx.notify();
         } else {
             self.set_notice(NoticeLevel::Info, "当前没有运行中的任务可以调整", None);
             cx.notify();
@@ -1464,13 +1970,8 @@ impl MetisView {
         if session_id.is_empty() {
             return;
         }
-        let Some(backend) = self.runtime.backend() else {
-            self.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
-            cx.notify();
-            return;
-        };
-        if let Err(error) = backend.cancel_active(&session_id) {
-            self.set_notice(NoticeLevel::Warning, error, None);
+        if let Err(error) = self.runtime.cancel_active(session_id) {
+            self.set_notice(NoticeLevel::Error, error, None);
         }
         cx.notify();
     }
@@ -1615,12 +2116,12 @@ impl MetisView {
             return;
         }
         let y = f32::from(self.scroll_handle.offset().y);
-        if let Some(backend) = self.runtime.backend() {
-            let _ = backend.save_scroll_anchor(&session_id, Some(format!("{y:.2}")));
-        }
+        let _ = self
+            .runtime
+            .queue_scroll_anchor(session_id, Some(format!("{y:.2}")));
     }
 
-    fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn new_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.demo_mode {
             self.sim_generation += 1;
             self.simulate_task = None;
@@ -1651,17 +2152,14 @@ impl MetisView {
         }
         self.save_current_scroll_anchor();
         self.save_composer_draft();
-        let result = match self.runtime.backend() {
-            Some(backend) => backend.new_session().map(|_| ()),
-            None => Err("后台运行时未启动".to_string()),
-        };
-        match result {
-            Ok(()) => {
-                self.temporary_card = None;
-                self.active_field = FieldId::Composer;
-                window.focus(&self.focus_handle);
-            }
-            Err(error) => self.set_notice(NoticeLevel::Error, error, None),
+        let origin = self.snapshot.active_session_id.clone();
+        if let Err(error) = self.runtime.new_session() {
+            self.set_notice(NoticeLevel::Error, error, None);
+        } else {
+            self.pending_switches.push_back(PendingSwitch {
+                origin,
+                target: None,
+            });
         }
         cx.notify();
     }
@@ -1669,7 +2167,7 @@ impl MetisView {
     fn resume_session(
         &mut self,
         session: &ResumeSession,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.demo_mode {
@@ -1702,17 +2200,14 @@ impl MetisView {
         }
         self.save_current_scroll_anchor();
         self.save_composer_draft();
-        let result = match self.runtime.backend() {
-            Some(backend) => backend.switch_session(&session.id),
-            None => Err("后台运行时未启动".to_string()),
-        };
-        match result {
-            Ok(()) => {
-                self.temporary_card = None;
-                self.active_field = FieldId::Composer;
-                window.focus(&self.focus_handle);
-            }
-            Err(error) => self.set_notice(NoticeLevel::Error, error, None),
+        let origin = self.snapshot.active_session_id.clone();
+        if let Err(error) = self.runtime.switch_session(session.id.clone()) {
+            self.set_notice(NoticeLevel::Error, error, None);
+        } else {
+            self.pending_switches.push_back(PendingSwitch {
+                origin,
+                target: Some(session.id.clone()),
+            });
         }
         cx.notify();
     }
@@ -1724,10 +2219,8 @@ impl MetisView {
             return self.resume_sessions.clone();
         };
         if cmd.name.eq_ignore_ascii_case("resume") && !cmd.args.is_empty() && !self.demo_mode {
-            if let Some(backend) = self.runtime.backend()
-                && let Ok(hits) = backend.search_sessions(&cmd.args)
-            {
-                return hits.iter().map(summary_to_resume).collect();
+            if self.resume_search.matches(&cmd.args, self.session_epoch) {
+                return self.resume_search.results.clone();
             }
             return Vec::new();
         }
@@ -1852,12 +2345,38 @@ impl MetisView {
             self.commit_queue_edit(cx);
             return;
         }
+        if !self.pending_switches.is_empty() {
+            // A queued session switch/new-session will change the active
+            // session before any submit enqueued after it, so sending now
+            // could deliver the visible draft to the wrong session.
+            cx.notify();
+            return;
+        }
         if self.command_menu_visible() {
             let entries = self.slash_entries();
             if let Some(entry) = entries.get(self.command_selected).cloned() {
                 self.execute_command_entry(entry, window, cx);
                 return;
             }
+        }
+        if self.resume_search_query().is_some() {
+            // `/resume <keyword>` is a local command: while its background
+            // search is pending (or when it has no selectable hit) Enter must
+            // never fall through and send the command text to the model.
+            self.sync_resume_search();
+            cx.notify();
+            return;
+        }
+        if self
+            .pending_submits
+            .values()
+            .any(|pending| pending.session_hint.is_none())
+        {
+            // The first-turn submit has not told us its session id yet.
+            // Wait for it so a follow-up send cannot target the wrong
+            // session or let a queue commit clear newly typed text.
+            cx.notify();
+            return;
         }
         let text = self.input.content.trim().to_string();
         if text.is_empty() {
@@ -1888,51 +2407,59 @@ impl MetisView {
             cx.notify();
             return;
         }
-        let Some(backend) = self.runtime.backend() else {
+        if !self.runtime.is_running() {
+            let message = self
+                .runtime
+                .startup_error()
+                .map(str::to_string)
+                .unwrap_or_else(|| "后台运行时未启动".to_string());
+            self.set_notice(NoticeLevel::Error, message, None);
+            cx.notify();
+            return;
+        }
+        let request_id = self.next_request_id();
+        let session_hint = self
+            .snapshot
+            .active_session_id
+            .clone()
+            .or_else(|| (!self.session_id.is_empty()).then(|| self.session_id.clone()));
+        let submitted = text.clone();
+        if !self
+            .runtime
+            .submit_message(request_id, session_hint.clone(), submitted.clone())
+        {
             self.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
             cx.notify();
             return;
-        };
-        match backend.submit_message(text) {
-            Ok(outcome) => {
-                self.input.set_content("");
-                self.command_dismissed = false;
-                self.command_selected = 0;
-                self.selection = None;
-                self.last_loaded_draft.clear();
-                self.mark_first_char();
-                if matches!(outcome, crate::backend::SubmitOutcomeView::Started { .. }) {
-                    self.reading.jump_to_bottom();
-                    self.scroll_handle.scroll_to_bottom();
-                }
-                cx.notify();
-            }
-            Err(SubmitError::Empty) => {}
-            Err(SubmitError::ModelNotConfigured(message)) => {
-                self.set_notice(
-                    NoticeLevel::Warning,
-                    message,
-                    Some(NoticeAction::OpenModelSettings),
-                );
-                cx.notify();
-            }
-            Err(SubmitError::Internal(message)) => {
-                self.set_notice(NoticeLevel::Error, message, None);
-                cx.notify();
-            }
         }
+        self.pending_submits.insert(
+            request_id,
+            PendingSubmit {
+                session_hint,
+                session_epoch: self.session_epoch,
+                content: submitted,
+            },
+        );
+        // Clear the composer optimistically; a failed submit restores the
+        // text if the user has not typed something newer in the meantime.
+        self.input.set_content("");
+        self.command_dismissed = false;
+        self.command_selected = 0;
+        self.selection = None;
+        self.last_loaded_draft.clear();
+        self.mark_first_char();
+        self.sync_resume_search();
+        cx.notify();
     }
 
     fn commit_queue_edit(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.editing_queue_id.take() {
             let text = self.input.content.trim().to_string();
             if !text.is_empty() {
-                if !self.demo_mode
-                    && !self.session_id.is_empty()
-                    && let Some(backend) = self.runtime.backend()
-                    && let Err(error) = backend.edit_queued(&self.session_id, &id, text.clone())
-                {
-                    self.set_notice(NoticeLevel::Error, error, None);
+                if !self.demo_mode && !self.session_id.is_empty() && self.runtime.is_running() {
+                    let _ =
+                        self.runtime
+                            .edit_queued(self.session_id.clone(), id.clone(), text.clone());
                 }
                 self.queue.update_edit(&id, &text);
             }
@@ -1942,6 +2469,7 @@ impl MetisView {
         self.input.set_content(restored);
         self.last_loaded_draft = self.input.content.clone();
         self.save_composer_draft();
+        self.sync_resume_search();
         cx.notify();
     }
 
@@ -1952,6 +2480,7 @@ impl MetisView {
         let restored = self.composer_before_edit.take().unwrap_or_default();
         self.input.set_content(restored);
         self.last_loaded_draft = self.input.content.clone();
+        self.sync_resume_search();
         cx.notify();
     }
 
@@ -1978,12 +2507,10 @@ impl MetisView {
         if self.editing_queue_id.as_deref() == Some(id) {
             self.cancel_queue_edit(cx);
         }
-        if !self.demo_mode
-            && !self.session_id.is_empty()
-            && let Some(backend) = self.runtime.backend()
-            && let Err(error) = backend.delete_queued(&self.session_id, id)
-        {
-            self.set_notice(NoticeLevel::Error, error, None);
+        if !self.demo_mode && !self.session_id.is_empty() && self.runtime.is_running() {
+            let _ = self
+                .runtime
+                .delete_queued(self.session_id.clone(), id.to_string());
         }
         self.queue.remove(id);
         cx.notify();
@@ -2067,27 +2594,13 @@ impl MetisView {
 
     // ----- Message actions -------------------------------------------------
 
-    /// Regenerate an assistant reply.
-    ///
-    /// Phase 2B merge hook: switch to
-    /// `self.runtime.regenerate(&self.session_id, &message_id)` once the
-    /// Trigger in-place regeneration of an assistant message via the backend.
+    /// Regenerate an assistant reply through the ordered background lane.
     fn trigger_regenerate_message(&mut self, message_id: String, cx: &mut Context<Self>) {
         let session_id = self.session_id.clone();
-        let result = self
-            .runtime
-            .backend()
-            .map(|backend| backend.regenerate_message(&session_id, &message_id));
-        match result {
-            Some(Ok(_run_id)) => {
-                self.notice = None;
-                self.selection = None;
-                self.reading = ReadingState::default();
-            }
-            Some(Err(error)) => {
-                self.set_notice(NoticeLevel::Error, error, None);
-            }
-            None => self.set_notice(NoticeLevel::Error, "后台运行时未启动", None),
+        if self.runtime.regenerate(session_id, message_id) {
+            self.notice = None;
+            self.selection = None;
+            self.reading = ReadingState::default();
         }
         cx.notify();
     }
@@ -2429,10 +2942,12 @@ impl MetisView {
             tray.borrow()
                 .set_tooltip(&format!("Metis · 快捷键 {}", self.settings.hotkey));
         }
-        let _ = self.settings.save(&self.paths);
+        let _ = self.runtime.save_desktop_settings(self.settings.clone());
         if !self.demo_mode
-            && let Some(backend) = self.runtime.backend()
-            && let Err(error) = backend.save_hotkey_config(&self.settings.hotkey, Vec::new())
+            && self.runtime.is_running()
+            && let Err(error) = self
+                .runtime
+                .save_hotkey_config(self.settings.hotkey.clone(), Vec::new())
         {
             self.settings_error = Some(format!("保存快捷键到统一配置失败：{error}"));
         }
@@ -2442,8 +2957,8 @@ impl MetisView {
 
     fn close_temporary_card(&mut self) {
         if self.temporary_card == Some(TemporaryCard::Translate) && self.translation.running {
-            if let Some(backend) = self.runtime.backend() {
-                backend.cancel_translation();
+            if !self.demo_mode {
+                let _ = self.runtime.cancel_translation();
             }
             self.translation.running = false;
         }
@@ -2464,7 +2979,7 @@ impl MetisView {
 
     fn set_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
         self.settings.pinned = pinned;
-        let _ = self.settings.save(&self.paths);
+        let _ = self.runtime.save_desktop_settings(self.settings.clone());
         if let Some(tray) = &self.tray {
             tray.borrow().set_pinned(pinned);
         }
@@ -2481,9 +2996,7 @@ impl MetisView {
         // preview override so live switching stays interactive.
         self.env_theme_override = None;
         self.settings.theme = pref;
-        if let Err(error) = self.settings.save(&self.paths) {
-            tracing::warn!(%error, "failed to persist theme preference");
-        }
+        let _ = self.runtime.save_desktop_settings(self.settings.clone());
         let resolved = theme::resolve_theme(pref, window.appearance(), None);
         self.resolved_theme = resolved;
         theme::set_active_theme(resolved);
@@ -3516,10 +4029,8 @@ impl MetisView {
              cx: &mut Context<MetisView>| {
                 let result = if this.demo_mode {
                     Ok(())
-                } else if !this.session_id.is_empty()
-                    && let Some(backend) = this.runtime.backend()
-                {
-                    backend.resume_queue(&this.session_id)
+                } else if !this.session_id.is_empty() {
+                    this.runtime.resume_queue(this.session_id.clone())
                 } else {
                     Err("后台运行时未启动".to_string())
                 };
@@ -4823,8 +5334,8 @@ impl MetisView {
                 false,
                 cx,
                 |this, _window, cx| {
-                    if let Some(backend) = this.runtime.backend() {
-                        backend.cancel_translation();
+                    if !this.demo_mode {
+                        let _ = this.runtime.cancel_translation();
                     }
                     this.translation.running = false;
                     cx.notify();
@@ -4848,11 +5359,8 @@ impl MetisView {
                         cx.notify();
                         return;
                     }
-                    let result = match this.runtime.backend() {
-                        Some(backend) => backend.start_translation(source.clone()),
-                        None => Err("后台运行时未启动".to_string()),
-                    };
-                    match result {
+                    let request_id = this.next_request_id();
+                    match this.runtime.start_translation(request_id, source.clone()) {
                         Ok(()) => {
                             this.translation = TranslationUi {
                                 id: None,
@@ -4892,10 +5400,8 @@ impl MetisView {
             false,
             cx,
             |this, window, cx| {
-                if this.translation.running
-                    && let Some(backend) = this.runtime.backend()
-                {
-                    backend.cancel_translation();
+                if this.translation.running && !this.demo_mode {
+                    let _ = this.runtime.cancel_translation();
                 }
                 this.translation.reset();
                 this.set_field_text(FieldId::TranslateInput, "");
@@ -4912,20 +5418,9 @@ impl MetisView {
             |this, _window, cx| {
                 let source = this.translation.source.clone();
                 let output = this.translation.output.clone();
-                let result = match this.runtime.backend() {
-                    Some(backend) => backend.commit_translation(source, output),
-                    None => Err("后台运行时未启动".to_string()),
-                };
-                match result {
-                    Ok(_) => {
-                        this.translation.committed = true;
-                        this.translation.error = None;
-                        this.set_notice(NoticeLevel::Info, "译文已加入当前对话", None);
-                        this.close_temporary_card();
-                    }
-                    Err(error) => {
-                        this.translation.error = Some(error);
-                    }
+                let request_id = this.next_request_id();
+                if let Err(error) = this.runtime.commit_translation(request_id, source, output) {
+                    this.translation.error = Some(error);
                 }
                 cx.notify();
             },
@@ -5271,24 +5766,9 @@ impl MetisView {
                 false,
                 cx,
                 |this, _window, cx| {
-                    let result = this
-                        .runtime
-                        .backend()
-                        .map(|backend| backend.clear_model_key());
-                    match result {
-                        Some(Ok(())) => {
-                            this.set_field_text(FieldId::ModelApiKey, "");
-                            this.model_test_result = None;
-                            this.settings_error = None;
-                            this.settings_info = Some("模型 API Key 已清除".to_string());
-                        }
-                        Some(Err(error)) => {
-                            this.settings_error = Some(error);
-                            this.settings_info = None;
-                        }
-                        None => {
-                            this.settings_error = Some("后台运行时未启动".to_string());
-                        }
+                    if let Err(error) = this.runtime.clear_model_key() {
+                        this.settings_error = Some(error);
+                        this.settings_info = None;
                     }
                     cx.notify();
                 },
@@ -5329,12 +5809,9 @@ impl MetisView {
                 this.model_test_result = None;
                 this.settings_error = None;
                 this.model_test_running = true;
-                match this.runtime.backend() {
-                    Some(backend) => backend.test_model_settings(input),
-                    None => {
-                        this.model_test_running = false;
-                        this.settings_error = Some("后台运行时未启动".to_string());
-                    }
+                if let Err(error) = this.runtime.test_model_settings(input) {
+                    this.model_test_running = false;
+                    this.settings_error = Some(error);
                 }
                 cx.notify();
             },
@@ -5347,24 +5824,9 @@ impl MetisView {
             cx,
             |this, _window, cx| {
                 let input = this.model_settings_input(false);
-                let result = this
-                    .runtime
-                    .backend()
-                    .map(|backend| backend.save_model_settings(input));
-                match result {
-                    Some(Ok(())) => {
-                        this.settings_dirty = false;
-                        this.set_field_text(FieldId::ModelApiKey, "");
-                        this.settings_error = None;
-                        this.settings_info = Some("模型配置已保存".to_string());
-                    }
-                    Some(Err(error)) => {
-                        this.settings_error = Some(error);
-                        this.settings_info = None;
-                    }
-                    None => {
-                        this.settings_error = Some("后台运行时未启动".to_string());
-                    }
+                if let Err(error) = this.runtime.save_model_settings(input) {
+                    this.settings_error = Some(error);
+                    this.settings_info = None;
                 }
                 cx.notify();
             },
@@ -5532,24 +5994,9 @@ impl MetisView {
                 false,
                 cx,
                 |this, _window, cx| {
-                    let result = this
-                        .runtime
-                        .backend()
-                        .map(|backend| backend.clear_mcp_token());
-                    match result {
-                        Some(Ok(())) => {
-                            this.set_field_text(FieldId::McpToken, "");
-                            this.mcp_test_result = None;
-                            this.settings_error = None;
-                            this.settings_info = Some("MCP Bearer Token 已清除".to_string());
-                        }
-                        Some(Err(error)) => {
-                            this.settings_error = Some(error);
-                            this.settings_info = None;
-                        }
-                        None => {
-                            this.settings_error = Some("后台运行时未启动".to_string());
-                        }
+                    if let Err(error) = this.runtime.clear_mcp_token() {
+                        this.settings_error = Some(error);
+                        this.settings_info = None;
                     }
                     cx.notify();
                 },
@@ -5665,12 +6112,9 @@ impl MetisView {
                 this.mcp_test_result = None;
                 this.settings_error = None;
                 this.mcp_test_running = true;
-                match this.runtime.backend() {
-                    Some(backend) => backend.test_mcp_settings(input),
-                    None => {
-                        this.mcp_test_running = false;
-                        this.settings_error = Some("后台运行时未启动".to_string());
-                    }
+                if let Err(error) = this.runtime.test_mcp_settings(input) {
+                    this.mcp_test_running = false;
+                    this.settings_error = Some(error);
                 }
                 cx.notify();
             },
@@ -5678,25 +6122,9 @@ impl MetisView {
         let save_button =
             Self::action_button("mcp-save", "保存", true, true, cx, |this, _window, cx| {
                 let input = this.mcp_settings_input(false);
-                let result = this
-                    .runtime
-                    .backend()
-                    .map(|backend| backend.save_mcp_settings(input));
-                match result {
-                    Some(Ok(())) => {
-                        this.settings_dirty = false;
-                        this.set_field_text(FieldId::McpToken, "");
-                        this.mcp_test_result = None;
-                        this.settings_error = None;
-                        this.settings_info = Some("MCP 配置已保存".to_string());
-                    }
-                    Some(Err(error)) => {
-                        this.settings_error = Some(error);
-                        this.settings_info = None;
-                    }
-                    None => {
-                        this.settings_error = Some("后台运行时未启动".to_string());
-                    }
+                if let Err(error) = this.runtime.save_mcp_settings(input) {
+                    this.settings_error = Some(error);
+                    this.settings_info = None;
                 }
                 cx.notify();
             });
@@ -6009,32 +6437,23 @@ impl MetisView {
             }
             MemorySkillsAction::AddFact => self.submit_memory_fact(window, cx),
             MemorySkillsAction::ForgetFact(target) => {
-                let result = match self.runtime.backend() {
-                    Some(backend) => backend.forget_memory_fact(&target),
-                    None => Err("后台运行时未启动".to_string()),
-                };
-                self.apply_memory_action_result(result, cx);
+                if let Err(error) = self.runtime.forget_memory_fact(target) {
+                    self.settings_info = None;
+                    self.settings_error = Some(error);
+                }
+                cx.notify();
             }
             MemorySkillsAction::UndoLast => {
-                let result = match self.runtime.backend() {
-                    Some(backend) => backend.undo_memory_change(),
-                    None => Err("后台运行时未启动".to_string()),
-                };
-                self.apply_memory_action_result(result, cx);
+                if let Err(error) = self.runtime.undo_memory_change() {
+                    self.settings_info = None;
+                    self.settings_error = Some(error);
+                }
+                cx.notify();
             }
             MemorySkillsAction::OpenPath(path) => {
-                let result = match self.runtime.backend() {
-                    Some(backend) => backend.open_local_asset_path(&path),
-                    None => Err("后台运行时未启动".to_string()),
-                };
-                match result {
-                    Ok(()) => {
-                        self.settings_error = None;
-                    }
-                    Err(error) => {
-                        self.settings_info = None;
-                        self.settings_error = Some(error);
-                    }
+                if let Err(error) = self.runtime.open_local_asset_path(path) {
+                    self.settings_info = None;
+                    self.settings_error = Some(error);
                 }
                 cx.notify();
             }
@@ -6063,25 +6482,11 @@ impl MetisView {
             cx.notify();
             return;
         }
-        let result = if self.demo_mode {
-            Err("演示模式未连接后台".to_string())
-        } else {
-            match self.runtime.backend() {
-                Some(backend) => backend.add_memory_fact(&content),
-                None => Err("后台运行时未启动".to_string()),
-            }
-        };
-        match result {
-            Ok(message) => {
-                self.set_field_text(FieldId::MemoryFactInput, "");
-                self.sync_memory_skills_from_disk();
-                self.settings_error = None;
-                self.settings_info = Some(message);
-            }
-            Err(error) => {
-                self.settings_info = None;
-                self.settings_error = Some(error);
-            }
+        if self.demo_mode {
+            self.apply_memory_action_result(Err("演示模式未连接后台".to_string()), cx);
+        } else if let Err(error) = self.runtime.add_memory_fact(content) {
+            self.settings_info = None;
+            self.settings_error = Some(error);
         }
         self.after_field_changed(FieldId::MemoryFactInput, window, cx);
     }
@@ -6093,7 +6498,6 @@ impl MetisView {
     ) {
         match result {
             Ok(message) => {
-                self.sync_memory_skills_from_disk();
                 self.settings_error = None;
                 self.settings_info = Some(message);
             }
@@ -6373,18 +6777,8 @@ impl MetisView {
                         cx,
                         |this, _window, cx| {
                             let session_id = this.session_id.clone();
-                            let result = this
-                                .runtime
-                                .backend()
-                                .map(|backend| backend.resume_queue(&session_id));
-                            match result {
-                                Some(Ok(())) => this.notice = None,
-                                Some(Err(error)) => {
-                                    this.set_notice(NoticeLevel::Error, error, None);
-                                }
-                                None => {
-                                    this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
-                                }
+                            if let Err(error) = this.runtime.resume_queue(session_id) {
+                                this.set_notice(NoticeLevel::Error, error, None);
                             }
                             cx.notify();
                         },
@@ -6635,38 +7029,14 @@ impl MetisView {
                         }
                         NoticeAction::RetryLast => {
                             let session_id = this.session_id.clone();
-                            let result = this
-                                .runtime
-                                .backend()
-                                .map(|backend| backend.retry_last(&session_id));
-                            match result {
-                                Some(Ok(())) => {
-                                    this.notice = None;
-                                }
-                                Some(Err(error)) => {
-                                    this.set_notice(NoticeLevel::Error, error, None);
-                                }
-                                None => {
-                                    this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
-                                }
+                            if let Err(error) = this.runtime.retry_last(session_id) {
+                                this.set_notice(NoticeLevel::Error, error, None);
                             }
                         }
                         NoticeAction::ContinueQueue => {
                             let session_id = this.session_id.clone();
-                            let result = this
-                                .runtime
-                                .backend()
-                                .map(|backend| backend.resume_queue(&session_id));
-                            match result {
-                                Some(Ok(())) => {
-                                    this.notice = None;
-                                }
-                                Some(Err(error)) => {
-                                    this.set_notice(NoticeLevel::Error, error, None);
-                                }
-                                None => {
-                                    this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
-                                }
+                            if let Err(error) = this.runtime.resume_queue(session_id) {
+                                this.set_notice(NoticeLevel::Error, error, None);
                             }
                         }
                     }
@@ -6738,18 +7108,12 @@ impl MetisView {
                       _event: &ClickEvent,
                       _window: &mut Window,
                       cx: &mut Context<MetisView>| {
-                    let result = this
-                        .runtime
-                        .backend()
-                        .map(|backend| backend.resolve_approval(&session_id, &tool_call_id, true));
-                    match result {
-                        Some(Ok(())) => this.notice = None,
-                        Some(Err(error)) => {
-                            this.set_notice(NoticeLevel::Error, error, None);
-                        }
-                        None => {
-                            this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
-                        }
+                    if let Err(error) = this.runtime.resolve_approval(
+                        session_id.clone(),
+                        tool_call_id.clone(),
+                        true,
+                    ) {
+                        this.set_notice(NoticeLevel::Error, error, None);
                     }
                     cx.notify();
                 },
@@ -6757,18 +7121,11 @@ impl MetisView {
         };
         let reject_listener = cx.listener(
             move |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
-                let result = this
-                    .runtime
-                    .backend()
-                    .map(|backend| backend.resolve_approval(&session_id, &tool_call_id, false));
-                match result {
-                    Some(Ok(())) => this.notice = None,
-                    Some(Err(error)) => {
-                        this.set_notice(NoticeLevel::Error, error, None);
-                    }
-                    None => {
-                        this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
-                    }
+                if let Err(error) =
+                    this.runtime
+                        .resolve_approval(session_id.clone(), tool_call_id.clone(), false)
+                {
+                    this.set_notice(NoticeLevel::Error, error, None);
                 }
                 cx.notify();
             },
@@ -6977,14 +7334,8 @@ impl MetisView {
             let listener = cx.listener(
                 |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
                     let session_id = this.session_id.clone();
-                    let result = this
-                        .runtime
-                        .backend()
-                        .map(|backend| backend.retry_last(&session_id));
-                    match result {
-                        Some(Ok(())) => this.notice = None,
-                        Some(Err(error)) => this.set_notice(NoticeLevel::Error, error, None),
-                        None => this.set_notice(NoticeLevel::Error, "后台运行时未启动", None),
+                    if let Err(error) = this.runtime.retry_last(session_id) {
+                        this.set_notice(NoticeLevel::Error, error, None);
                     }
                     cx.notify();
                 },
@@ -7010,14 +7361,8 @@ impl MetisView {
             let listener = cx.listener(
                 |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
                     let session_id = this.session_id.clone();
-                    let result = this
-                        .runtime
-                        .backend()
-                        .map(|backend| backend.resume_queue(&session_id));
-                    match result {
-                        Some(Ok(())) => this.notice = None,
-                        Some(Err(error)) => this.set_notice(NoticeLevel::Error, error, None),
-                        None => this.set_notice(NoticeLevel::Error, "后台运行时未启动", None),
+                    if let Err(error) = this.runtime.resume_queue(session_id) {
+                        this.set_notice(NoticeLevel::Error, error, None);
                     }
                     cx.notify();
                 },
@@ -7126,35 +7471,9 @@ impl MetisView {
                         this.confirm_clear_history = false;
                         this.set_notice(NoticeLevel::Info, "已清除本地历史", None);
                     } else {
-                        let result = this
-                            .runtime
-                            .backend()
-                            .map(|backend| backend.clear_history());
-                        match result {
-                            Some(Ok(_)) => {
-                                this.messages.clear();
-                                this.message_actions.clear();
-                                this.message_bounds.borrow_mut().clear();
-                                this.queue = QueueModel::new();
-                                this.session_title = None;
-                                this.is_new_session = true;
-                                this.busy = false;
-                                this.active_run_id = None;
-                                this.active_assistant_id = None;
-                                this.editing_queue_id = None;
-                                this.composer_before_edit = None;
-                                this.translation.reset();
-                                this.confirm_clear_history = false;
-                                this.set_notice(NoticeLevel::Info, "已清除本地历史", None);
-                            }
-                            Some(Err(error)) => {
-                                this.confirm_clear_history = false;
-                                this.set_notice(NoticeLevel::Error, error, None);
-                            }
-                            None => {
-                                this.confirm_clear_history = false;
-                                this.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
-                            }
+                        this.confirm_clear_history = false;
+                        if let Err(error) = this.runtime.clear_history() {
+                            this.set_notice(NoticeLevel::Error, error, None);
                         }
                     }
                     cx.notify();
@@ -7634,6 +7953,19 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     result
 }
 
+/// Restore a failed submit without dropping text typed after pressing Enter.
+/// If the user retyped identical or superset text, keep the current input;
+/// otherwise put the original before the newer draft.
+fn merged_failed_submit_text(original: &str, current: &str) -> String {
+    if current.is_empty() {
+        original.to_string()
+    } else if current.contains(original) {
+        current.to_string()
+    } else {
+        format!("{original}\n{current}")
+    }
+}
+
 fn summary_to_resume(summary: &SessionSummary) -> ResumeSession {
     let summary_text = truncate_chars(&summary.summary, 80);
     let mut status = status_label(summary.status);
@@ -7729,5 +8061,117 @@ mod tests {
             FieldId::MemoryFactInput
         );
         assert_eq!(SettingsTab::Mcp.active_field(), FieldId::McpEndpoint);
+    }
+
+    fn resume_session(id: &str, title: &str) -> ResumeSession {
+        ResumeSession {
+            id: id.to_string(),
+            title: title.to_string(),
+            summary: String::new(),
+            updated_label: String::new(),
+            status: String::new(),
+        }
+    }
+
+    #[test]
+    fn resume_search_deduplicates_stable_input_and_rejects_stale_results() {
+        let mut state = ResumeSearchState::default();
+        let first = state
+            .begin("alpha", 4)
+            .expect("first query starts a request");
+        assert!(state.active());
+        assert!(state.pending);
+        assert!(!state.matches("alpha", 4));
+        assert_eq!(
+            state.begin("alpha", 4),
+            None,
+            "same query and epoch must not re-query"
+        );
+        assert_eq!(state.results.len(), 0);
+        assert!(!state.apply_result(
+            first + 1,
+            "alpha",
+            4,
+            vec![resume_session("wrong-id", "Wrong")]
+        ));
+        assert!(state.pending);
+        assert!(!state.apply_result(
+            first,
+            "beta",
+            4,
+            vec![resume_session("wrong-query", "Wrong")]
+        ));
+        assert!(state.pending);
+        assert!(!state.apply_result(
+            first,
+            "alpha",
+            5,
+            vec![resume_session("wrong-epoch", "Wrong")]
+        ));
+        assert!(state.pending);
+        assert!(state.apply_result(first, "alpha", 4, vec![resume_session("s-alpha", "Alpha")]));
+        assert!(!state.pending);
+        assert!(state.matches("alpha", 4));
+        assert_eq!(state.results.len(), 1);
+        assert_eq!(state.results[0].id, "s-alpha");
+
+        let second = state.begin("alpha-2", 4).expect("changed query re-queries");
+        assert_ne!(second, first);
+        assert!(state.pending);
+        assert!(state.results.is_empty());
+        assert!(!state.matches("alpha", 4));
+        assert!(!state.apply_result(first, "alpha", 4, vec![resume_session("stale", "Stale")]));
+        assert!(state.apply_result(
+            second,
+            "alpha-2",
+            4,
+            vec![resume_session("s-alpha-2", "Alpha 2")]
+        ));
+        assert!(state.matches("alpha-2", 4));
+
+        // A session epoch change must invalidate even an identical query.
+        let third = state.begin("alpha-2", 5).expect("epoch change re-queries");
+        assert_ne!(third, second);
+        assert!(state.pending);
+        assert!(!state.matches("alpha-2", 4));
+
+        // Invalidation drops cached results and pending state.
+        state.invalidate();
+        assert!(!state.active());
+        assert!(!state.pending);
+        assert!(state.results.is_empty());
+        assert!(!state.matches("alpha-2", 5));
+        let fourth = state
+            .begin("alpha-2", 5)
+            .expect("re-query after invalidation");
+        assert_ne!(fourth, third);
+    }
+
+    #[test]
+    fn failed_submit_restore_keeps_original_and_newer_typing() {
+        assert_eq!(merged_failed_submit_text("hello", ""), "hello");
+        assert_eq!(merged_failed_submit_text("hello", "hello"), "hello");
+        assert_eq!(
+            merged_failed_submit_text("hello", "hello world"),
+            "hello world"
+        );
+        assert_eq!(
+            merged_failed_submit_text("hello", "next idea"),
+            "hello\nnext idea"
+        );
+    }
+
+    #[test]
+    fn resume_search_failure_stops_pending_without_caching_results() {
+        let mut state = ResumeSearchState::default();
+        let request_id = state.begin("gamma", 0).expect("start request");
+        state.mark_failed(request_id);
+        assert!(!state.pending);
+        assert!(state.results.is_empty());
+        // A failed stable query stays cached as empty (no retry loop), and a
+        // late result for the failed request is ignored.
+        assert!(state.matches("gamma", 0));
+        assert!(!state.apply_result(request_id, "gamma", 0, vec![resume_session("late", "Late")]));
+        assert_eq!(state.begin("gamma", 0), None);
     }
 }

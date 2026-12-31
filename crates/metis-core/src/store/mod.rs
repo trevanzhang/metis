@@ -8,7 +8,7 @@
 
 pub mod migrations;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -392,6 +392,47 @@ impl Store {
             .execute("DELETE FROM drafts WHERE session_id = ?1", [session_id])
             .map_err(|source| db_err("delete draft", source))?;
         Ok(deleted > 0)
+    }
+
+    /// Bulk-check which sessions have a draft with non-whitespace content.
+    ///
+    /// Runs a single query per batch of session ids instead of one `get_draft`
+    /// call per session. Whitespace is evaluated with Rust's `str::trim` in
+    /// the caller-facing semantics, so tabs, newlines and Unicode whitespace
+    /// are treated as blank just like the single-session lookup path. Sessions
+    /// without a draft row are omitted from the map.
+    pub fn draft_presence(
+        &self,
+        session_ids: &[SessionId],
+    ) -> Result<HashMap<SessionId, bool>, StoreError> {
+        let mut presence = HashMap::new();
+        if session_ids.is_empty() {
+            return Ok(presence);
+        }
+        let conn = self.lock_conn();
+        for chunk in session_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT session_id, content FROM drafts WHERE session_id IN ({placeholders})"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|source| db_err("prepare draft presence", source))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(String::as_str)),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .map_err(|source| db_err("query draft presence", source))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|source| db_err("collect draft presence", source))?;
+            for (session_id, content) in rows {
+                presence.insert(session_id, !content.trim().is_empty());
+            }
+        }
+        Ok(presence)
     }
 
     /// Atomically save the outgoing session's draft (when supplied) and switch
@@ -2603,6 +2644,62 @@ mod tests {
                 .is_some_and(|s| s.contains("performance"))
         );
         assert_eq!(all[2].snippet.as_deref(), Some("unrelated footer"));
+    }
+
+    #[test]
+    fn draft_presence_uses_rust_trim_semantics_and_skips_missing_sessions() {
+        let store = Store::open_in_memory().unwrap();
+        let t = ts("2026-12-30T09:00:00Z");
+        let visible = SessionInfo::with_id("visible", "visible", t);
+        let unicode_ws = SessionInfo::with_id("unicode-ws", "unicode-ws", t);
+        let spaces = SessionInfo::with_id("spaces", "spaces", t);
+        let missing = SessionInfo::with_id("missing", "missing", t);
+        for session in [&visible, &unicode_ws, &spaces, &missing] {
+            store.insert_session(session).unwrap();
+        }
+        store.save_draft(&visible.id, "  real draft \n").unwrap();
+        // Rust `trim` treats Unicode whitespace as blank; SQLite `trim` would not.
+        store
+            .save_draft(&unicode_ws.id, "\u{3000}\t\u{00a0}\r\n")
+            .unwrap();
+        store.save_draft(&spaces.id, "   ").unwrap();
+
+        let presence = store
+            .draft_presence(&[
+                visible.id.clone(),
+                unicode_ws.id.clone(),
+                spaces.id.clone(),
+                missing.id.clone(),
+            ])
+            .unwrap();
+        assert_eq!(presence.get(&visible.id), Some(&true));
+        assert_eq!(presence.get(&unicode_ws.id), Some(&false));
+        assert_eq!(presence.get(&spaces.id), Some(&false));
+        assert!(!presence.contains_key(&missing.id));
+        assert!(store.draft_presence(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn draft_presence_handles_large_session_id_batches() {
+        let store = Store::open_in_memory().unwrap();
+        let t = ts("2026-12-30T09:00:00Z");
+        let mut ids = Vec::with_capacity(503);
+        for index in 0..503 {
+            let session = SessionInfo::with_id(format!("s-{index:03}"), "batch", t);
+            store.insert_session(&session).unwrap();
+            if index == 0 || index == 502 {
+                store.save_draft(&session.id, "draft").unwrap();
+            } else if index % 2 == 0 {
+                store.save_draft(&session.id, " \t").unwrap();
+            }
+            ids.push(session.id);
+        }
+        let presence = store.draft_presence(&ids).unwrap();
+        assert_eq!(presence.values().filter(|has| **has).count(), 2);
+        assert_eq!(presence.get("s-000"), Some(&true));
+        assert_eq!(presence.get("s-502"), Some(&true));
+        assert_eq!(presence.get("s-001"), None);
+        assert_eq!(presence.get("s-002"), Some(&false));
     }
 
     #[test]

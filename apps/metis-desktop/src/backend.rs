@@ -246,6 +246,9 @@ const TRANSLATION_SYSTEM_PROMPT: &str = "你是一个独立的翻译引擎。将
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 const MODEL_PROVIDER_TIMEOUT: Duration = Duration::from_secs(90);
 const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+/// Coalesce streaming assistant text and run progress into periodic SQLite
+/// writes. Non-text state transitions are still persisted immediately.
+const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(90);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -571,7 +574,9 @@ struct RunBuffer {
     sources: Vec<SourceLink>,
     last_seq: u64,
     persisted_len: usize,
-    persisted_sources: usize,
+    persisted_sources: Vec<SourceLink>,
+    /// Last run state successfully written to SQLite for this run.
+    persisted_run: Option<RunState>,
 }
 
 struct ActiveTranslation {
@@ -844,6 +849,11 @@ impl Backend {
         self.inner.snapshot()
     }
 
+    /// In-memory active session id tracked by the coordinator (no store I/O).
+    pub(crate) fn active_session_id(&self) -> Option<String> {
+        self.inner.coordinator.active_session_id()
+    }
+
     pub fn take_startup_notice(&self) -> Option<Notice> {
         lock(&self.inner.startup_notice).take()
     }
@@ -977,10 +987,7 @@ impl Backend {
             .store
             .search_sessions(query)
             .map_err(|error| format!("搜索会话失败：{error}"))?;
-        Ok(hits
-            .into_iter()
-            .map(|hit| self.inner.summary_from_hit(hit))
-            .collect())
+        Ok(self.inner.summaries_from_hits(hits))
     }
 
     // ---- model settings ---------------------------------------------------
@@ -1850,6 +1857,7 @@ impl Backend {
     // ---- history clearing -------------------------------------------------
 
     pub fn clear_history(&self) -> Result<ClearSummary, String> {
+        let _lifecycle = lock(&self.inner.lifecycle_lock);
         self.inner.cancel_all_runs();
         let summary = self
             .inner
@@ -1975,13 +1983,7 @@ impl BackendInner {
         let recovery = lock(&self.recovery).clone();
         let model = self.model_view(&config);
         let mcp = self.mcp_view(&config);
-        let sessions = self
-            .store
-            .search_sessions("")
-            .unwrap_or_default()
-            .into_iter()
-            .map(|hit| self.summary_from_hit(hit))
-            .collect();
+        let sessions = self.summaries_from_hits(self.store.search_sessions("").unwrap_or_default());
         let active_session_id = self.coordinator.active_session_id();
         let current = active_session_id
             .as_deref()
@@ -2004,42 +2006,40 @@ impl BackendInner {
         }
     }
 
-    fn summary_from_hit(&self, hit: SessionSearchHit) -> SessionSummary {
-        let queue_len = self
-            .coordinator
-            .queued_messages(&hit.session.id)
-            .map(|items| items.len())
-            .unwrap_or(0);
-        let has_draft = self
-            .store
-            .get_draft(&hit.session.id)
-            .ok()
-            .flatten()
-            .is_some_and(|draft| !draft.content.trim().is_empty());
-        let latest_status = self
-            .store
-            .list_runs(&hit.session.id)
-            .ok()
-            .and_then(|runs| runs.last().map(|run| run.status))
-            .or(hit.latest_run_status);
-        let summary = hit
-            .snippet
-            .unwrap_or_default()
-            .replace('\n', " ")
-            .trim()
-            .chars()
-            .take(80)
-            .collect::<String>();
-        SessionSummary {
-            id: hit.session.id,
-            title: hit.session.title,
-            summary,
-            created_at: hit.session.created_at,
-            updated_at: hit.session.updated_at,
-            status: latest_status,
-            queue_len,
-            has_draft,
+    fn summaries_from_hits(&self, hits: Vec<SessionSearchHit>) -> Vec<SessionSummary> {
+        if hits.is_empty() {
+            return Vec::new();
         }
+        let session_ids: Vec<String> = hits.iter().map(|hit| hit.session.id.clone()).collect();
+        let mut draft_presence = self.store.draft_presence(&session_ids).unwrap_or_default();
+        hits.into_iter()
+            .map(|hit| {
+                let queue_len = self
+                    .coordinator
+                    .queued_messages(&hit.session.id)
+                    .map(|items| items.len())
+                    .unwrap_or(0);
+                let has_draft = draft_presence.remove(&hit.session.id).unwrap_or(false);
+                let summary = hit
+                    .snippet
+                    .unwrap_or_default()
+                    .replace('\n', " ")
+                    .trim()
+                    .chars()
+                    .take(80)
+                    .collect::<String>();
+                SessionSummary {
+                    id: hit.session.id,
+                    title: hit.session.title,
+                    summary,
+                    created_at: hit.session.created_at,
+                    updated_at: hit.session.updated_at,
+                    status: hit.latest_run_status,
+                    queue_len,
+                    has_draft,
+                }
+            })
+            .collect()
     }
 
     fn build_session_view(&self, session_id: &str) -> Option<SessionView> {
@@ -2537,6 +2537,7 @@ impl BackendInner {
         };
         let buffer = Arc::new(Mutex::new(RunBuffer {
             assistant_message_id: assistant.id.clone(),
+            persisted_run: Some(run.clone()),
             ..RunBuffer::default()
         }));
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -2780,7 +2781,7 @@ impl BackendInner {
         let run_fut = async move { adapter_for_run.run_turn(request, tx).await };
         tokio::pin!(run_fut);
         let mut outcome: Option<Result<RunOutcome, AdapterError>> = None;
-        let mut flush_interval = tokio::time::interval(Duration::from_millis(90));
+        let mut flush_interval = tokio::time::interval(STREAM_FLUSH_INTERVAL);
         flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut cancelled = false;
 
@@ -2806,6 +2807,13 @@ impl BackendInner {
                     }
                     break;
                 }
+                // Keep the coalesced flusher ahead of the event stream so a
+                // continuous burst of deltas cannot starve periodic checkpoints.
+                _ = flush_interval.tick() => {
+                    if !cancel_flag.load(Ordering::SeqCst) {
+                        self.flush_run_buffer(&run_id, &buffer);
+                    }
+                }
                 event = rx.recv() => {
                     if let Some(event) = event {
                         if cancel_flag.load(Ordering::SeqCst) {
@@ -2813,11 +2821,6 @@ impl BackendInner {
                             break;
                         }
                         self.process_agent_event(&session_id, &run_id, &buffer, event);
-                    }
-                }
-                _ = flush_interval.tick() => {
-                    if !cancel_flag.load(Ordering::SeqCst) {
-                        self.flush_run_buffer(&buffer);
                     }
                 }
             }
@@ -2844,10 +2847,12 @@ impl BackendInner {
         if event.run_id != run_id || event.session_id != session_id {
             return;
         }
-        let _lifecycle = match &event.kind {
-            AppEventKind::RunFinished { .. } => Some(lock(&self.lifecycle_lock)),
-            _ => None,
-        };
+        // Hold the lifecycle lock from coordinator acceptance through buffer
+        // append and UI emit for every event, including TextDelta. Cancellation
+        // and finalization therefore observe the exact set of deltas already
+        // emitted to the UI, and an older coalesced progress write can never
+        // overwrite a terminal state.
+        let _lifecycle = lock(&self.lifecycle_lock);
         let applied = match self.coordinator.handle_event(event.clone()) {
             Ok(applied) => applied,
             Err(error) => {
@@ -2865,6 +2870,7 @@ impl BackendInner {
                 snapshot_needed = true;
             }
             AppEventKind::TextDelta { delta } => {
+                // Keep deltas in memory and forward them as UI events only.
                 lock(buffer).text.push_str(delta);
             }
             AppEventKind::ToolApprovalRequired { .. } => {
@@ -2890,42 +2896,87 @@ impl BackendInner {
                 snapshot_needed = true;
             }
             AppEventKind::RunFinished { .. } => {
-                // Finalization emits an authoritative snapshot.
+                // Finalization emits an authoritative snapshot; the terminal
+                // run state itself is still persisted immediately below.
             }
         }
-        if let Some(run) = self.coordinator.run(run_id) {
-            let _ = self.store.upsert_run(&run);
+        if !matches!(&event.kind, AppEventKind::TextDelta { .. }) {
+            // Flush any buffered text/sources together with the latest run
+            // state. For RunFinished this durably records the terminal status
+            // before any later timer tick can run.
+            self.flush_run_buffer_locked(run_id, buffer);
         }
         self.emit(BackendEvent::App(event));
         if snapshot_needed {
-            self.flush_run_buffer(buffer);
             self.emit_snapshot();
         }
         let _ = applied;
     }
 
-    fn flush_run_buffer(&self, buffer: &Arc<Mutex<RunBuffer>>) {
-        let (assistant_id, text, sources) = {
+    fn flush_run_buffer(&self, run_id: &str, buffer: &Arc<Mutex<RunBuffer>>) {
+        let _lifecycle = lock(&self.lifecycle_lock);
+        self.flush_run_buffer_locked(run_id, buffer);
+    }
+
+    /// Persist buffered assistant text/sources and the latest run progress.
+    /// Caller must hold `lifecycle_lock`. Returns `true` when everything
+    /// pending was written (or nothing was pending).
+    fn flush_run_buffer_locked(&self, run_id: &str, buffer: &Arc<Mutex<RunBuffer>>) -> bool {
+        let pending_message = {
             let guard = lock(buffer);
-            let changed = guard.text.len() != guard.persisted_len
-                || guard.sources.len() != guard.persisted_sources;
-            if !changed {
-                return;
+            if guard.text.len() != guard.persisted_len || guard.sources != guard.persisted_sources {
+                Some((
+                    guard.assistant_message_id.clone(),
+                    guard.text.clone(),
+                    guard.sources.clone(),
+                ))
+            } else {
+                None
             }
-            (
-                guard.assistant_message_id.clone(),
-                guard.text.clone(),
-                guard.sources.clone(),
-            )
         };
-        if self
-            .store
-            .update_message(&assistant_id, &text, &sources)
-            .is_ok()
-        {
-            let mut guard = lock(buffer);
-            guard.persisted_len = text.len();
-            guard.persisted_sources = sources.len();
+        let message_ok = match pending_message {
+            Some((assistant_id, text, sources)) => {
+                if self
+                    .store
+                    .update_message(&assistant_id, &text, &sources)
+                    .is_ok()
+                {
+                    let mut guard = lock(buffer);
+                    guard.persisted_len = text.len();
+                    guard.persisted_sources = sources;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        let run_ok = if let Some(run) = self.coordinator.run(run_id) {
+            let needs_write = {
+                let guard = lock(buffer);
+                guard.persisted_run.as_ref() != Some(&run)
+            };
+            if needs_write {
+                if self.store.upsert_run(&run).is_ok() {
+                    lock(buffer).persisted_run = Some(run);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        message_ok && run_ok
+    }
+
+    /// Finalization and cancellation retry once if a store write failed;
+    /// already-persisted pieces are skipped because their buffer markers moved.
+    fn flush_run_buffer_with_retry_locked(&self, run_id: &str, buffer: &Arc<Mutex<RunBuffer>>) {
+        if !self.flush_run_buffer_locked(run_id, buffer) {
+            let _ = self.flush_run_buffer_locked(run_id, buffer);
         }
     }
 
@@ -2982,16 +3033,7 @@ impl BackendInner {
             }
         };
 
-        self.flush_run_buffer(buffer);
-        let (assistant_id, text, sources) = {
-            let guard = lock(buffer);
-            (
-                guard.assistant_message_id.clone(),
-                guard.text.clone(),
-                guard.sources.clone(),
-            )
-        };
-        let _ = self.store.update_message(&assistant_id, &text, &sources);
+        self.flush_run_buffer_with_retry_locked(run_id, buffer);
 
         let tool_calls = self.coordinator.tool_calls_for_run(run_id);
         for record in &tool_calls {
@@ -3001,9 +3043,6 @@ impl BackendInner {
             .coordinator
             .run(run_id)
             .or_else(|| self.store.get_run(run_id).ok().flatten());
-        if let Some(run) = &updated_run {
-            let _ = self.store.upsert_run(run);
-        }
 
         let failed = status != RunStatus::Succeeded || truncated;
         if failed {
@@ -3055,40 +3094,55 @@ impl BackendInner {
     }
 
     fn cancel_session_run(&self, session_id: &str) -> Result<(), String> {
+        // Capture the targeted run before taking lifecycle_lock so a run that
+        // finishes while we wait (and a replacement run dispatched afterwards)
+        // is never mistaken for the one the user asked to cancel.
+        let target_run_id = {
+            let runtime = lock(&self.runtime);
+            match runtime.active_runs.get(session_id) {
+                Some(active) => active.run_id.clone(),
+                None => return Err("当前会话没有运行中的任务".to_string()),
+            }
+        };
+        // Lock order is lifecycle_lock -> runtime everywhere (finalize_run,
+        // clear_history, process_agent_event and this function).
+        let _lifecycle = lock(&self.lifecycle_lock);
+        let coordinator_matches = self
+            .coordinator
+            .active_run(session_id)
+            .map_err(|error| format!("读取运行状态失败：{error}"))?
+            .is_some_and(|run| run.id == target_run_id);
+        if !coordinator_matches {
+            return Err("当前会话没有运行中的任务".to_string());
+        }
         let active = {
             let mut runtime = lock(&self.runtime);
-            runtime.active_runs.remove(session_id)
-        };
-        let Some(active) = active else {
-            return Err("当前会话没有运行中的任务".to_string());
+            match runtime.active_runs.get(session_id) {
+                Some(active) if active.run_id == target_run_id => runtime
+                    .active_runs
+                    .remove(session_id)
+                    .expect("active run checked under runtime lock"),
+                _ => return Err("当前会话没有运行中的任务".to_string()),
+            }
         };
         active.cancel_flag.store(true, Ordering::SeqCst);
         active.cancel_notify.notify_waiters();
         active.adapter.cancel();
         self.clear_pending_for_session(session_id);
 
-        let updated = match self.coordinator.cancel_run(session_id) {
-            Ok(run) => run,
-            Err(error) => {
-                tracing::warn!(%error, "coordinator cancel_run failed");
-                self.emit_snapshot();
-                return Err(format!("取消运行失败：{error}"));
-            }
-        };
-        self.flush_run_buffer(&active.buffer);
-        let (assistant_id, text, sources) = {
+        if let Err(error) = self.coordinator.cancel_run(session_id) {
+            tracing::warn!(%error, "coordinator cancel_run failed");
+            self.emit_snapshot();
+            return Err(format!("取消运行失败：{error}"));
+        }
+        self.flush_run_buffer_with_retry_locked(&active.run_id, &active.buffer);
+        let text = {
             let guard = lock(&active.buffer);
-            (
-                guard.assistant_message_id.clone(),
-                guard.text.clone(),
-                guard.sources.clone(),
-            )
+            guard.text.clone()
         };
-        let _ = self.store.update_message(&assistant_id, &text, &sources);
         for record in self.coordinator.tool_calls_for_run(&active.run_id) {
             let _ = self.store.upsert_tool_call(&record);
         }
-        let _ = self.store.upsert_run(&updated);
         let _ = self.store.set_queue_paused(session_id, true);
         let _ = self.store.append_message(&ChatMessage {
             id: format!("notice-{}", Uuid::new_v4()),
@@ -3366,5 +3420,508 @@ mod tests {
                 .expect("prepare skills dir");
         assert!(skills.is_dir());
         assert!(prepare_local_asset_path(&paths, None, "   ").is_err());
+    }
+
+    fn open_test_backend() -> (
+        tempfile::TempDir,
+        Backend,
+        tokio::sync::mpsc::UnboundedReceiver<BackendEvent>,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = AppPaths::from_home(dir.path());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let backend = Backend::open_with_shared_skills_dir(
+            paths,
+            None,
+            Arc::new(crate::credentials::MemoryCredentialStore::new()),
+            tx,
+        )
+        .expect("open backend");
+        (dir, backend, rx)
+    }
+
+    fn ts_at(offset_secs: i64) -> DateTime<Utc> {
+        // Keep all fixture timestamps safely in the future so `save_draft`
+        // (which touches the session with `Utc::now()`) cannot reorder them.
+        Utc::now() + chrono::Duration::hours(1) + chrono::Duration::seconds(offset_secs)
+    }
+
+    fn assistant_content(store: &Store, session_id: &str) -> String {
+        store
+            .list_messages(session_id)
+            .expect("list messages")
+            .into_iter()
+            .find(|message| message.role == MessageRole::Assistant)
+            .map(|message| message.content)
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn session_summaries_keep_order_status_queue_snippet_and_trimmed_draft_semantics() {
+        let (_dir, backend, _rx) = open_test_backend();
+        let inner = &backend.inner;
+        let t0 = ts_at(0);
+        let t1 = ts_at(3600);
+        let t2 = ts_at(7200);
+
+        let older = SessionInfo::with_id("older", "Older", t0);
+        let newer = SessionInfo::with_id("newer", "Newer", t1);
+        let latest = SessionInfo::with_id("latest", "Latest", t2);
+        for session in [&older, &newer, &latest] {
+            inner.store.insert_session(session).expect("insert session");
+            inner.coordinator.register_session(session.clone());
+        }
+
+        // Draft presence: Unicode whitespace follows Rust `trim`, real content counts.
+        inner
+            .store
+            .save_draft(&latest.id, "\u{3000}\t\u{00a0}")
+            .expect("unicode whitespace draft");
+        inner
+            .store
+            .save_draft(&newer.id, " real draft ")
+            .expect("real draft");
+        inner
+            .store
+            .save_draft(&older.id, "   ")
+            .expect("blank draft");
+
+        // Latest run status follows (created_at ASC, id ASC).last() ordering.
+        let mut old_failed = RunState::with_id("r-old-1", &older.id, t0);
+        old_failed.status = RunStatus::Failed;
+        inner.store.upsert_run(&old_failed).expect("upsert old run");
+        let mut old_ok = RunState::with_id("r-old-2", &older.id, t0);
+        old_ok.status = RunStatus::Succeeded;
+        inner.store.upsert_run(&old_ok).expect("upsert old run");
+        let mut new_failed = RunState::with_id("r-new", &newer.id, t1);
+        new_failed.status = RunStatus::Failed;
+        inner.store.upsert_run(&new_failed).expect("upsert new run");
+
+        let body = format!("{}\n{}", "a".repeat(50), "b".repeat(50));
+        inner
+            .store
+            .append_message(&ChatMessage {
+                id: "m-latest".to_string(),
+                session_id: latest.id.clone(),
+                role: MessageRole::Assistant,
+                content: body,
+                sources: Vec::new(),
+                format_version: CURRENT_MESSAGE_FORMAT_VERSION,
+                provider_metadata: None,
+                created_at: t2,
+            })
+            .expect("append message");
+
+        inner
+            .coordinator
+            .restore_queue(
+                &newer.id,
+                QueueState::Paused,
+                vec![
+                    QueuedMessage {
+                        id: "q-1".to_string(),
+                        session_id: newer.id.clone(),
+                        position: 0,
+                        content: "first".to_string(),
+                        created_at: t1,
+                    },
+                    QueuedMessage {
+                        id: "q-2".to_string(),
+                        session_id: newer.id.clone(),
+                        position: 1,
+                        content: "second".to_string(),
+                        created_at: t1,
+                    },
+                ],
+            )
+            .expect("restore queue");
+
+        let hits = backend.search_sessions("").expect("search all");
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        assert_eq!(ids, vec!["latest", "newer", "older"]);
+
+        assert_eq!(hits[0].status, None);
+        assert!(!hits[0].has_draft);
+        assert_eq!(hits[0].queue_len, 0);
+        assert_eq!(hits[0].summary.chars().count(), 80);
+        assert!(!hits[0].summary.contains('\n'));
+        assert!(hits[0].summary.starts_with(&"a".repeat(50)));
+        assert!(hits[0].summary.ends_with(&"b".repeat(29)));
+
+        assert_eq!(hits[1].status, Some(RunStatus::Failed));
+        assert!(hits[1].has_draft);
+        assert_eq!(hits[1].queue_len, 2);
+
+        assert_eq!(hits[2].status, Some(RunStatus::Succeeded));
+        assert!(!hits[2].has_draft);
+        assert_eq!(hits[2].queue_len, 0);
+        assert_eq!(hits[2].summary, "");
+
+        // Query filtering and literal wildcard matching stay intact.
+        let filtered = backend.search_sessions("aaaa").expect("search body");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "latest");
+        assert!(backend.search_sessions("%").expect("literal %").is_empty());
+
+        // Snapshot sessions share the same batched summary projection.
+        let snapshot = backend.snapshot();
+        assert_eq!(
+            snapshot
+                .sessions
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["latest", "newer", "older"]
+        );
+        assert_eq!(snapshot.sessions, hits);
+    }
+
+    #[tokio::test]
+    async fn streaming_deltas_are_batched_while_non_text_and_terminal_states_persist_immediately() {
+        let (_dir, backend, mut rx) = open_test_backend();
+        let inner = backend.inner.clone();
+        let session = SessionInfo::with_id("s-stream", "stream", Utc::now());
+        inner
+            .store
+            .insert_session(&session)
+            .expect("insert session");
+        inner.coordinator.register_session(session.clone());
+        let run = inner.coordinator.start_run(&session.id).expect("start run");
+        let assistant = ChatMessage {
+            id: format!("assistant-{}", run.id),
+            session_id: session.id.clone(),
+            role: MessageRole::Assistant,
+            content: String::new(),
+            sources: Vec::new(),
+            format_version: CURRENT_MESSAGE_FORMAT_VERSION,
+            provider_metadata: Some(serde_json::json!({ "run_id": run.id })),
+            created_at: run.created_at,
+        };
+        inner
+            .store
+            .append_message(&assistant)
+            .expect("append assistant placeholder");
+        inner.store.upsert_run(&run).expect("upsert initial run");
+        let buffer = Arc::new(Mutex::new(RunBuffer {
+            assistant_message_id: assistant.id.clone(),
+            persisted_run: Some(run.clone()),
+            ..RunBuffer::default()
+        }));
+
+        let event = |seq: u64, kind: AppEventKind| AppEvent {
+            session_id: session.id.clone(),
+            run_id: run.id.clone(),
+            seq,
+            timestamp: Utc::now(),
+            kind,
+        };
+
+        // RunStarted is non-text and must be persisted right away.
+        inner.process_agent_event(
+            &session.id,
+            &run.id,
+            &buffer,
+            event(1, AppEventKind::RunStarted),
+        );
+        let persisted = inner.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(persisted.last_seq, 1);
+
+        // TextDelta events stay in memory and are forwarded as UI events only.
+        inner.process_agent_event(
+            &session.id,
+            &run.id,
+            &buffer,
+            event(
+                2,
+                AppEventKind::TextDelta {
+                    delta: "你".into()
+                },
+            ),
+        );
+        inner.process_agent_event(
+            &session.id,
+            &run.id,
+            &buffer,
+            event(
+                3,
+                AppEventKind::TextDelta {
+                    delta: "好".into()
+                },
+            ),
+        );
+        let persisted = inner.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(
+            persisted.last_seq, 1,
+            "text deltas must not persist run progress"
+        );
+        assert_eq!(assistant_content(&inner.store, &session.id), "");
+
+        // A periodic flush writes both the coalesced body and run progress.
+        inner.flush_run_buffer(&run.id, &buffer);
+        let persisted = inner.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(persisted.last_seq, 3);
+        assert_eq!(assistant_content(&inner.store, &session.id), "你好");
+
+        // Tool state is persisted immediately, including buffered text.
+        inner.process_agent_event(
+            &session.id,
+            &run.id,
+            &buffer,
+            event(
+                4,
+                AppEventKind::ToolRequested {
+                    tool_call_id: "tool-1".into(),
+                    server_name: "builtin".into(),
+                    tool_name: "read_file".into(),
+                    redacted_args: "{}".into(),
+                },
+            ),
+        );
+        let persisted = inner.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(persisted.last_seq, 4);
+        assert_eq!(
+            inner
+                .store
+                .get_tool_call("tool-1")
+                .unwrap()
+                .expect("tool call")
+                .phase,
+            ToolPhase::NotDispatched
+        );
+
+        inner.process_agent_event(
+            &session.id,
+            &run.id,
+            &buffer,
+            event(5, AppEventKind::TextDelta { delta: "!".into() }),
+        );
+        let persisted = inner.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(persisted.last_seq, 4);
+        assert_eq!(assistant_content(&inner.store, &session.id), "你好");
+
+        // Approval state and pending text flush immediately.
+        inner.process_agent_event(
+            &session.id,
+            &run.id,
+            &buffer,
+            event(
+                6,
+                AppEventKind::ToolApprovalRequired {
+                    tool_call_id: "tool-1".into(),
+                    server_name: "builtin".into(),
+                    tool_name: "read_file".into(),
+                    summary: "confirm".into(),
+                },
+            ),
+        );
+        let persisted = inner.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(persisted.last_seq, 6);
+        assert_eq!(persisted.status, RunStatus::WaitingApproval);
+        assert_eq!(assistant_content(&inner.store, &session.id), "你好!");
+
+        inner.process_agent_event(
+            &session.id,
+            &run.id,
+            &buffer,
+            event(7, AppEventKind::TextDelta { delta: "?".into() }),
+        );
+        inner.process_agent_event(
+            &session.id,
+            &run.id,
+            &buffer,
+            event(
+                8,
+                AppEventKind::RunFinished {
+                    status: RunStatus::Failed,
+                    message: Some("boom".into()),
+                },
+            ),
+        );
+        let persisted = inner.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(persisted.last_seq, 8);
+        assert_eq!(persisted.status, RunStatus::Failed);
+        assert_eq!(assistant_content(&inner.store, &session.id), "你好!?");
+
+        // A late flush must never resurrect progress over the terminal status.
+        inner.flush_run_buffer(&run.id, &buffer);
+        let persisted_after = inner.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(persisted_after.status, RunStatus::Failed);
+        assert_eq!(persisted_after.last_seq, 8);
+        assert_eq!(assistant_content(&inner.store, &session.id), "你好!?");
+
+        // Every delta was still forwarded to the UI as an App event.
+        let mut deltas = String::new();
+        let mut snapshots = 0usize;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                BackendEvent::App(AppEvent {
+                    kind: AppEventKind::TextDelta { delta },
+                    ..
+                }) => deltas.push_str(&delta),
+                BackendEvent::Snapshot(_) => snapshots += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(deltas, "你好!?");
+        assert_eq!(snapshots, 3, "non-text events still emit snapshots");
+    }
+
+    #[tokio::test]
+    async fn finalize_error_persists_empty_message_sources_and_terminal_state_once() {
+        let (_dir, backend, _rx) = open_test_backend();
+        let inner = backend.inner.clone();
+        let session = SessionInfo::with_id("s-finalize", "finalize", Utc::now());
+        inner
+            .store
+            .insert_session(&session)
+            .expect("insert session");
+        inner.coordinator.register_session(session.clone());
+        let run = inner.coordinator.start_run(&session.id).expect("start run");
+        let assistant = ChatMessage {
+            id: format!("assistant-{}", run.id),
+            session_id: session.id.clone(),
+            role: MessageRole::Assistant,
+            content: String::new(),
+            sources: Vec::new(),
+            format_version: CURRENT_MESSAGE_FORMAT_VERSION,
+            provider_metadata: Some(serde_json::json!({ "run_id": run.id })),
+            created_at: run.created_at,
+        };
+        inner
+            .store
+            .append_message(&assistant)
+            .expect("append assistant placeholder");
+        inner.store.upsert_run(&run).expect("upsert initial run");
+        let buffer = Arc::new(Mutex::new(RunBuffer {
+            assistant_message_id: assistant.id.clone(),
+            persisted_run: Some(run.clone()),
+            ..RunBuffer::default()
+        }));
+        let provider = ProviderConfig::new("http://127.0.0.1:9", "mock-model", "mock-key")
+            .expect("provider config");
+        let policy: Arc<dyn ToolPolicy> = Arc::new(ReadOnlyToolPolicy::empty());
+        let adapter = Arc::new(AgentAdapter::new(AdapterConfig::new(provider, policy)));
+        {
+            let mut runtime = lock(&inner.runtime);
+            runtime.active_runs.insert(
+                session.id.clone(),
+                Arc::new(ActiveRun {
+                    run_id: run.id.clone(),
+                    adapter,
+                    buffer: buffer.clone(),
+                    cancel_flag: Arc::new(AtomicBool::new(false)),
+                    cancel_notify: Arc::new(Notify::new()),
+                }),
+            );
+        }
+
+        let event = |seq: u64, kind: AppEventKind| AppEvent {
+            session_id: session.id.clone(),
+            run_id: run.id.clone(),
+            seq,
+            timestamp: Utc::now(),
+            kind,
+        };
+        let source = |title: &str, url: &str| SourceLink {
+            title: title.to_string(),
+            url: url.to_string(),
+            snippet: None,
+            provider: None,
+        };
+        inner.process_agent_event(
+            &session.id,
+            &run.id,
+            &buffer,
+            event(1, AppEventKind::RunStarted),
+        );
+        inner.process_agent_event(
+            &session.id,
+            &run.id,
+            &buffer,
+            event(
+                2,
+                AppEventKind::SourcesAttached {
+                    sources: vec![source("A", "https://a.example")],
+                },
+            ),
+        );
+        // Same-length replacement must still be persisted (not just a length diff).
+        inner.process_agent_event(
+            &session.id,
+            &run.id,
+            &buffer,
+            event(
+                3,
+                AppEventKind::SourcesAttached {
+                    sources: vec![source("B", "https://b.example")],
+                },
+            ),
+        );
+        let assistant_row = |store: &Store| {
+            store
+                .list_messages(&session.id)
+                .expect("list messages")
+                .into_iter()
+                .find(|message| message.role == MessageRole::Assistant)
+                .expect("assistant row")
+        };
+        let row = assistant_row(&inner.store);
+        assert_eq!(row.content, "", "empty assistant body stays empty");
+        assert_eq!(row.sources.len(), 1);
+        assert_eq!(row.sources[0].title, "B");
+
+        inner.finalize_run(
+            &session.id,
+            &run.id,
+            &buffer,
+            Err(AdapterError::NoActiveRun),
+        );
+
+        let row = assistant_row(&inner.store);
+        assert_eq!(row.content, "");
+        assert_eq!(row.sources[0].title, "B");
+        let persisted = inner.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(persisted.status, RunStatus::Failed);
+        assert_eq!(persisted.last_seq, 4);
+        assert!(
+            persisted
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("模型请求失败"))
+        );
+        let system_notices: Vec<ChatMessage> = inner
+            .store
+            .list_messages(&session.id)
+            .expect("list messages")
+            .into_iter()
+            .filter(|message| message.role == MessageRole::System)
+            .collect();
+        assert_eq!(system_notices.len(), 1);
+        assert!(system_notices[0].content.contains("本轮失败（模型）"));
+        assert!(system_notices[0].content.contains("no active run"));
+        assert!(inner.store.queue_is_paused(&session.id).unwrap());
+        assert!(!lock(&inner.runtime).active_runs.contains_key(&session.id));
+        assert!(inner.coordinator.active_run(&session.id).unwrap().is_none());
+
+        // Simulate a stale timer flush arriving after the terminal state was
+        // persisted: it must not overwrite the failed run or the message.
+        inner.flush_run_buffer(&run.id, &buffer);
+        let persisted_after = inner.store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(persisted_after.status, RunStatus::Failed);
+        assert_eq!(persisted_after.last_seq, 4);
+        assert_eq!(persisted_after.error_message, persisted.error_message);
+        let row_after = assistant_row(&inner.store);
+        assert_eq!(row_after.content, "");
+        assert_eq!(row_after.sources, row.sources);
+        assert_eq!(
+            inner
+                .store
+                .list_messages(&session.id)
+                .expect("list messages")
+                .into_iter()
+                .filter(|message| message.role == MessageRole::System)
+                .count(),
+            1
+        );
     }
 }

@@ -15,6 +15,10 @@ use crate::contracts::AppPaths;
 pub const METIS_HOME_ENV: &str = "METIS_HOME";
 /// Optional environment variable that overrides the runtime data directory.
 pub const METIS_DATA_DIR_ENV: &str = "METIS_DATA_DIR";
+/// Optional environment variable that overrides the shared agents skills
+/// directory (`~/.agents/skills`). Setting it to an empty value or `none`
+/// disables shared skill discovery.
+pub const METIS_SHARED_SKILLS_DIR_ENV: &str = "METIS_SHARED_SKILLS_DIR";
 
 const APP_DIR_NAME: &str = "metis";
 const HOME_DIR_NAME: &str = ".metis";
@@ -22,6 +26,14 @@ const WORKSPACE_DIR_NAME: &str = "workspace";
 const ISOLATED_DATA_DIR_NAME: &str = "data";
 const CONFIG_FILE_NAME: &str = "config.toml";
 const DATABASE_FILE_NAME: &str = "metis.db";
+const SOUL_FILE_NAME: &str = "SOUL.md";
+const MEMORY_INDEX_FILE_NAME: &str = "MEMORY.md";
+const MEMORY_DIR_NAME: &str = "memory";
+const MEMORY_JOURNAL_DIR_NAME: &str = "journal";
+const SKILLS_DIR_NAME: &str = "skills";
+const MEMORY_HISTORY_FILE_NAME: &str = "memory-history.json";
+const SHARED_AGENTS_DIR_NAME: &str = ".agents";
+const SHARED_SKILLS_DIR_NAME: &str = "skills";
 
 #[derive(Debug, Error)]
 pub enum PathError {
@@ -101,6 +113,136 @@ impl AppPaths {
     /// Path of the runtime SQLite database.
     pub fn database_path(&self) -> PathBuf {
         self.data_dir.join(DATABASE_FILE_NAME)
+    }
+
+    /// Path of the editable long-term persona file (`SOUL.md`).
+    pub fn soul_path(&self) -> PathBuf {
+        self.home_dir.join(SOUL_FILE_NAME)
+    }
+
+    /// Path of the compact one-line-per-fact memory index (`MEMORY.md`).
+    pub fn memory_index_path(&self) -> PathBuf {
+        self.home_dir.join(MEMORY_INDEX_FILE_NAME)
+    }
+
+    /// Directory holding longer per-topic memory notes.
+    pub fn memory_dir(&self) -> PathBuf {
+        self.home_dir.join(MEMORY_DIR_NAME)
+    }
+
+    /// Directory holding monthly memory journal files.
+    pub fn memory_journal_dir(&self) -> PathBuf {
+        self.memory_dir().join(MEMORY_JOURNAL_DIR_NAME)
+    }
+
+    /// Directory holding Metis-owned skills.
+    pub fn skills_dir(&self) -> PathBuf {
+        self.home_dir.join(SKILLS_DIR_NAME)
+    }
+
+    /// Path of the host-side memory audit and undo history.
+    pub fn memory_history_path(&self) -> PathBuf {
+        self.data_dir.join(MEMORY_HISTORY_FILE_NAME)
+    }
+
+    /// Resolve the shared agents skills directory from the process environment.
+    pub fn resolve_shared_skills_dir() -> Option<PathBuf> {
+        Self::resolve_shared_skills_dir_with_env(|key| std::env::var(key).ok())
+    }
+
+    /// Resolve the shared agents skills directory from an injected environment
+    /// lookup.
+    ///
+    /// `METIS_SHARED_SKILLS_DIR` wins when present (an empty value or `none`
+    /// disables shared skills). Otherwise the cross-agent convention
+    /// `<home>/.agents/skills` is used, where `<home>` is `USERPROFILE` on
+    /// Windows (fallback `HOME`) and `HOME` on Unix (fallback `USERPROFILE`).
+    pub fn resolve_shared_skills_dir_with_env<F>(env: F) -> Option<PathBuf>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(configured) = env(METIS_SHARED_SKILLS_DIR_ENV) {
+            let trimmed = configured.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            return Some(PathBuf::from(trimmed));
+        }
+
+        let lookup = |key: &str| {
+            env(key)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        #[cfg(windows)]
+        let home = lookup("USERPROFILE").or_else(|| lookup("HOME"));
+        #[cfg(not(windows))]
+        let home = lookup("HOME").or_else(|| lookup("USERPROFILE"));
+        home.map(|home| {
+            PathBuf::from(home)
+                .join(SHARED_AGENTS_DIR_NAME)
+                .join(SHARED_SKILLS_DIR_NAME)
+        })
+    }
+
+    /// Return `true` when `path` is the memory index (`MEMORY.md`) or lives
+    /// inside the memory directory (`memory/`).
+    pub fn is_memory_path(&self, path: &Path) -> bool {
+        let normalized = normalize_under(&self.workspace_dir, path);
+        if path_within_absolute(&normalized, &self.memory_dir()) {
+            return true;
+        }
+        path_eq_absolute(&normalized, &self.memory_index_path())
+    }
+
+    /// Return `true` when `path` is the persona file (`SOUL.md`).
+    pub fn is_soul_path(&self, path: &Path) -> bool {
+        let normalized = normalize_under(&self.workspace_dir, path);
+        path_eq_absolute(&normalized, &self.soul_path())
+    }
+
+    /// Return `true` when `path` lives inside the Metis-owned skills
+    /// directory (`~/.metis/skills/`).
+    pub fn is_metis_skill_path(&self, path: &Path) -> bool {
+        let normalized = normalize_under(&self.workspace_dir, path);
+        path_within_absolute(&normalized, &self.skills_dir())
+    }
+
+    /// Return `true` when `path` is a Metis-owned skill or lives inside the
+    /// optional shared agents skills directory.
+    pub fn is_skill_path(&self, path: &Path, shared_skills_dir: Option<&Path>) -> bool {
+        if self.is_metis_skill_path(path) {
+            return true;
+        }
+        let Some(shared) = shared_skills_dir else {
+            return false;
+        };
+        let normalized = normalize_under(&self.workspace_dir, path);
+        let shared = normalize_under(&self.workspace_dir, shared);
+        path_within_absolute(&normalized, &shared)
+    }
+
+    /// Return `true` when `path` is a hard-protected location that the Agent
+    /// must never modify: anything in the runtime data directory, the
+    /// configuration file, or anything under the Metis home directory except
+    /// the workspace, `MEMORY.md`, `memory/**`, `SOUL.md`, and `skills/**`.
+    pub fn is_hard_protected_path(&self, path: &Path) -> bool {
+        let normalized = normalize_under(&self.workspace_dir, path);
+        if path_within_absolute(&normalized, &self.data_dir) {
+            return true;
+        }
+        if path_eq_absolute(&normalized, &self.config_path()) {
+            return true;
+        }
+        if path_within_absolute(&normalized, &self.home_dir) {
+            if path_within_absolute(&normalized, &self.workspace_dir) {
+                return false;
+            }
+            return !(self.is_memory_path(path)
+                || self.is_soul_path(path)
+                || self.is_metis_skill_path(path));
+        }
+        false
     }
 
     /// Create the home, workspace, and data directories when missing.
@@ -209,6 +351,10 @@ fn path_within_absolute(path: &Path, base: &Path) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn path_eq_absolute(path: &Path, other: &Path) -> bool {
+    comparison_key(path) == comparison_key(other)
+}
+
 fn comparison_key(path: &Path) -> String {
     let normalized = normalize_path(path);
     let key = normalized.to_string_lossy().replace('\\', "/");
@@ -285,7 +431,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn env_map(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    fn env_map(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
         let map: HashMap<String, String> = pairs
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
@@ -445,5 +591,97 @@ mod tests {
         assert!(
             paths.is_protected_config_or_data(Path::new(r"C:\Users\Example\.metis\config.toml"))
         );
+    }
+
+    #[test]
+    fn asset_paths_and_shared_skills_resolution() {
+        let paths = AppPaths::from_home("/tmp/metis-root");
+        assert_eq!(paths.soul_path(), PathBuf::from("/tmp/metis-root/SOUL.md"));
+        assert_eq!(
+            paths.memory_index_path(),
+            PathBuf::from("/tmp/metis-root/MEMORY.md")
+        );
+        assert_eq!(paths.memory_dir(), PathBuf::from("/tmp/metis-root/memory"));
+        assert_eq!(
+            paths.memory_journal_dir(),
+            PathBuf::from("/tmp/metis-root/memory/journal")
+        );
+        assert_eq!(paths.skills_dir(), PathBuf::from("/tmp/metis-root/skills"));
+        assert_eq!(
+            paths.memory_history_path(),
+            PathBuf::from("/tmp/metis-root/data/memory-history.json")
+        );
+
+        let custom_env = env_map(&[("METIS_SHARED_SKILLS_DIR", "  /opt/shared/skills  ")]);
+        assert_eq!(
+            AppPaths::resolve_shared_skills_dir_with_env(custom_env),
+            Some(PathBuf::from("/opt/shared/skills"))
+        );
+
+        for disable in ["", "   ", "none", "NONE", " None "] {
+            let env = env_map(&[
+                ("METIS_SHARED_SKILLS_DIR", disable),
+                ("USERPROFILE", "/tmp/profile"),
+                ("HOME", "/tmp/home"),
+            ]);
+            assert_eq!(AppPaths::resolve_shared_skills_dir_with_env(env), None);
+        }
+
+        let fallback_env = env_map(&[("USERPROFILE", "/tmp/profile"), ("HOME", "/tmp/home")]);
+        let fallback = AppPaths::resolve_shared_skills_dir_with_env(fallback_env);
+        #[cfg(windows)]
+        assert_eq!(fallback, Some(PathBuf::from("/tmp/profile/.agents/skills")));
+        #[cfg(not(windows))]
+        assert_eq!(fallback, Some(PathBuf::from("/tmp/home/.agents/skills")));
+
+        let empty_env = env_map(&[]);
+        assert_eq!(
+            AppPaths::resolve_shared_skills_dir_with_env(empty_env),
+            None
+        );
+    }
+
+    #[test]
+    fn asset_and_hard_protection_classifiers() {
+        let root = std::env::temp_dir().join(format!("metis-paths-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_home(&root);
+        let shared = root.join("shared-skills");
+
+        assert!(paths.is_memory_path(&paths.memory_index_path()));
+        assert!(paths.is_memory_path(&paths.memory_dir().join("topics/rust.md")));
+        assert!(paths.is_memory_path(Path::new("../MEMORY.md")));
+        assert!(!paths.is_memory_path(&paths.soul_path()));
+        assert!(!paths.is_memory_path(&paths.workspace_dir.join("MEMORY.md")));
+
+        assert!(paths.is_soul_path(&paths.soul_path()));
+        assert!(paths.is_soul_path(Path::new("../SOUL.md")));
+        assert!(!paths.is_soul_path(&paths.memory_dir().join("SOUL.md")));
+
+        assert!(paths.is_metis_skill_path(&paths.skills_dir()));
+        assert!(paths.is_metis_skill_path(&paths.skills_dir().join("demo/SKILL.md")));
+        assert!(!paths.is_metis_skill_path(&shared.join("demo/SKILL.md")));
+
+        assert!(paths.is_skill_path(&paths.skills_dir().join("demo/SKILL.md"), None));
+        assert!(!paths.is_skill_path(&shared.join("demo/SKILL.md"), None));
+        assert!(paths.is_skill_path(&shared.join("demo/SKILL.md"), Some(&shared)));
+        assert!(!paths.is_skill_path(&paths.workspace_dir.join("SKILL.md"), Some(&shared)));
+
+        // Data, config, and unknown home files are hard protected.
+        assert!(paths.is_hard_protected_path(&paths.config_path()));
+        assert!(paths.is_hard_protected_path(&paths.data_dir.join("metis.db")));
+        assert!(paths.is_hard_protected_path(&paths.memory_history_path()));
+        assert!(paths.is_hard_protected_path(&paths.data_dir.join("logs/run.log")));
+        assert!(paths.is_hard_protected_path(&paths.home_dir.join("mcp.json")));
+        assert!(paths.is_hard_protected_path(&paths.home_dir));
+        // Memory, soul, skills, and workspace files are editable.
+        assert!(!paths.is_hard_protected_path(&paths.memory_index_path()));
+        assert!(!paths.is_hard_protected_path(&paths.memory_dir().join("rust.md")));
+        assert!(!paths.is_hard_protected_path(&paths.soul_path()));
+        assert!(!paths.is_hard_protected_path(&paths.skills_dir().join("demo/SKILL.md")));
+        assert!(!paths.is_hard_protected_path(&paths.workspace_dir.join("notes.txt")));
+        assert!(!paths.is_hard_protected_path(Path::new("notes.txt")));
+        // Existing behavior of is_protected_config_or_data is unchanged.
+        assert!(paths.is_protected_config_or_data(&paths.memory_index_path()));
+        assert!(!paths.is_protected_config_or_data(&paths.workspace_dir.join("notes.txt")));
     }
 }

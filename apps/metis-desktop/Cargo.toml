@@ -18,10 +18,8 @@ serde_json.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
-gpui = "=0.2.2"
 global-hotkey = "=0.8.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
-tray-icon = "=0.24.1"
 tokio = { version = "=1.55.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 unicode-segmentation = "=1.14.0"
 raw-window-handle = "=0.6.2"
@@ -33,6 +31,16 @@ tokio = { version = "=1.55.1", features = ["full", "test-util"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Skip Linux/macOS features (wayland, x11, font-kit, gtk, libxdo) on Windows so
+# blade-graphics/ash/naga and unused platform crates are excluded from the build.
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+tray-icon = { version = "=0.24.1", default-features = false }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+gpui = "=0.2.2"
+tray-icon = "=0.24.1"
 
 [target.'cfg(target_os = "windows")'.dependencies.windows]
 version = "=0.61.3"

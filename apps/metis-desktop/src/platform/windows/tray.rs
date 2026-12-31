@@ -27,8 +27,10 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../../../assets/branding/meti
 /// Decode the embedded 32x32 Metis branding PNG into raw RGBA pixels.
 /// Pure so it can be asserted in unit tests.
 pub fn tray_icon_rgba() -> Vec<u8> {
-    let decoded = image::load_from_memory_with_format(TRAY_ICON_PNG, image::ImageFormat::Png)
-        .expect("embedded metis-tray-32.png must be valid PNG")
+    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(TRAY_ICON_PNG))
+        .expect("embedded metis-tray-32.png must be valid PNG");
+    let decoded = image::DynamicImage::from_decoder(decoder)
+        .expect("embedded metis-tray-32.png must decode")
         .into_rgba8();
     debug_assert_eq!(decoded.dimensions(), (32, 32));
     decoded.into_raw()

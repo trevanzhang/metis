@@ -25,11 +25,11 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, EntityInputHandler, FocusHandle,
-    Focusable, Hsla, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString,
-    Subscription, Task, UTF16Selection, Window, WindowControlArea, div, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corners, EntityInputHandler,
+    FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Render, RenderImage, ScrollDelta, ScrollHandle, ScrollWheelEvent,
+    SharedString, Subscription, Task, UTF16Selection, Window, WindowControlArea, canvas, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 use metis_agent::ConnectionErrorKind;
 use metis_agent::connection::{ConnectionTestResult, FetchModelsResult};
@@ -3870,25 +3870,50 @@ impl MetisView {
         root.into_any_element()
     }
 
-    fn brand_mark(theme: ResolvedTheme) -> Arc<Image> {
-        static CERAMIC_MARK: OnceLock<Arc<Image>> = OnceLock::new();
-        static OBSIDIAN_MARK: OnceLock<Arc<Image>> = OnceLock::new();
+    fn decode_png_render_image(bytes: &[u8]) -> Arc<RenderImage> {
+        let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
+            .expect("embedded brand mark must be valid PNG");
+        let mut rgba = image::DynamicImage::from_decoder(decoder)
+            .expect("embedded brand mark PNG must decode")
+            .into_rgba8();
+        // GPUI RenderImage expects BGRA pixel order.
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]))
+    }
+
+    fn brand_mark(theme: ResolvedTheme) -> Arc<RenderImage> {
+        static CERAMIC_MARK: OnceLock<Arc<RenderImage>> = OnceLock::new();
+        static OBSIDIAN_MARK: OnceLock<Arc<RenderImage>> = OnceLock::new();
         match theme {
             ResolvedTheme::Ceramic => CERAMIC_MARK
                 .get_or_init(|| {
                     const MARK_PNG: &[u8] =
                         include_bytes!("../../../../assets/branding/metis-mark-512.png");
-                    Arc::new(Image::from_bytes(ImageFormat::Png, MARK_PNG.to_vec()))
+                    Self::decode_png_render_image(MARK_PNG)
                 })
                 .clone(),
             ResolvedTheme::Obsidian => OBSIDIAN_MARK
                 .get_or_init(|| {
                     const MARK_PNG: &[u8] =
                         include_bytes!("../../../../assets/branding/metis-mark-dark-512.png");
-                    Arc::new(Image::from_bytes(ImageFormat::Png, MARK_PNG.to_vec()))
+                    Self::decode_png_render_image(MARK_PNG)
                 })
                 .clone(),
         }
+    }
+
+    fn render_brand_mark(theme: ResolvedTheme, size: f32) -> AnyElement {
+        let image = Self::brand_mark(theme);
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _cx| {
+                let _ = window.paint_image(bounds, Corners::default(), image, 0, false);
+            },
+        )
+        .size(px(size))
+        .into_any_element()
     }
 
     fn brand_medallion(
@@ -3910,7 +3935,7 @@ impl MetisView {
             .border_1()
             .border_color(tile_border())
             .pt(px(optical_top))
-            .child(img(Self::brand_mark(theme)).size(px(mark_size)));
+            .child(Self::render_brand_mark(theme, mark_size));
         if elevated {
             badge = badge.shadow(shadow_composer());
         }
@@ -3933,7 +3958,7 @@ impl MetisView {
                 div()
                     .flex_none()
                     .opacity(opacity)
-                    .child(img(Self::brand_mark(self.resolved_theme)).size(px(240.0))),
+                    .child(Self::render_brand_mark(self.resolved_theme, 240.0)),
             )
             .into_any_element()
     }
@@ -9753,5 +9778,18 @@ mod tests {
         assert!(state.matches("gamma", 0));
         assert!(!state.apply_result(request_id, "gamma", 0, vec![resume_session("late", "Late")]));
         assert_eq!(state.begin("gamma", 0), None);
+    }
+
+    #[test]
+    fn embedded_brand_marks_decode_into_bgra_render_images() {
+        for resolved in [ResolvedTheme::Obsidian, ResolvedTheme::Ceramic] {
+            let image = MetisView::brand_mark(resolved);
+            let size = image.size(0);
+            assert_eq!(size.width.0, 512);
+            assert_eq!(size.height.0, 512);
+            let bytes = image.as_bytes(0).expect("render image frame 0 bytes");
+            assert_eq!(bytes.len(), 512 * 512 * 4);
+            assert!(bytes.chunks_exact(4).any(|px| px[3] > 0));
+        }
     }
 }

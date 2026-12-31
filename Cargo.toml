@@ -23,4 +23,8 @@ metis-core = { path = "crates/metis-core" }
 metis-agent = { path = "crates/metis-agent" }
 
 [profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
 strip = true

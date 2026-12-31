@@ -88,32 +88,39 @@ pub fn build_icon_path(kind: IconKind, bounds: Bounds<Pixels>) -> Option<Path<Pi
     let center = bounds.center();
     let origin = point(center.x - px(8.0), center.y - px(8.0));
     let at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
-    let mut builder = PathBuilder::stroke(px(1.6));
+    let mut builder = PathBuilder::stroke(px(1.5));
 
     match kind {
         IconKind::ArrowUp => {
-            builder.move_to(at(8.0, 13.0));
-            builder.line_to(at(8.0, 3.2));
-            builder.move_to(at(3.8, 7.4));
-            builder.line_to(at(8.0, 3.2));
-            builder.line_to(at(12.2, 7.4));
+            builder.move_to(at(8.0, 12.5));
+            builder.line_to(at(8.0, 3.8));
+            builder.move_to(at(4.3, 7.3));
+            builder.line_to(at(8.0, 3.6));
+            builder.line_to(at(11.7, 7.3));
         }
         IconKind::Check => {
-            builder.move_to(at(3.0, 8.4));
-            builder.line_to(at(6.4, 11.8));
-            builder.line_to(at(13.0, 4.6));
+            builder.move_to(at(3.3, 8.3));
+            builder.line_to(at(6.4, 11.4));
+            builder.line_to(at(12.7, 4.7));
         }
         IconKind::Copy => {
-            push_rounded_rect(&mut builder, &at, 5.6, 2.6, 13.2, 10.2, 1.6);
-            push_rounded_rect(&mut builder, &at, 2.8, 5.6, 10.4, 13.2, 1.6);
+            push_rounded_rect(&mut builder, &at, 5.5, 5.5, 13.0, 13.5, 1.6);
+            builder.move_to(at(3.5, 10.5));
+            builder.line_to(at(3.1, 10.5));
+            builder.curve_to(at(2.0, 9.4), at(2.0, 10.5));
+            builder.line_to(at(2.0, 3.1));
+            builder.curve_to(at(3.1, 2.0), at(2.0, 2.0));
+            builder.line_to(at(8.4, 2.0));
+            builder.curve_to(at(9.5, 3.1), at(9.5, 2.0));
+            builder.line_to(at(9.5, 3.5));
         }
         IconKind::Regenerate => {
             // Clockwise circular arrow with a small gap at the upper right.
             builder.move_to(at(13.0, 8.0));
-            builder.arc_to(point(px(5.0), px(5.0)), px(0.0), true, true, at(10.5, 3.67));
-            builder.move_to(at(6.9, 3.9));
-            builder.line_to(at(10.5, 3.67));
-            builder.line_to(at(8.9, 0.44));
+            builder.arc_to(point(px(5.0), px(5.0)), px(0.0), true, true, at(11.7, 4.6));
+            builder.move_to(at(13.0, 3.0));
+            builder.line_to(at(13.0, 5.5));
+            builder.line_to(at(10.5, 5.5));
         }
     }
 
@@ -148,8 +155,8 @@ pub fn paint_icon(kind: IconKind, bounds: Bounds<Pixels>, color: Hsla, window: &
     }
 }
 
-/// Circular 28x28 icon button with transparent resting state, dark-gray hover
-/// disc, brightened icon on hover, and a light tooltip.
+/// Circular 26x26 icon button with a transparent resting state, dual-theme
+/// hover disc, symmetrically brightened/inverted icon on hover, and tooltip.
 pub fn icon_button(
     id: SharedString,
     icon: IconKind,
@@ -157,24 +164,13 @@ pub fn icon_button(
     copied: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let rest_color = if copied {
-        action_copied()
-    } else {
-        action_icon()
-    };
-    let hover_color = if copied {
-        action_copied()
-    } else {
-        action_hover_icon()
-    };
-
     div()
         .id(id)
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .size(px(28.0))
+        .size(px(26.0))
         .rounded_full()
         .cursor_pointer()
         .hover(|style| style.bg(action_hover_bg()))
@@ -184,12 +180,18 @@ pub fn icon_button(
             canvas(
                 |_bounds, _window, _cx| {},
                 move |bounds, _state, window, _cx| {
+                    // Resolve palette tokens per paint so a live theme switch
+                    // repaints the icon with the correct contrast immediately.
                     let hovered = bounds.contains(&window.mouse_position());
-                    let color = if hovered { hover_color } else { rest_color };
+                    let color = match (copied, hovered) {
+                        (true, _) => action_copied(),
+                        (false, true) => action_hover_icon(),
+                        (false, false) => action_icon(),
+                    };
                     paint_icon(icon, bounds, color, window);
                 },
             )
-            .size(px(28.0)),
+            .size(px(26.0)),
         )
         .into_any_element()
 }
@@ -200,7 +202,7 @@ pub fn icon_button(
 pub fn hover_timestamp(group_name: SharedString, timestamp: String, ml_auto: bool) -> AnyElement {
     let mut el = div()
         .flex_none()
-        .text_size(px(11.0))
+        .text_size(px(11.5))
         .font_family(UI_FONT)
         .text_color(text_muted())
         .opacity(0.0)

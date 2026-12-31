@@ -42,112 +42,122 @@ pub fn build_ui_icon_path(
     let at = |x: f32, y: f32| point(px(ox + x * scale), px(oy + y * scale));
     let stroke = (1.5 * scale).max(1.25);
 
-    if matches!(kind, UiIcon::StopSquare) {
-        let mut b = PathBuilder::fill();
-        push_rounded_rect(&mut b, &at, 4.2, 4.2, 11.8, 11.8, 1.8);
-        return b.build().ok();
-    }
-
-    if matches!(kind, UiIcon::More) {
-        let mut b = PathBuilder::fill();
-        for cx in [3.5_f32, 8.0, 12.5] {
-            push_circle(&mut b, &at, cx, 8.0, 1.25);
+    match kind {
+        UiIcon::StopSquare => {
+            let mut b = PathBuilder::fill();
+            push_rounded_rect(&mut b, &at, 4.1, 4.1, 11.9, 11.9, 2.0);
+            return b.build().ok();
         }
-        return b.build().ok();
+        UiIcon::More => {
+            let mut b = PathBuilder::fill();
+            for cx in [3.5_f32, 8.0, 12.5] {
+                push_circle(&mut b, &at, cx, 8.0, 1.25);
+            }
+            return b.build().ok();
+        }
+        UiIcon::PinFilled => {
+            // Filled pushpin silhouette + needle, matching the outline `Pin`
+            // geometry so pinned and unpinned states read differently at 14px.
+            let mut b = PathBuilder::fill();
+            trace_pin_body(&mut b, &at);
+            b.move_to(at(5.56, 11.288));
+            b.line_to(at(2.838, 13.162));
+            b.line_to(at(4.712, 10.44));
+            b.close();
+            return b.build().ok();
+        }
+        _ => {}
     }
 
     let mut b = PathBuilder::stroke(px(stroke));
     match kind {
         UiIcon::Plus => {
-            b.move_to(at(8.0, 3.0));
-            b.line_to(at(8.0, 13.0));
-            b.move_to(at(3.0, 8.0));
-            b.line_to(at(13.0, 8.0));
-        }
-        UiIcon::Pin | UiIcon::PinFilled => {
-            b.move_to(at(9.8, 2.4));
-            b.line_to(at(13.6, 6.2));
-            b.line_to(at(11.8, 8.0));
-            b.line_to(at(10.6, 7.6));
-            b.line_to(at(8.1, 10.1));
-            b.line_to(at(8.5, 12.2));
-            b.line_to(at(7.3, 13.4));
-            b.line_to(at(4.6, 10.7));
-            b.line_to(at(2.4, 12.9));
-            b.move_to(at(4.6, 10.7));
-            b.line_to(at(2.6, 8.7));
-            b.line_to(at(3.8, 7.5));
-            b.line_to(at(5.9, 7.9));
-            b.line_to(at(8.4, 5.4));
-            b.line_to(at(8.0, 4.2));
-            b.line_to(at(9.8, 2.4));
-        }
-        UiIcon::Minimize => {
+            b.move_to(at(8.0, 3.2));
+            b.line_to(at(8.0, 12.8));
             b.move_to(at(3.2, 8.0));
             b.line_to(at(12.8, 8.0));
         }
+        UiIcon::Pin => {
+            trace_pin_body(&mut b, &at);
+            // Needle extends from the centre of the flange toward the tip.
+            b.move_to(at(5.136, 10.864));
+            b.line_to(at(2.838, 13.162));
+        }
+        UiIcon::Minimize => {
+            b.move_to(at(3.5, 8.0));
+            b.line_to(at(12.5, 8.0));
+        }
         UiIcon::Back => {
-            b.move_to(at(10.2, 3.2));
-            b.line_to(at(5.4, 8.0));
-            b.line_to(at(10.2, 12.8));
+            b.move_to(at(9.8, 3.5));
+            b.line_to(at(5.3, 8.0));
+            b.line_to(at(9.8, 12.5));
         }
         UiIcon::ArrowUp => {
-            b.move_to(at(8.0, 12.8));
-            b.line_to(at(8.0, 3.4));
-            b.move_to(at(4.0, 7.2));
-            b.line_to(at(8.0, 3.2));
-            b.line_to(at(12.0, 7.2));
+            b.move_to(at(8.0, 12.5));
+            b.line_to(at(8.0, 3.8));
+            b.move_to(at(4.3, 7.3));
+            b.line_to(at(8.0, 3.6));
+            b.line_to(at(11.7, 7.3));
         }
         UiIcon::ArrowDown => {
-            b.move_to(at(8.0, 3.2));
-            b.line_to(at(8.0, 12.6));
-            b.move_to(at(4.0, 8.8));
-            b.line_to(at(8.0, 12.8));
-            b.line_to(at(12.0, 8.8));
+            b.move_to(at(8.0, 3.5));
+            b.line_to(at(8.0, 12.2));
+            b.move_to(at(4.5, 8.8));
+            b.line_to(at(8.0, 12.3));
+            b.line_to(at(11.5, 8.8));
         }
         UiIcon::Lock => {
-            push_rounded_rect(&mut b, &at, 3.4, 7.2, 12.6, 13.4, 1.5);
-            b.move_to(at(5.6, 7.2));
-            b.line_to(at(5.6, 5.2));
+            push_rounded_rect(&mut b, &at, 3.5, 7.0, 12.5, 13.5, 1.6);
+            b.move_to(at(5.5, 7.0));
+            b.line_to(at(5.5, 5.0));
             b.arc_to(
-                point(px(2.4 * scale), px(2.4 * scale)),
+                point(px(2.5 * scale), px(2.5 * scale)),
                 px(0.0),
                 false,
                 true,
-                at(10.4, 5.2),
+                at(10.5, 5.0),
             );
-            b.line_to(at(10.4, 7.2));
+            b.line_to(at(10.5, 7.0));
         }
         UiIcon::Unlock => {
-            push_rounded_rect(&mut b, &at, 3.4, 7.2, 12.6, 13.4, 1.5);
-            b.move_to(at(5.6, 7.2));
-            b.line_to(at(5.6, 5.0));
+            push_rounded_rect(&mut b, &at, 3.5, 7.0, 12.5, 13.5, 1.6);
+            b.move_to(at(5.5, 7.0));
+            b.line_to(at(5.5, 5.0));
+            // Open shackle: the arc lifts away from the body on the right.
             b.arc_to(
-                point(px(2.4 * scale), px(2.4 * scale)),
+                point(px(2.5 * scale), px(2.5 * scale)),
                 px(0.0),
                 false,
                 true,
-                at(10.2, 4.0),
+                at(10.3, 4.0),
             );
         }
         UiIcon::ChevronDown => {
-            b.move_to(at(4.2, 6.0));
+            b.move_to(at(4.5, 6.2));
             b.line_to(at(8.0, 9.8));
-            b.line_to(at(11.8, 6.0));
+            b.line_to(at(11.5, 6.2));
         }
         UiIcon::ChevronRight => {
-            b.move_to(at(6.0, 4.2));
+            b.move_to(at(6.2, 4.5));
             b.line_to(at(9.8, 8.0));
-            b.line_to(at(6.0, 11.8));
+            b.line_to(at(6.2, 11.5));
         }
         UiIcon::Check => {
-            b.move_to(at(3.2, 8.4));
-            b.line_to(at(6.4, 11.6));
-            b.line_to(at(12.8, 4.6));
+            b.move_to(at(3.3, 8.3));
+            b.line_to(at(6.4, 11.4));
+            b.line_to(at(12.7, 4.7));
         }
         UiIcon::Copy => {
-            push_rounded_rect(&mut b, &at, 5.6, 2.6, 13.2, 10.2, 1.5);
-            push_rounded_rect(&mut b, &at, 2.8, 5.6, 10.4, 13.2, 1.5);
+            push_rounded_rect(&mut b, &at, 5.5, 5.5, 13.0, 13.5, 1.6);
+            // Back sheet drawn as an open outline so the front card reads clean.
+            b.move_to(at(3.5, 10.5));
+            b.line_to(at(3.1, 10.5));
+            b.curve_to(at(2.0, 9.4), at(2.0, 10.5));
+            b.line_to(at(2.0, 3.1));
+            b.curve_to(at(3.1, 2.0), at(2.0, 2.0));
+            b.line_to(at(8.4, 2.0));
+            b.curve_to(at(9.5, 3.1), at(9.5, 2.0));
+            b.line_to(at(9.5, 3.5));
         }
         UiIcon::Regenerate => {
             b.move_to(at(13.0, 8.0));
@@ -156,11 +166,12 @@ pub fn build_ui_icon_path(
                 px(0.0),
                 true,
                 true,
-                at(10.5, 3.67),
+                at(11.7, 4.6),
             );
-            b.move_to(at(6.9, 3.9));
-            b.line_to(at(10.5, 3.67));
-            b.line_to(at(8.9, 0.6));
+            // Arrow marker at the top-right gap.
+            b.move_to(at(13.0, 3.0));
+            b.line_to(at(13.0, 5.5));
+            b.line_to(at(10.5, 5.5));
         }
         UiIcon::Close => {
             b.move_to(at(4.0, 4.0));
@@ -168,10 +179,28 @@ pub fn build_ui_icon_path(
             b.move_to(at(12.0, 4.0));
             b.line_to(at(4.0, 12.0));
         }
-        UiIcon::More | UiIcon::StopSquare => {}
+        UiIcon::More | UiIcon::PinFilled | UiIcon::StopSquare => {}
     }
 
     b.build().ok()
+}
+
+/// Trace the closed diagonal pushpin body in a 16×16 viewbox: rounded head,
+/// narrow neck and flared flange. Shared by the outline and filled variants.
+fn trace_pin_body(builder: &mut PathBuilder, at: &impl Fn(f32, f32) -> Point<Pixels>) {
+    builder.move_to(at(9.8, 2.5));
+    builder.line_to(at(13.5, 6.2));
+    builder.line_to(at(11.7, 8.0));
+    builder.line_to(at(11.055, 7.349));
+    builder.line_to(at(7.929, 10.475));
+    builder.line_to(at(8.537, 12.355));
+    builder.line_to(at(7.582, 13.310));
+    builder.line_to(at(2.690, 8.418));
+    builder.line_to(at(3.645, 7.463));
+    builder.line_to(at(5.525, 8.071));
+    builder.line_to(at(8.651, 4.945));
+    builder.line_to(at(8.0, 4.294));
+    builder.close();
 }
 
 fn push_rounded_rect(
@@ -254,4 +283,58 @@ pub fn render_hover_ui_icon(
     )
     .size(px(box_size))
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Bounds, point, px, size};
+
+    const ALL_ICONS: [UiIcon; 17] = [
+        UiIcon::Plus,
+        UiIcon::Pin,
+        UiIcon::PinFilled,
+        UiIcon::More,
+        UiIcon::Minimize,
+        UiIcon::Back,
+        UiIcon::ArrowUp,
+        UiIcon::ArrowDown,
+        UiIcon::Lock,
+        UiIcon::Unlock,
+        UiIcon::ChevronDown,
+        UiIcon::ChevronRight,
+        UiIcon::Check,
+        UiIcon::Copy,
+        UiIcon::Regenerate,
+        UiIcon::Close,
+        UiIcon::StopSquare,
+    ];
+
+    #[test]
+    fn every_icon_builds_a_valid_path_at_common_sizes() {
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(24.0), px(24.0)));
+        for icon_size in [11.5_f32, 13.5, 14.0, 16.0] {
+            for kind in ALL_ICONS {
+                let path = build_ui_icon_path(kind, bounds, icon_size);
+                assert!(
+                    path.is_some(),
+                    "icon {kind:?} failed to build at {icon_size}px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pin_and_access_icons_build_in_compact_pill_sizes() {
+        for icon_size in [11.5_f32, 12.0, 13.5, 14.0] {
+            let bounds = Bounds::new(point(px(4.0), px(6.0)), size(px(20.0), px(20.0)));
+            for kind in [UiIcon::Pin, UiIcon::PinFilled, UiIcon::Lock, UiIcon::Unlock] {
+                let path = build_ui_icon_path(kind, bounds, icon_size);
+                assert!(
+                    path.is_some(),
+                    "icon {kind:?} failed to build at {icon_size}px"
+                );
+            }
+        }
+    }
 }

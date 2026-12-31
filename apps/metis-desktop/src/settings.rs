@@ -241,6 +241,126 @@ mod tests {
     }
 
     #[test]
+    fn theme_preference_defaults_to_system() {
+        assert_eq!(ThemePreference::default(), ThemePreference::System);
+        assert_eq!(DesktopSettings::default().theme, ThemePreference::System);
+        assert_eq!(
+            ThemePreference::ALL,
+            [
+                ThemePreference::System,
+                ThemePreference::Obsidian,
+                ThemePreference::Ceramic,
+            ]
+        );
+        assert_eq!(ThemePreference::System.label(), "跟随系统");
+        assert_eq!(ThemePreference::Obsidian.label(), "黑曜石");
+        assert_eq!(ThemePreference::Ceramic.label(), "银白陶瓷");
+    }
+
+    #[test]
+    fn theme_preference_roundtrips_through_json() {
+        for (preference, encoded) in [
+            (ThemePreference::System, "\"system\""),
+            (ThemePreference::Obsidian, "\"obsidian\""),
+            (ThemePreference::Ceramic, "\"ceramic\""),
+        ] {
+            let json = serde_json::to_string(&preference).unwrap();
+            assert_eq!(json, encoded);
+            let decoded: ThemePreference = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, preference);
+        }
+
+        let settings = DesktopSettings {
+            theme: ThemePreference::Ceramic,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let decoded: DesktopSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.theme, ThemePreference::Ceramic);
+
+        let settings = DesktopSettings {
+            theme: ThemePreference::Obsidian,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let decoded: DesktopSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.theme, ThemePreference::Obsidian);
+    }
+
+    #[test]
+    fn legacy_settings_without_theme_default_to_system() {
+        let legacy = r#"{
+            "hotkey": "Ctrl+Alt+Space",
+            "pinned": true,
+            "model_name": "legacy-model",
+            "placements": {}
+        }"#;
+        let settings: DesktopSettings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(settings.theme, ThemePreference::System);
+        assert_eq!(settings.hotkey, "Ctrl+Alt+Space");
+        assert!(settings.pinned);
+
+        let minimal: DesktopSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(minimal, DesktopSettings::default());
+        assert_eq!(minimal.theme, ThemePreference::System);
+    }
+
+    #[test]
+    fn theme_env_override_parses_aliases_and_ignores_invalid_values() {
+        assert_eq!(
+            ThemePreference::from_env_override("obsidian"),
+            Some(ThemePreference::Obsidian)
+        );
+        assert_eq!(
+            ThemePreference::from_env_override("dark"),
+            Some(ThemePreference::Obsidian)
+        );
+        assert_eq!(
+            ThemePreference::from_env_override("ceramic"),
+            Some(ThemePreference::Ceramic)
+        );
+        assert_eq!(
+            ThemePreference::from_env_override("light"),
+            Some(ThemePreference::Ceramic)
+        );
+        assert_eq!(
+            ThemePreference::from_env_override("system"),
+            Some(ThemePreference::System)
+        );
+        assert_eq!(
+            ThemePreference::from_env_override("auto"),
+            Some(ThemePreference::System)
+        );
+        for raw in [
+            "Obsidian", "DARK", "Ceramic", " Light ", " SYSTEM ", "Auto", "  dark\t",
+        ] {
+            assert!(
+                ThemePreference::from_env_override(raw).is_some(),
+                "mixed-case override {raw:?} should parse"
+            );
+        }
+        assert_eq!(
+            ThemePreference::from_env_override("DARK"),
+            Some(ThemePreference::Obsidian)
+        );
+        assert_eq!(
+            ThemePreference::from_env_override(" Light "),
+            Some(ThemePreference::Ceramic)
+        );
+        assert_eq!(
+            ThemePreference::from_env_override(" SYSTEM "),
+            Some(ThemePreference::System)
+        );
+        for raw in ["", "   ", "midnight", "blue", "obsidian-ish", "128"] {
+            assert_eq!(
+                ThemePreference::from_env_override(raw),
+                None,
+                "invalid override {raw:?} should be ignored"
+            );
+        }
+    }
+
+    #[test]
     fn missing_or_corrupt_settings_fall_back_to_defaults() {
         let home = temp_home("corrupt");
         let settings = load_from_home(&home);

@@ -10,8 +10,9 @@ use std::sync::Arc;
 use gpui::{AnyElement, App, ClickEvent, SharedString, Window, div, prelude::*, px};
 
 use super::theme::{
-    MONO_FONT, UI_FONT, accent, accent_border, accent_soft, danger, divider, surface,
-    surface_hover, text_muted, text_primary, text_secondary, warning, warning_bg,
+    MONO_FONT, UI_FONT, accent, accent_border, accent_soft, border, border_strong, cta_bg,
+    cta_bg_hover, cta_fg, danger, divider, surface, surface_hover, surface_raised, surface_subtle,
+    text_muted, text_primary, text_secondary,
 };
 use crate::state::{
     MemoryHistoryItem, MemorySkillsSnapshot, SkillMenuItem, SkillSourceKind, truncate_single_line,
@@ -105,6 +106,31 @@ enum ButtonTone {
     Muted,
 }
 
+fn section_title(label: &'static str) -> AnyElement {
+    div()
+        .flex_none()
+        .text_size(px(12.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .font_family(UI_FONT)
+        .text_color(text_secondary())
+        .child(label)
+        .into_any_element()
+}
+
+fn group_card(rows: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .rounded(px(12.0))
+        .bg(surface())
+        .border_1()
+        .border_color(border())
+        .overflow_hidden()
+        .children(rows)
+        .into_any_element()
+}
+
 fn panel_button(
     id: String,
     label: impl Into<SharedString>,
@@ -112,11 +138,29 @@ fn panel_button(
     on_action: &ActionCallback,
     action: MemorySkillsAction,
 ) -> AnyElement {
-    let (bg, border, text) = match tone {
-        ButtonTone::Normal => (surface(), divider(), text_secondary()),
-        ButtonTone::Accent => (accent_soft(), accent_border(), accent()),
-        ButtonTone::Danger => (surface(), divider(), danger()),
-        ButtonTone::Muted => (surface(), divider(), text_muted()),
+    let (bg, border_color, text, hover_bg, hover_text) = match tone {
+        ButtonTone::Normal => (
+            surface_subtle(),
+            border_strong(),
+            text_secondary(),
+            surface_hover(),
+            text_primary(),
+        ),
+        ButtonTone::Accent => (cta_bg(), cta_bg(), cta_fg(), cta_bg_hover(), cta_fg()),
+        ButtonTone::Danger => (
+            surface_subtle(),
+            border_strong(),
+            danger(),
+            surface_hover(),
+            danger(),
+        ),
+        ButtonTone::Muted => (
+            surface_subtle(),
+            border(),
+            text_muted(),
+            surface_hover(),
+            text_secondary(),
+        ),
     };
     let label: SharedString = label.into();
     let on_action = Arc::clone(on_action);
@@ -126,16 +170,16 @@ fn panel_button(
         .flex()
         .items_center()
         .justify_center()
-        .px(px(9.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(8.0))
         .bg(bg)
         .border_1()
-        .border_color(border)
-        .text_size(px(11.0))
+        .border_color(border_color)
+        .text_size(px(12.0))
         .font_family(UI_FONT)
         .text_color(text)
-        .hover(|style| style.bg(surface_hover()))
+        .hover(|style| style.bg(hover_bg).text_color(hover_text))
         .cursor_pointer()
         .on_click(
             move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -150,54 +194,49 @@ fn count_badge(label: String) -> AnyElement {
     div()
         .flex_none()
         .px(px(7.0))
-        .py(px(1.0))
+        .py(px(1.5))
         .rounded_full()
-        .bg(surface())
+        .bg(surface_raised())
         .border_1()
-        .border_color(divider())
-        .text_size(px(10.0))
+        .border_color(border())
+        .text_size(px(10.5))
         .font_family(UI_FONT)
-        .text_color(text_muted())
+        .text_color(text_secondary())
         .child(label)
         .into_any_element()
 }
 
 pub(crate) fn source_badge(source: SkillSourceKind) -> AnyElement {
-    let (bg, border, text) = match source {
-        SkillSourceKind::MetisHome => (accent_soft(), accent_border(), accent()),
-        SkillSourceKind::SharedAgents => (surface(), divider(), text_secondary()),
-        SkillSourceKind::Custom => (surface(), divider(), warning()),
-    };
     div()
         .flex_none()
-        .px(px(6.0))
-        .py(px(1.0))
-        .rounded(px(5.0))
-        .bg(bg)
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded_full()
+        .bg(surface_raised())
         .border_1()
-        .border_color(border)
+        .border_color(border())
         .text_size(px(10.0))
         .font_family(UI_FONT)
-        .text_color(text)
+        .text_color(text_secondary())
         .child(source.badge_label())
         .into_any_element()
 }
 
 fn status_banner(message: &str, is_error: bool) -> AnyElement {
-    let (bg, border, text) = if is_error {
-        (warning_bg(), danger().opacity(0.4), danger())
+    let (bg, border_color, text) = if is_error {
+        (surface_subtle(), border_strong(), danger())
     } else {
         (accent_soft(), accent_border(), accent())
     };
     div()
         .w_full()
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(8.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(10.0))
         .bg(bg)
         .border_1()
-        .border_color(border)
-        .text_size(px(11.0))
+        .border_color(border_color)
+        .text_size(px(11.5))
         .font_family(UI_FONT)
         .text_color(text)
         .child(message.to_string())
@@ -213,7 +252,7 @@ fn render_memory_section(
 ) -> AnyElement {
     let mut children: Vec<AnyElement> = Vec::new();
 
-    // Header: title, count badge and compact actions.
+    // Section header: label, count badge and compact actions.
     let mut header = div()
         .flex()
         .flex_row()
@@ -221,14 +260,8 @@ fn render_memory_section(
         .flex_wrap()
         .gap(px(6.0))
         .w_full()
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(13.0))
-                .font_family(UI_FONT)
-                .text_color(text_primary())
-                .child("记忆 · MEMORY.md"),
-        )
+        .mb(px(4.0))
+        .child(section_title("记忆 · MEMORY.md"))
         .child(count_badge(format!("{} 条", snapshot.memory_facts.len())))
         .child(panel_button(
             "memory-refresh".to_string(),
@@ -273,7 +306,7 @@ fn render_memory_section(
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .w_full()
             .child(div().flex_1().min_w(px(0.0)).child(add_fact_input))
             .child(panel_button(
@@ -293,15 +326,17 @@ fn render_memory_section(
         children.push(status_banner(info, false));
     }
 
-    // Fact list.
+    // Fact list inside one grouped card.
     if snapshot.memory_facts.is_empty() {
         children.push(
             div()
                 .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
+                .px(px(14.0))
+                .py(px(12.0))
+                .rounded(px(12.0))
                 .bg(surface())
+                .border_1()
+                .border_color(border())
                 .text_size(px(12.0))
                 .font_family(UI_FONT)
                 .text_color(text_muted())
@@ -309,7 +344,8 @@ fn render_memory_section(
                 .into_any_element(),
         );
     } else {
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(snapshot.memory_facts.len());
+        let total = snapshot.memory_facts.len();
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(total);
         for (index, fact) in snapshot.memory_facts.iter().enumerate() {
             let mut row = div()
                 .flex()
@@ -317,12 +353,11 @@ fn render_memory_section(
                 .items_start()
                 .gap(px(8.0))
                 .w_full()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(surface())
-                .border_1()
-                .border_color(divider());
+                .px(px(14.0))
+                .py(px(11.0));
+            if index + 1 < total {
+                row = row.border_b_1().border_color(divider());
+            }
             if let Some(date) = fact
                 .date
                 .as_deref()
@@ -332,6 +367,7 @@ fn render_memory_section(
                 row = row.child(
                     div()
                         .flex_none()
+                        .pt(px(1.0))
                         .text_size(px(10.0))
                         .font_family(MONO_FONT)
                         .text_color(text_muted())
@@ -357,15 +393,7 @@ fn render_memory_section(
                 ));
             rows.push(row.into_any_element());
         }
-        children.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .w_full()
-                .children(rows)
-                .into_any_element(),
-        );
+        children.push(group_card(rows));
     }
 
     // Topic chips open the memory directory.
@@ -402,30 +430,21 @@ fn render_memory_section(
         );
     }
 
-    // Recent history strip: up to three latest entries.
+    // Recent history: up to three latest entries in a grouped card.
     if !snapshot.history.is_empty() {
-        let mut strip: Vec<AnyElement> = Vec::new();
-        strip.push(
-            div()
-                .flex_none()
-                .text_size(px(11.0))
-                .font_family(UI_FONT)
-                .text_color(text_muted())
-                .child("最近变更")
-                .into_any_element(),
-        );
-        for item in snapshot.history.iter().take(3) {
+        let shown: Vec<&MemoryHistoryItem> = snapshot.history.iter().take(3).collect();
+        let total = shown.len();
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(total);
+        for (index, item) in shown.into_iter().enumerate() {
             let mut row = div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .w_full()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .bg(surface())
-                .text_size(px(11.0))
+                .px(px(14.0))
+                .py(px(9.0))
+                .text_size(px(11.5))
                 .font_family(UI_FONT)
                 .text_color(text_secondary())
                 .child(format_history_summary(item));
@@ -433,25 +452,38 @@ fn render_memory_section(
                 row = row.child(
                     div()
                         .flex_none()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(accent_soft())
+                        .px(px(7.0))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(surface_raised())
+                        .border_1()
+                        .border_color(border())
                         .text_size(px(10.0))
                         .font_family(UI_FONT)
-                        .text_color(accent())
+                        .text_color(text_secondary())
                         .child("可撤销"),
                 );
             }
-            strip.push(row.into_any_element());
+            if index + 1 < total {
+                row = row.border_b_1().border_color(divider());
+            }
+            rows.push(row.into_any_element());
         }
         children.push(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .w_full()
-                .children(strip)
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .font_family(UI_FONT)
+                        .text_color(text_muted())
+                        .child("最近变更"),
+                )
+                .child(group_card(rows))
                 .into_any_element(),
         );
     }
@@ -478,14 +510,8 @@ fn render_skills_section(
         .flex_wrap()
         .gap(px(6.0))
         .w_full()
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(13.0))
-                .font_family(UI_FONT)
-                .text_color(text_primary())
-                .child("技能 · Skills"),
-        )
+        .mb(px(4.0))
+        .child(section_title("技能 · Skills"))
         .child(count_badge(format!("{} 个", snapshot.skills.len())))
         .child(panel_button(
             "skills-open-metis".to_string(),
@@ -516,13 +542,13 @@ fn render_skills_section(
                 .flex_col()
                 .gap(px(4.0))
                 .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
+                .px(px(14.0))
+                .py(px(12.0))
+                .rounded(px(12.0))
                 .bg(surface())
                 .border_1()
-                .border_color(divider())
-                .text_size(px(11.0))
+                .border_color(border())
+                .text_size(px(11.5))
                 .font_family(UI_FONT)
                 .text_color(text_muted())
                 .child("尚未发现技能。")
@@ -530,7 +556,8 @@ fn render_skills_section(
                 .into_any_element(),
         );
     } else {
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(snapshot.skills.len());
+        let total = snapshot.skills.len();
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(total);
         for (index, skill) in snapshot.skills.iter().enumerate() {
             let description = truncate_single_line(&skill.description, 96);
             let description = if description.is_empty() {
@@ -538,18 +565,14 @@ fn render_skills_section(
             } else {
                 description
             };
-            let row = div()
+            let mut row = div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
                 .w_full()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(surface())
-                .border_1()
-                .border_color(divider())
+                .px(px(14.0))
+                .py(px(11.0))
                 .child(
                     div()
                         .flex_none()
@@ -564,7 +587,7 @@ fn render_skills_section(
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .font_family(UI_FONT)
                         .text_color(text_secondary())
                         .child(description),
@@ -576,17 +599,12 @@ fn render_skills_section(
                     on_action,
                     MemorySkillsAction::UseSkill(skill.name.clone()),
                 ));
+            if index + 1 < total {
+                row = row.border_b_1().border_color(divider());
+            }
             rows.push(row.into_any_element());
         }
-        children.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .w_full()
-                .children(rows)
-                .into_any_element(),
-        );
+        children.push(group_card(rows));
     }
 
     div()

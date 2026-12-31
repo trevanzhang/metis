@@ -336,7 +336,7 @@ fn inline_styles_cover_italic_bold_bold_italic_strike_code_and_links() {
     assert!(link_run.underline.is_some());
     assert_eq!(runs.links.len(), 2);
     assert_eq!(&runs.text[runs.links[0].range.clone()], "文档");
-    assert_eq!(BODY_LINE_HEIGHT, 23.0);
+    assert_eq!(BODY_LINE_HEIGHT, 23.5);
 }
 
 #[test]

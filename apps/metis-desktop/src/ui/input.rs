@@ -18,15 +18,16 @@ use super::MetisView;
 use super::fields::{FieldId, display_byte_for_content, display_text};
 use super::text_layout::{MultiLineLayout, clamp_to_char_boundary, layout_text};
 use super::theme::{
-    INPUT_MAX_LINES, accent, selection_bg, text_placeholder, text_primary, ui_font,
+    INPUT_MAX_LINES, OUTER_PADDING, selection_bg, text_placeholder, text_primary, text_secondary,
+    ui_font,
 };
 use crate::state::ImeCommitGuard;
 
-pub const INPUT_FONT_SIZE: f32 = 15.0;
-pub const INPUT_LINE_HEIGHT: f32 = 22.0;
+pub const INPUT_FONT_SIZE: f32 = 14.0;
+pub const INPUT_LINE_HEIGHT: f32 = 21.0;
 /// Fixed horizontal budget (DIP) outside the full-width input row inside the
-/// two-row capsule: outer margins 2*16 + capsule horizontal padding 2*14.
-pub const INPUT_HORIZONTAL_BUDGET: f32 = 60.0;
+/// two-row capsule: outer margins 2*20 + capsule horizontal padding 2*14.
+pub const INPUT_HORIZONTAL_BUDGET: f32 = OUTER_PADDING * 2.0 + 28.0;
 
 #[derive(Clone)]
 pub struct InputState {
@@ -288,7 +289,7 @@ pub fn build_field_layout(
         match marked_range {
             Some(marked) if marked.start < marked.end && marked.end <= display.len() => {
                 let underline = UnderlineStyle {
-                    color: Some(accent()),
+                    color: Some(text_secondary()),
                     thickness: px(1.0),
                     wavy: false,
                 };
@@ -512,7 +513,7 @@ impl Element for InputElement {
                 if rect.origin.y >= bounds.top() - px(1.0)
                     && rect.origin.y <= bounds.top() + self.layout.visible_height
                 {
-                    window.paint_quad(fill(rect, accent()));
+                    window.paint_quad(fill(rect, text_primary()));
                 }
             }
         });
@@ -591,6 +592,17 @@ mod tests {
         input.move_to(0);
         input.delete_forward();
         assert_eq!(input.content, "x");
+    }
+
+    #[test]
+    fn composer_metrics_follow_g5_scale_and_outer_padding() {
+        assert_eq!(INPUT_FONT_SIZE, 14.0);
+        assert_eq!(INPUT_LINE_HEIGHT, 21.0);
+        assert_eq!(INPUT_HORIZONTAL_BUDGET, 68.0);
+        assert_eq!(
+            f32::from(input_text_width(px(480.0))),
+            480.0 - INPUT_HORIZONTAL_BUDGET
+        );
     }
 
     #[test]

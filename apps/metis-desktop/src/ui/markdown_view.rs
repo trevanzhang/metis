@@ -17,23 +17,27 @@ use gpui::{
     AnyElement, App, Bounds, DispatchPhase, Element, ElementId, Entity, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
-    UnderlineStyle, Window, div, fill, point, prelude::*, px, rgba,
+    UnderlineStyle, Window, div, fill, point, prelude::*, px, transparent_black,
 };
 
 use super::super::markdown::{Block, StyledSpan, TableAlignment, parse_markdown};
 use super::super::state::TextSelection;
 use super::super::ui::theme::{
-    MONO_FONT, accent, accent_border, code_bg, code_header_bg, code_inline_bg, divider, mono_font,
-    selection_bg, surface_hover, text_muted, text_primary, text_secondary, ui_font,
+    MONO_FONT, accent, border_strong, code_bg, code_border, code_header_bg, code_inline_bg, cta_bg,
+    cta_fg, divider, mono_font, quote_bg, selection_bg, surface, surface_hover, surface_subtle,
+    table_border, table_head_bg, table_stripe_bg, text_muted, text_primary, text_secondary,
+    ui_font,
 };
 use super::MetisView;
 use super::text_layout::{MultiLineLayout, layout_text};
 
-pub const BODY_FONT_SIZE: f32 = 15.0;
-pub const BODY_LINE_HEIGHT: f32 = 23.0;
+pub const BODY_FONT_SIZE: f32 = 14.0;
+pub const BODY_LINE_HEIGHT: f32 = 23.5;
 
-const TABLE_FONT_SIZE: f32 = 14.0;
-const TABLE_LINE_HEIGHT: f32 = 21.0;
+const TABLE_FONT_SIZE: f32 = 13.0;
+const TABLE_LINE_HEIGHT: f32 = 20.0;
+const TABLE_HEADER_FONT_SIZE: f32 = 12.0;
+const TABLE_HEADER_LINE_HEIGHT: f32 = 18.0;
 
 #[derive(Debug, Clone)]
 pub struct LinkRange {
@@ -479,19 +483,29 @@ fn table_cell(
     is_last_column: bool,
     base_color: Hsla,
 ) -> AnyElement {
-    let inline = build_inline_runs_with_color(
+    let (font_size, line_height) = if header {
+        (TABLE_HEADER_FONT_SIZE, TABLE_HEADER_LINE_HEIGHT)
+    } else {
+        (TABLE_FONT_SIZE, TABLE_LINE_HEIGHT)
+    };
+    let mut inline = build_inline_runs_with_color(
         spans,
-        px(TABLE_FONT_SIZE),
+        px(font_size),
         header,
-        if header { text_primary() } else { base_color },
+        if header { text_secondary() } else { base_color },
     );
-    let inner_width = (width - 16.0).max(24.0);
-    let selector = ctx.selectable(inline, TABLE_FONT_SIZE, TABLE_LINE_HEIGHT, inner_width);
+    if header {
+        for run in &mut inline.runs {
+            run.font.weight = gpui::FontWeight::SEMIBOLD;
+        }
+    }
+    let inner_width = (width - 26.0).max(24.0);
+    let selector = ctx.selectable(inline, font_size, line_height, inner_width);
     let cell = div()
         .flex_none()
         .w(px(width))
-        .px(px(8.0))
-        .py(px(6.0))
+        .px(px(13.0))
+        .py(px(9.0))
         .flex()
         .flex_row()
         .items_start();
@@ -503,7 +517,7 @@ fn table_cell(
     let cell = if is_last_column {
         cell
     } else {
-        cell.border_r_1().border_color(rgba(0xFFFFFF10))
+        cell.border_r_1().border_color(table_border())
     };
     cell.child(selector).into_any_element()
 }
@@ -609,10 +623,10 @@ fn render_block(
                     .flex()
                     .flex_col()
                     .w(px(card_width))
-                    .rounded(px(8.0))
+                    .rounded(px(12.0))
                     .bg(code_bg())
                     .border_1()
-                    .border_color(divider())
+                    .border_color(code_border())
                     .overflow_hidden()
                     .child(
                         div()
@@ -620,11 +634,11 @@ fn render_block(
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .px(px(10.0))
-                            .py(px(5.0))
+                            .px(px(12.0))
+                            .py(px(6.0))
                             .bg(code_header_bg())
                             .border_b_1()
-                            .border_color(divider())
+                            .border_color(code_border())
                             .child(
                                 div()
                                     .text_size(px(11.0))
@@ -634,13 +648,17 @@ fn render_block(
                             )
                             .child(
                                 div()
-                                    .px(px(8.0))
+                                    .px(px(9.0))
                                     .py(px(3.0))
                                     .rounded(px(6.0))
-                                    .bg(rgba(0xFFFFFF0D))
+                                    .bg(surface_subtle())
+                                    .border_1()
+                                    .border_color(code_border())
                                     .text_size(px(11.0))
                                     .text_color(if copied { accent() } else { text_secondary() })
-                                    .hover(|style| style.bg(surface_hover()))
+                                    .hover(|style| {
+                                        style.bg(surface_hover()).text_color(text_primary())
+                                    })
                                     .cursor_pointer()
                                     .id(gpui::ElementId::Name(
                                         format!("copy-code-{}-{block_index}", ctx.message_id)
@@ -656,7 +674,7 @@ fn render_block(
                                     .child(if copied { "已复制" } else { "复制" }),
                             ),
                     )
-                    .child(div().px(px(12.0)).py(px(9.0)).child(selector))
+                    .child(div().px(px(13.0)).py(px(10.0)).child(selector))
                     .into_any_element(),
             )
         }
@@ -679,9 +697,9 @@ fn render_block(
             for (index, item) in items.iter().enumerate() {
                 let marker: AnyElement = if let Some(checked) = item.checked {
                     let (box_bg, box_border, mark_color): (Hsla, Hsla, Hsla) = if checked {
-                        (accent(), accent(), text_primary())
+                        (cta_bg(), cta_bg(), cta_fg())
                     } else {
-                        (rgba(0x00000000).into(), text_muted(), text_muted())
+                        (transparent_black(), text_muted(), text_muted())
                     };
                     div()
                         .flex_none()
@@ -787,9 +805,9 @@ fn render_block(
                 .flex()
                 .flex_row()
                 .w(px(table_width))
-                .bg(rgba(0xFFFFFF0D))
+                .bg(table_head_bg())
                 .border_b_1()
-                .border_color(rgba(0xFFFFFF1C))
+                .border_color(table_border())
                 .children(header_cells);
             let mut row_elements: Vec<AnyElement> = Vec::new();
             for (row_index, row) in rows.iter().enumerate() {
@@ -814,14 +832,14 @@ fn render_block(
                     .collect();
                 let row_div = div().flex().flex_row().w(px(table_width)).children(cells);
                 let row_div = if row_index % 2 == 1 {
-                    row_div.bg(rgba(0xFFFFFF05))
+                    row_div.bg(table_stripe_bg())
                 } else {
                     row_div
                 };
                 let row_div = if row_index + 1 == rows.len() {
                     row_div
                 } else {
-                    row_div.border_b_1().border_color(rgba(0xFFFFFF10))
+                    row_div.border_b_1().border_color(table_border())
                 };
                 row_elements.push(row_div.into_any_element());
             }
@@ -830,10 +848,10 @@ fn render_block(
                     .flex()
                     .flex_col()
                     .w(px(table_width))
-                    .rounded(px(10.0))
+                    .rounded(px(12.0))
                     .border_1()
-                    .border_color(rgba(0xFFFFFF1C))
-                    .bg(rgba(0xFFFFFF05))
+                    .border_color(table_border())
+                    .bg(surface())
                     .overflow_hidden()
                     .child(header_row)
                     .children(row_elements)
@@ -841,32 +859,24 @@ fn render_block(
             )
         }
         Block::BlockQuote(blocks) => {
-            let bar_gap = 13.0;
-            let inner_width = (wrap_width - bar_gap).max(60.0);
+            // Left accent bar + subtle quote wash, with roomy inner padding.
+            let horizontal_padding = 24.0;
+            let inner_width = (wrap_width - horizontal_padding).max(60.0);
             let inner = render_blocks(ctx, blocks, inner_width, text_secondary(), list_depth);
             Some(
                 div()
                     .flex()
-                    .flex_row()
-                    .gap(px(10.0))
+                    .flex_col()
+                    .gap(px(4.0))
                     .w(px(wrap_width.max(80.0)))
-                    .child(
-                        div()
-                            .w(px(3.0))
-                            .flex_none()
-                            .rounded(px(2.0))
-                            .bg(accent_border()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(4.0))
-                            .py(px(2.0))
-                            .children(inner),
-                    )
+                    .border_l_2()
+                    .border_color(border_strong())
+                    .rounded_r(px(8.0))
+                    .bg(quote_bg())
+                    .pl(px(12.0))
+                    .pr(px(12.0))
+                    .py(px(8.0))
+                    .children(inner)
                     .into_any_element(),
             )
         }

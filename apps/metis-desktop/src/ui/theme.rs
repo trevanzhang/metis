@@ -513,7 +513,7 @@ pub fn shadow_float() -> Vec<BoxShadow> {
     let p = palette();
     vec![BoxShadow {
         color: p.shadow_soft_color,
-        blur_radius: px(12.0),
+        blur_radius: px(14.0),
         spread_radius: px(0.0),
         offset: point(px(0.0), px(4.0)),
     }]
@@ -572,4 +572,224 @@ pub fn tooltip_string(
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text: SharedString = text.into();
     move |_window, cx| cx.new(|_| TooltipView { text: text.clone() }).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Rgba, WindowAppearance};
+
+    fn relative_luminance(color: Hsla) -> f32 {
+        let rgba = Rgba::from(color);
+        let channel = |value: f32| {
+            if value <= 0.039_28 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(rgba.r) + 0.7152 * channel(rgba.g) + 0.0722 * channel(rgba.b)
+    }
+
+    fn contrast_ratio(foreground: Hsla, background: Hsla) -> f32 {
+        let a = relative_luminance(foreground);
+        let b = relative_luminance(background);
+        let (lighter, darker) = if a >= b { (a, b) } else { (b, a) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    fn assert_aaa(label: &str, foreground: Hsla, background: Hsla) {
+        let ratio = contrast_ratio(foreground, background);
+        assert!(
+            ratio >= 7.0,
+            "{label} contrast {ratio:.2}:1 is below WCAG AAA 7.0:1"
+        );
+    }
+
+    #[test]
+    fn resolve_theme_maps_system_appearances() {
+        assert_eq!(
+            resolve_theme(ThemePreference::System, WindowAppearance::Light, None),
+            ResolvedTheme::Ceramic
+        );
+        assert_eq!(
+            resolve_theme(ThemePreference::System, WindowAppearance::Dark, None),
+            ResolvedTheme::Obsidian
+        );
+        assert_eq!(
+            resolve_theme(
+                ThemePreference::System,
+                WindowAppearance::VibrantLight,
+                None
+            ),
+            ResolvedTheme::Ceramic
+        );
+        assert_eq!(
+            resolve_theme(ThemePreference::System, WindowAppearance::VibrantDark, None),
+            ResolvedTheme::Obsidian
+        );
+        assert!(ResolvedTheme::Obsidian.is_dark());
+        assert!(!ResolvedTheme::Obsidian.is_light());
+        assert!(ResolvedTheme::Ceramic.is_light());
+        assert!(!ResolvedTheme::Ceramic.is_dark());
+    }
+
+    #[test]
+    fn resolve_theme_respects_explicit_preferences() {
+        assert_eq!(
+            resolve_theme(ThemePreference::Obsidian, WindowAppearance::Light, None),
+            ResolvedTheme::Obsidian
+        );
+        assert_eq!(
+            resolve_theme(ThemePreference::Ceramic, WindowAppearance::Dark, None),
+            ResolvedTheme::Ceramic
+        );
+    }
+
+    #[test]
+    fn resolve_theme_env_override_takes_precedence() {
+        // METIS_THEME wins over both the persisted preference and OS appearance.
+        for raw in ["obsidian", "dark", "DARK", " Obsidian "] {
+            assert_eq!(
+                resolve_theme(ThemePreference::Ceramic, WindowAppearance::Light, Some(raw)),
+                ResolvedTheme::Obsidian,
+                "override {raw:?}"
+            );
+        }
+        for raw in ["ceramic", "light", "Light", " CERAMIC "] {
+            assert_eq!(
+                resolve_theme(ThemePreference::Obsidian, WindowAppearance::Dark, Some(raw)),
+                ResolvedTheme::Ceramic,
+                "override {raw:?}"
+            );
+        }
+        assert_eq!(
+            resolve_theme(
+                ThemePreference::Obsidian,
+                WindowAppearance::Dark,
+                Some("system")
+            ),
+            ResolvedTheme::Obsidian
+        );
+        assert_eq!(
+            resolve_theme(
+                ThemePreference::Obsidian,
+                WindowAppearance::Light,
+                Some("system")
+            ),
+            ResolvedTheme::Ceramic
+        );
+        assert_eq!(
+            resolve_theme(
+                ThemePreference::Ceramic,
+                WindowAppearance::Light,
+                Some("auto")
+            ),
+            ResolvedTheme::Ceramic
+        );
+        // Invalid overrides fall back to the persisted preference + appearance.
+        for raw in ["", "   ", "midnight", "128"] {
+            assert_eq!(
+                resolve_theme(ThemePreference::Ceramic, WindowAppearance::Dark, Some(raw)),
+                ResolvedTheme::Ceramic,
+                "invalid override {raw:?} should fall back"
+            );
+            assert_eq!(
+                resolve_theme(ThemePreference::System, WindowAppearance::Dark, Some(raw)),
+                ResolvedTheme::Obsidian,
+                "invalid override {raw:?} should fall back to appearance"
+            );
+        }
+    }
+
+    #[test]
+    fn active_theme_and_palette_switch_cleanly() {
+        set_active_theme(ResolvedTheme::Obsidian);
+        assert_eq!(active_theme(), ResolvedTheme::Obsidian);
+        assert_eq!(palette().canvas, ThemePalette::obsidian().canvas);
+        assert_eq!(palette().text_primary, rgb(0xECEEF2).into());
+        assert_eq!(text_primary(), palette().text_primary);
+        assert_eq!(cta_bg(), palette().cta_bg);
+
+        set_active_theme(ResolvedTheme::Ceramic);
+        assert_eq!(active_theme(), ResolvedTheme::Ceramic);
+        assert_eq!(palette().canvas, ThemePalette::ceramic().canvas);
+        assert_eq!(palette().text_primary, rgb(0x111419).into());
+        assert_eq!(text_primary(), palette().text_primary);
+        assert_eq!(cta_bg(), palette().cta_bg);
+
+        // Leave the process-wide atomic in the default Obsidian state.
+        set_active_theme(ResolvedTheme::Obsidian);
+        assert_eq!(active_theme(), ResolvedTheme::Obsidian);
+    }
+
+    #[test]
+    fn g5_palette_tokens_match_approved_hex_values() {
+        let obsidian = ThemePalette::obsidian();
+        assert_eq!(obsidian.canvas, rgb(0x0D0F12).into());
+        assert_eq!(obsidian.canvas_glow, rgb(0x141820).into());
+        assert_eq!(obsidian.surface, rgb(0x14171C).into());
+        assert_eq!(obsidian.surface_elevated, rgb(0x1A1E25).into());
+        assert_eq!(obsidian.surface_hover, rgb(0x21262F).into());
+        assert_eq!(obsidian.text_primary, rgb(0xECEEF2).into());
+        assert_eq!(obsidian.text_secondary, rgb(0x98A0AC).into());
+        assert_eq!(obsidian.text_muted, rgb(0x646C79).into());
+        assert_eq!(obsidian.cta_bg, rgb(0xECEEF2).into());
+        assert_eq!(obsidian.cta_fg, rgb(0x111419).into());
+        assert_eq!(obsidian.composer_focus_border, rgba(0xECEEF24C).into());
+        assert_eq!(obsidian.access_full_text, rgb(0xE9BA78).into());
+        assert_eq!(obsidian.access_full_bg, rgba(0xD99B4E24).into());
+        assert_eq!(obsidian.tooltip_bg, rgb(0xECEEF2).into());
+        assert_eq!(obsidian.tooltip_text, rgb(0x111419).into());
+
+        let ceramic = ThemePalette::ceramic();
+        assert_eq!(ceramic.canvas, rgb(0xF3F4F6).into());
+        assert_eq!(ceramic.canvas_glow, rgb(0xFFFFFF).into());
+        assert_eq!(ceramic.surface, rgb(0xFFFFFF).into());
+        assert_eq!(ceramic.surface_elevated, rgb(0xEAECEF).into());
+        assert_eq!(ceramic.surface_hover, rgb(0xE3E6EB).into());
+        assert_eq!(ceramic.text_primary, rgb(0x111419).into());
+        assert_eq!(ceramic.text_secondary, rgb(0x525965).into());
+        assert_eq!(ceramic.text_muted, rgb(0x848C99).into());
+        assert_eq!(ceramic.cta_bg, rgb(0x111419).into());
+        assert_eq!(ceramic.cta_fg, rgb(0xF6F7F9).into());
+        assert_eq!(ceramic.composer_focus_border, rgba(0x11141957).into());
+        assert_eq!(ceramic.access_full_text, rgb(0x9A5809).into());
+        assert_eq!(ceramic.access_full_bg, rgba(0xB4690E1A).into());
+        assert_eq!(ceramic.tooltip_bg, rgb(0x111419).into());
+        assert_eq!(ceramic.tooltip_text, rgb(0xF6F7F9).into());
+    }
+
+    #[test]
+    fn dual_theme_palettes_meet_wcag_aaa_contrast() {
+        for (name, palette) in [
+            ("obsidian", ThemePalette::obsidian()),
+            ("ceramic", ThemePalette::ceramic()),
+        ] {
+            assert_aaa(
+                &format!("{name} text_primary on canvas"),
+                palette.text_primary,
+                palette.canvas,
+            );
+            assert_aaa(
+                &format!("{name} cta_fg on cta_bg"),
+                palette.cta_fg,
+                palette.cta_bg,
+            );
+            assert_aaa(
+                &format!("{name} tooltip_text on tooltip_bg"),
+                palette.tooltip_text,
+                palette.tooltip_bg,
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_theme_mirrors_dark_and_light() {
+        let observed = ResolvedTheme::from_window_appearance(WindowAppearance::Dark);
+        let inverse = ResolvedTheme::from_window_appearance(WindowAppearance::Light);
+        assert_eq!(observed, ResolvedTheme::Obsidian);
+        assert_eq!(inverse, ResolvedTheme::Ceramic);
+        assert_ne!(observed, inverse);
+    }
 }

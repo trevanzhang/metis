@@ -80,15 +80,15 @@ use input::{
 use markdown_view::{plain_blocks_from_ast, render_parsed_blocks};
 use memory_skills::{ActionCallback, MemorySkillsAction};
 use theme::{
-    MONO_FONT, OUTER_PADDING, ResolvedTheme, TOP_BAR_HEIGHT, UI_FONT, accent, accent_border,
-    accent_soft, access_full_bg, access_full_border, access_full_text, access_restricted_bg,
-    access_restricted_border, access_restricted_text, backdrop_scrim, bg_top, border,
-    border_strong, canvas_transparent, composer_bg, composer_border, composer_focus_border, cta_bg,
-    cta_bg_hover, cta_fg, danger, danger_fg, divider, gradient_end, popup_bg, popup_border,
-    seg_active_bg, seg_bg, shadow_composer, shadow_float, shadow_popup, success, surface,
-    surface_hover, surface_raised, surface_subtle, text_muted, text_primary, text_secondary,
-    tile_bg, tile_border, tooltip, tooltip_string, ui_font_bold, user_bubble, user_bubble_border,
-    warning, warning_bg,
+    MONO_FONT, OUTER_PADDING, ResolvedTheme, SLOGAN_EN_FONT, SLOGAN_ZH_FONT, TOP_BAR_HEIGHT,
+    UI_FONT, accent, accent_border, accent_soft, access_full_bg, access_full_border,
+    access_full_text, access_restricted_bg, access_restricted_border, access_restricted_text,
+    backdrop_scrim, bg_top, border, border_strong, canvas_transparent, composer_bg,
+    composer_border, composer_focus_border, cta_bg, cta_bg_hover, cta_fg, danger, danger_fg,
+    divider, gradient_end, popup_bg, popup_border, seg_active_bg, seg_bg, shadow_composer,
+    shadow_float, shadow_popup, success, surface, surface_hover, surface_raised, surface_subtle,
+    text_muted, text_primary, text_secondary, tile_bg, tile_border, tooltip, tooltip_string,
+    ui_font_bold, user_bubble, user_bubble_border, warning, warning_bg, watermark_opacity,
 };
 
 const INPUT_PLACEHOLDER: &str = "随心输入";
@@ -3462,28 +3462,54 @@ impl MetisView {
         badge.into_any_element()
     }
 
+    fn render_brand_watermark(&self, is_conversation: bool) -> AnyElement {
+        let opacity = watermark_opacity(self.resolved_theme, is_conversation);
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .pb(px(18.0))
+            .child(
+                div()
+                    .flex_none()
+                    .opacity(opacity)
+                    .child(img(Self::brand_mark(self.resolved_theme)).size(px(240.0))),
+            )
+            .into_any_element()
+    }
+
     fn render_welcome(&self, _cx: &mut Context<Self>) -> AnyElement {
-        let emblem = Self::brand_medallion(self.resolved_theme, 76.0, 46.0, true);
-        let slogan = div()
-            .mt(px(22.0))
-            .text_size(px(16.0))
-            .line_height(px(24.0))
-            .font_family(UI_FONT)
+        let zh_slogan = div()
+            .text_size(px(24.0))
+            .line_height(px(34.0))
+            .font_family(SLOGAN_ZH_FONT)
             .text_color(text_primary())
             .child("以简驭繁，随势而变。");
+        let en_slogan = div()
+            .mt(px(8.0))
+            .text_size(px(13.0))
+            .line_height(px(19.0))
+            .font_family(SLOGAN_EN_FONT)
+            .italic()
+            .text_color(text_muted())
+            .child("Minimal harness. Practical wisdom.");
 
         div()
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
+            .relative()
+            .size_full()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .px(px(OUTER_PADDING))
-            .pb(px(36.0))
-            .child(emblem)
-            .child(slogan)
+            .pb(px(18.0))
+            .child(zh_slogan)
+            .child(en_slogan)
             .into_any_element()
     }
 
@@ -7858,12 +7884,22 @@ impl Render for MetisView {
         let show_welcome = should_show_welcome(&self.messages, self.is_new_session);
         let is_conversation = !self.messages.is_empty();
         let background = self.render_background(window_height, is_conversation);
+        let brand_watermark = self.render_brand_watermark(!show_welcome);
         let top_bar = self.render_top_bar(window, cx);
         let main_content: AnyElement = if show_welcome {
             self.render_welcome(cx)
         } else {
             self.render_conversation(conv_width, cx)
         };
+        let main_stage = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(brand_watermark)
+            .child(main_content);
         let command_menu = self.render_command_menu(cx);
         let queue_panel = self.render_queue(cx);
         let tool_status = self.render_tool_status(cx);
@@ -7897,7 +7933,7 @@ impl Render for MetisView {
             .on_key_down(cx.listener(Self::on_key_down))
             .child(background)
             .child(top_bar)
-            .child(main_content)
+            .child(main_stage)
             .child(
                 div()
                     .flex_none()

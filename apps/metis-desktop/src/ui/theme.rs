@@ -26,6 +26,24 @@ pub const INPUT_MAX_LINES: usize = 6;
 
 pub const UI_FONT: &str = "Microsoft YaHei UI";
 pub const MONO_FONT: &str = "Consolas";
+/// Expressive calligraphic Chinese font for the welcome slogan (built into Windows).
+pub const SLOGAN_ZH_FONT: &str = "KaiTi";
+/// Graceful italic serif font for the English welcome slogan (built into Windows/macOS).
+pub const SLOGAN_EN_FONT: &str = "Georgia";
+
+/// Theme-calibrated opacity for the background Metis fox silhouette watermark.
+///
+/// The welcome screen renders the silhouette at an atmospheric presence behind
+/// the slogan; once a conversation starts, it recedes into a subtle watermark
+/// so reading stays unobstructed while screenshots retain the Metis signature.
+pub fn watermark_opacity(theme: ResolvedTheme, is_conversation: bool) -> f32 {
+    match (theme, is_conversation) {
+        (ResolvedTheme::Obsidian, false) => 0.11,
+        (ResolvedTheme::Obsidian, true) => 0.042,
+        (ResolvedTheme::Ceramic, false) => 0.085,
+        (ResolvedTheme::Ceramic, true) => 0.032,
+    }
+}
 
 /// Concrete rendered theme after resolving [`ThemePreference::System`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -791,5 +809,15 @@ mod tests {
         assert_eq!(observed, ResolvedTheme::Obsidian);
         assert_eq!(inverse, ResolvedTheme::Ceramic);
         assert_ne!(observed, inverse);
+    }
+
+    #[test]
+    fn watermark_opacity_recedes_from_welcome_to_conversation() {
+        for theme in [ResolvedTheme::Obsidian, ResolvedTheme::Ceramic] {
+            let welcome = watermark_opacity(theme, false);
+            let conversation = watermark_opacity(theme, true);
+            assert!(conversation > 0.0 && conversation < welcome);
+            assert!(welcome < 0.2);
+        }
     }
 }

@@ -1,5 +1,7 @@
 # Metis
 
+> Minimal harness. Practical wisdom. / 以简驭繁，随势而变。
+
 **Metis（墨提斯 / Μῆτις）** —— 寓意实践智慧与灵活应变。一款践行极简主义的原生桌面端 Agent 工具，使用 Rust + GPUI + yoagent 构建。
 
 按下全局热键（默认 `Alt + Shift + X`）即可随时呼出，延续当前对话，完成问答、翻译、本机文件与命令协作，或结合记忆、技能与 MCP 完成复杂多步任务。

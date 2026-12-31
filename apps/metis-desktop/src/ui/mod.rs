@@ -3720,7 +3720,7 @@ impl MetisView {
                             .child(spec.description),
                     ),
                 SlashMenuEntry::Skill(skill) => {
-                    let description = truncate_single_line(&skill.description, 72);
+                    let description = truncate_single_line(&skill.description, 56);
                     let description = if description.is_empty() {
                         "暂无描述".to_string()
                     } else {
@@ -3728,23 +3728,30 @@ impl MetisView {
                     };
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
+                        .flex_col()
+                        .gap(px(2.0))
                         .w_full()
+                        .overflow_hidden()
                         .child(
                             div()
-                                .flex_none()
-                                .text_size(px(13.0))
-                                .font_family(MONO_FONT)
-                                .text_color(accent())
-                                .child(format!("/{}", skill.name)),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(13.0))
+                                        .font_family(MONO_FONT)
+                                        .text_color(accent())
+                                        .child(format!("/{}", skill.name)),
+                                )
+                                .child(memory_skills::source_badge(skill.source)),
                         )
-                        .child(memory_skills::source_badge(skill.source))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.0))
+                                .w_full()
+                                .overflow_hidden()
                                 .truncate()
                                 .text_size(px(11.0))
                                 .font_family(UI_FONT)

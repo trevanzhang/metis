@@ -1966,19 +1966,17 @@ impl MetisView {
     ///
     /// Phase 2B merge hook: switch to
     /// `self.runtime.regenerate(&self.session_id, &message_id)` once the
-    /// runtime worker lands; currently falls back to the existing last-turn
-    /// retry path.
+    /// Trigger in-place regeneration of an assistant message via the backend.
     fn trigger_regenerate_message(&mut self, message_id: String, cx: &mut Context<Self>) {
-        // Phase 2B merge hook: switch to self.runtime.regenerate(&self.session_id, &message_id)
-        let _ = message_id;
         let session_id = self.session_id.clone();
         let result = self
             .runtime
             .backend()
-            .map(|backend| backend.retry_last(&session_id));
+            .map(|backend| backend.regenerate_message(&session_id, &message_id));
         match result {
-            Some(Ok(())) => {
+            Some(Ok(_run_id)) => {
                 self.notice = None;
+                self.selection = None;
                 self.reading = ReadingState::default();
             }
             Some(Err(error)) => {

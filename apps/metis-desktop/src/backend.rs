@@ -710,7 +710,18 @@ struct RuntimeState {
     mcp_generation: u64,
 }
 
+/// Only durable data is reused. Snapshots own their copies so streaming,
+/// approvals and other in-memory overlays can never mutate the cache.
+#[derive(Default)]
+struct SnapshotHistory {
+    summaries: Option<Vec<SessionSummary>>,
+    session_id: Option<String>,
+    messages: Option<Vec<ChatMessage>>,
+    runs: Option<Vec<RunState>>,
+}
+
 struct BackendInner {
+    history: Mutex<SnapshotHistory>,
     paths: AppPaths,
     shared_skills_dir: Option<PathBuf>,
     memory_skills_cache: Mutex<Option<Arc<CachedMemorySkills>>>,
@@ -839,6 +850,7 @@ impl Backend {
         let initial_service = Arc::new(McpService::new(empty_policy.clone()));
         let access_mode = Arc::new(RwLock::new(config.access_mode));
         let inner = Arc::new(BackendInner {
+            history: Mutex::default(),
             memory_skills_cache: Mutex::new(None),
             paths,
             shared_skills_dir,
@@ -1030,7 +1042,9 @@ impl Backend {
             .store
             .search_sessions(query)
             .map_err(|error| format!("搜索会话失败：{error}"))?;
-        Ok(self.inner.summaries_from_hits(hits))
+        let (mut summaries, _) = self.inner.persisted_summaries(hits);
+        self.inner.overlay_queue_lengths(&mut summaries);
+        Ok(summaries)
     }
 
     // ---- model settings ---------------------------------------------------
@@ -2064,11 +2078,12 @@ impl BackendInner {
         let recovery = lock(&self.recovery).clone();
         let model = self.model_view(&config);
         let mcp = self.mcp_view(&config);
-        let sessions = self.summaries_from_hits(self.store.search_sessions("").unwrap_or_default());
         let active_session_id = self.coordinator.active_session_id();
+        let (mut sessions, messages, runs) = self.snapshot_history(active_session_id.as_deref());
+        self.overlay_queue_lengths(&mut sessions);
         let current = active_session_id
             .as_deref()
-            .and_then(|session_id| self.build_session_view(session_id));
+            .and_then(|session_id| self.build_session_view(session_id, messages, runs));
         let memory_skills = self.memory_skills(false).view.clone();
         StateSnapshot {
             active_session_id,
@@ -2086,27 +2101,108 @@ impl BackendInner {
         }
     }
 
-    fn summaries_from_hits(&self, hits: Vec<SessionSearchHit>) -> Vec<SessionSummary> {
-        if hits.is_empty() {
-            return Vec::new();
+    fn overlay_queue_lengths(&self, sessions: &mut [SessionSummary]) {
+        if sessions.is_empty() {
+            return;
         }
+        let lengths = self.coordinator.nonempty_queue_lengths();
+        for summary in sessions {
+            summary.queue_len = lengths.get(&summary.id).copied().unwrap_or_default();
+        }
+    }
+
+    fn snapshot_history(
+        &self,
+        active: Option<&str>,
+    ) -> (Vec<SessionSummary>, Vec<ChatMessage>, Vec<RunState>) {
+        // Serialize consumption and refresh, but release this mutex before
+        // taking any coordinator, runtime or streaming-buffer locks.
+        let mut cache = lock(&self.history);
+        let changes = self.store.take_history_changes().unwrap_or_default();
+        if changes.is_none() {
+            *cache = SnapshotHistory::default();
+        }
+        let changes = changes.unwrap_or_default();
+        if active != cache.session_id.as_deref() {
+            cache.session_id = active.map(str::to_owned);
+            cache.messages = None;
+            cache.runs = None;
+        }
+        if let Some(change) = active.and_then(|id| changes.get(id)) {
+            if change.messages {
+                cache.messages = None;
+            }
+            if change.runs {
+                cache.runs = None;
+            }
+        }
+        if !changes.is_empty()
+            && let Some(summaries) = cache.summaries.as_mut()
+        {
+            let ids: Vec<_> = changes.keys().cloned().collect();
+            match self
+                .store
+                .history_hits(&ids)
+                .map(|hits| self.persisted_summaries(hits))
+            {
+                Ok((changed, true)) => {
+                    summaries.retain(|s| !changes.contains_key(&s.id));
+                    summaries.extend(changed);
+                    // Same order as the store (UTC timestamps, then ID).
+                    summaries.sort_by(|a, b| {
+                        b.updated_at
+                            .cmp(&a.updated_at)
+                            .then_with(|| b.id.cmp(&a.id))
+                    });
+                }
+                _ => cache.summaries = None,
+            }
+        }
+        let summaries = if let Some(summaries) = &cache.summaries {
+            summaries.clone()
+        } else {
+            let (summaries, complete) = self
+                .store
+                .history_hits(&[])
+                .map(|hits| self.persisted_summaries(hits))
+                .unwrap_or_default();
+            if complete {
+                cache.summaries = Some(summaries.clone());
+            }
+            summaries
+        };
+        if let Some(id) = active {
+            if cache.messages.is_none() {
+                cache.messages = self.store.list_messages(id).ok();
+            }
+            if cache.runs.is_none() {
+                cache.runs = self.store.list_runs(id).ok();
+            }
+        }
+        (
+            summaries,
+            cache.messages.clone().unwrap_or_default(),
+            cache.runs.clone().unwrap_or_default(),
+        )
+    }
+
+    // A failed draft read must neither hide history nor cache missing flags.
+    fn persisted_summaries(&self, hits: Vec<SessionSearchHit>) -> (Vec<SessionSummary>, bool) {
         let session_ids: Vec<String> = hits.iter().map(|hit| hit.session.id.clone()).collect();
-        let mut draft_presence = self.store.draft_presence(&session_ids).unwrap_or_default();
-        hits.into_iter()
+        let drafts = self.store.draft_presence(&session_ids);
+        let complete = drafts.is_ok();
+        let mut draft_presence = drafts.unwrap_or_default();
+        let summaries = hits
+            .into_iter()
             .map(|hit| {
-                let queue_len = self
-                    .coordinator
-                    .queued_messages(&hit.session.id)
-                    .map(|items| items.len())
-                    .unwrap_or(0);
                 let has_draft = draft_presence.remove(&hit.session.id).unwrap_or(false);
                 let summary = hit
                     .snippet
                     .unwrap_or_default()
-                    .replace('\n', " ")
                     .trim()
                     .chars()
                     .take(80)
+                    .map(|c| if c == '\n' { ' ' } else { c })
                     .collect::<String>();
                 SessionSummary {
                     id: hit.session.id,
@@ -2115,21 +2211,26 @@ impl BackendInner {
                     created_at: hit.session.created_at,
                     updated_at: hit.session.updated_at,
                     status: hit.latest_run_status,
-                    queue_len,
+                    queue_len: 0,
                     has_draft,
                 }
             })
-            .collect()
+            .collect();
+        (summaries, complete)
     }
 
-    fn build_session_view(&self, session_id: &str) -> Option<SessionView> {
+    fn build_session_view(
+        &self,
+        session_id: &str,
+        mut messages: Vec<ChatMessage>,
+        runs: Vec<RunState>,
+    ) -> Option<SessionView> {
         let session = self
             .store
             .get_session(session_id)
             .ok()
             .flatten()
             .or_else(|| self.coordinator.session(session_id))?;
-        let mut messages = self.store.list_messages(session_id).unwrap_or_default();
         let draft = self
             .store
             .get_draft(session_id)
@@ -2161,7 +2262,6 @@ impl BackendInner {
                 }
             }
         }
-        let runs = self.store.list_runs(session_id).unwrap_or_default();
         let latest_run = runs.last().cloned();
         let tool_calls = latest_run
             .as_ref()
@@ -3569,6 +3669,89 @@ mod tests {
             .find(|message| message.role == MessageRole::Assistant)
             .map(|message| message.content)
             .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn cached_snapshot_matches_store_after_edits_switches_queues_and_external_writes() {
+        let (_dir, backend, _rx) = open_test_backend();
+        let first = backend.new_session().unwrap();
+        let second = backend.new_session().unwrap();
+        let inner = &backend.inner;
+        let store = &inner.store;
+        let check = || {
+            let snap = backend.snapshot();
+            assert_eq!(snap.sessions, backend.search_sessions("").unwrap());
+            let current = snap.current.unwrap();
+            assert_eq!(current.messages, store.list_messages(&current.id).unwrap());
+            assert_eq!(current.runs, store.list_runs(&current.id).unwrap());
+            assert_eq!(current.latest_run.as_ref(), current.runs.last());
+            current
+        };
+        let time = ts_at(0);
+        for id in [&first.id, &second.id] {
+            store
+                .append_message(&ChatMessage {
+                    id: format!("m-{id}"),
+                    session_id: id.clone(),
+                    role: MessageRole::Assistant,
+                    content: format!("text-{id}"),
+                    sources: vec![],
+                    format_version: 1,
+                    provider_metadata: None,
+                    created_at: time,
+                })
+                .unwrap();
+        }
+        let mut run = RunState::with_id("r", &second.id, time);
+        run.status = RunStatus::Succeeded;
+        store.upsert_run(&run).unwrap();
+        let before = check();
+        store
+            .update_message(&format!("m-{}", second.id), "new body", &[])
+            .unwrap();
+        run.status = RunStatus::Failed;
+        run.error_message = Some("failed".into());
+        store.upsert_run(&run).unwrap();
+        let changed = check();
+        assert_ne!(before.messages, changed.messages);
+        assert_eq!(changed.failure_reason.as_deref(), Some("failed"));
+        backend
+            .save_scroll_anchor(&second.id, Some("35".into()))
+            .unwrap();
+        assert_eq!(check().scroll_anchor.as_deref(), Some("35"));
+        let item = inner
+            .coordinator
+            .enqueue_message(&first.id, "queued")
+            .unwrap();
+        assert_eq!(
+            backend
+                .snapshot()
+                .sessions
+                .iter()
+                .find(|s| s.id == first.id)
+                .unwrap()
+                .queue_len,
+            1
+        );
+        inner
+            .coordinator
+            .delete_queued_message(&first.id, &item.id)
+            .unwrap();
+        backend.switch_session(&first.id).unwrap();
+        assert_eq!(check().id, first.id);
+        let external = Store::open(backend.paths().database_path()).unwrap();
+        external
+            .update_message(&format!("m-{}", first.id), "outside", &[])
+            .unwrap();
+        external
+            .update_session_title(&second.id, "changed elsewhere")
+            .unwrap();
+        assert_eq!(check().messages[0].content, "outside");
+        backend.clear_history().unwrap();
+        let cleared = backend.snapshot();
+        assert!(cleared.sessions.is_empty() && cleared.current.is_none());
+        let cache = lock(&inner.history);
+        assert!(cache.messages.is_none() && cache.runs.is_none());
     }
 
     #[tokio::test]

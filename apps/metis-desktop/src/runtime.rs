@@ -28,8 +28,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot, watch};
 
 use crate::backend::{
-    Backend, BackendEvent, McpSettingsInput, ModelSettingsInput, Notice, NoticeLevel,
-    SessionSummary, StateSnapshot, SubmitError, SubmitOutcomeView,
+    Backend, BackendEvent, FetchModelsInput, McpSettingsInput, ModelProviderInput,
+    ModelSettingsInput, Notice, NoticeLevel, SessionSummary, StateSnapshot, SubmitError,
+    SubmitOutcomeView, TestProviderModelInput,
 };
 use crate::credentials::{CredentialStore, default_credential_store};
 use crate::platform::PlatformEvent;
@@ -94,9 +95,28 @@ pub enum UiCommand {
     SaveModelSettings {
         input: ModelSettingsInput,
     },
+    SaveModelProvider {
+        input: ModelProviderInput,
+    },
+    DeleteModelProvider {
+        provider_id: String,
+    },
+    ClearProviderKey {
+        provider_id: String,
+    },
+    SelectActiveModel {
+        provider_id: String,
+        model_name: String,
+    },
     ClearModelKey,
     TestModelSettings {
         input: ModelSettingsInput,
+    },
+    TestProviderModel {
+        input: TestProviderModelInput,
+    },
+    FetchProviderModels {
+        input: FetchModelsInput,
     },
     SaveMcpSettings {
         input: McpSettingsInput,
@@ -164,11 +184,13 @@ pub enum OperationKind {
     RetryLast,
     ClearHistory,
     AccessMode(AccessMode),
+    SelectModel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsApply {
     SaveModel,
+    DeleteModelProvider,
     ClearModelKey,
     SaveMcp,
     ClearMcpToken,
@@ -211,6 +233,9 @@ pub enum UiEvent {
     Settings {
         action: SettingsApply,
         result: Result<(), String>,
+    },
+    ModelProviderSaved {
+        result: Result<String, String>,
     },
     Memory {
         action: MemoryActionKind,
@@ -768,12 +793,43 @@ impl RuntimeBridge {
         self.enqueue(UiCommand::SaveModelSettings { input })
     }
 
+    pub fn save_model_provider(&self, input: ModelProviderInput) -> Result<(), String> {
+        self.enqueue(UiCommand::SaveModelProvider { input })
+    }
+
+    pub fn delete_model_provider(&self, provider_id: String) -> Result<(), String> {
+        self.enqueue(UiCommand::DeleteModelProvider { provider_id })
+    }
+
+    pub fn clear_provider_key(&self, provider_id: String) -> Result<(), String> {
+        self.enqueue(UiCommand::ClearProviderKey { provider_id })
+    }
+
+    pub fn select_active_model(
+        &self,
+        provider_id: String,
+        model_name: String,
+    ) -> Result<(), String> {
+        self.enqueue(UiCommand::SelectActiveModel {
+            provider_id,
+            model_name,
+        })
+    }
+
     pub fn clear_model_key(&self) -> Result<(), String> {
         self.enqueue(UiCommand::ClearModelKey)
     }
 
     pub fn test_model_settings(&self, input: ModelSettingsInput) -> Result<(), String> {
         self.enqueue(UiCommand::TestModelSettings { input })
+    }
+
+    pub fn test_provider_model(&self, input: TestProviderModelInput) -> Result<(), String> {
+        self.enqueue(UiCommand::TestProviderModel { input })
+    }
+
+    pub fn fetch_provider_models(&self, input: FetchModelsInput) -> Result<(), String> {
+        self.enqueue(UiCommand::FetchProviderModels { input })
     }
 
     pub fn save_mcp_settings(&self, input: McpSettingsInput) -> Result<(), String> {
@@ -1220,6 +1276,51 @@ async fn handle_command(
                 },
             );
         }
+        UiCommand::SaveModelProvider { input } => {
+            let backend = backend.clone();
+            let result = flatten(blocking(move || backend.save_model_provider(input)).await);
+            send_ui(event_tx, UiEvent::ModelProviderSaved { result });
+        }
+        UiCommand::DeleteModelProvider { provider_id } => {
+            let backend = backend.clone();
+            let result =
+                flatten(blocking(move || backend.delete_model_provider(&provider_id)).await);
+            send_ui(
+                event_tx,
+                UiEvent::Settings {
+                    action: SettingsApply::DeleteModelProvider,
+                    result,
+                },
+            );
+        }
+        UiCommand::ClearProviderKey { provider_id } => {
+            let backend = backend.clone();
+            let result = flatten(blocking(move || backend.clear_provider_key(&provider_id)).await);
+            send_ui(
+                event_tx,
+                UiEvent::Settings {
+                    action: SettingsApply::ClearModelKey,
+                    result,
+                },
+            );
+        }
+        UiCommand::SelectActiveModel {
+            provider_id,
+            model_name,
+        } => {
+            let backend = backend.clone();
+            let result = flatten(
+                blocking(move || backend.select_active_model(&provider_id, &model_name)).await,
+            )
+            .map(|_| ());
+            send_ui(
+                event_tx,
+                UiEvent::Operation {
+                    kind: OperationKind::SelectModel,
+                    result,
+                },
+            );
+        }
         UiCommand::ClearModelKey => {
             let backend = backend.clone();
             let result = flatten(blocking(move || backend.clear_model_key()).await);
@@ -1236,6 +1337,20 @@ async fn handle_command(
             let result = blocking(move || backend.test_model_settings(input)).await;
             if let Err(error) = result {
                 tracing::warn!(%error, "model connection test dispatch failed");
+            }
+        }
+        UiCommand::TestProviderModel { input } => {
+            let backend = backend.clone();
+            let result = blocking(move || backend.test_provider_model(input)).await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "provider model connection test dispatch failed");
+            }
+        }
+        UiCommand::FetchProviderModels { input } => {
+            let backend = backend.clone();
+            let result = blocking(move || backend.fetch_provider_models(input)).await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "fetch provider models dispatch failed");
             }
         }
         UiCommand::SaveMcpSettings { input } => {

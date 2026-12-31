@@ -9,11 +9,37 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
 
-/// Canonical credential target for the model API key.
+/// Canonical credential target for the legacy/default model API key.
 pub const MODEL_CREDENTIAL_REF: &str = "metis/model/api_key";
 
 /// Maximum size of a generic credential blob accepted by Windows.
 pub const MAX_SECRET_BYTES: usize = 2560;
+
+/// Canonical credential target for a model provider's API key.
+///
+/// The `"default"` provider reuses [`MODEL_CREDENTIAL_REF`] so upgraded
+/// single-model installations keep their existing credential entry without
+/// asking the user to re-enter their API key.
+pub fn model_provider_credential_ref(provider_id: &str) -> String {
+    let normalized: String = provider_id
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = normalized.trim_matches('-');
+    if trimmed.is_empty() || trimmed == "default" {
+        MODEL_CREDENTIAL_REF.to_string()
+    } else {
+        format!("metis/model/{trimmed}/api_key")
+    }
+}
 
 /// Canonical credential target for an MCP server bearer token.
 ///

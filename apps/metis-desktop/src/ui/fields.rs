@@ -10,9 +10,11 @@ use super::input::InputState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FieldId {
     Composer,
+    ModelProviderName,
     ModelBaseUrl,
     ModelName,
     ModelApiKey,
+    ModelRemoteFilter,
     McpServerName,
     McpEndpoint,
     McpToken,
@@ -22,10 +24,12 @@ pub enum FieldId {
 }
 
 impl FieldId {
-    pub const SETTINGS_FIELDS: [FieldId; 8] = [
+    pub const SETTINGS_FIELDS: [FieldId; 10] = [
+        FieldId::ModelProviderName,
         FieldId::ModelBaseUrl,
         FieldId::ModelName,
         FieldId::ModelApiKey,
+        FieldId::ModelRemoteFilter,
         FieldId::McpServerName,
         FieldId::McpEndpoint,
         FieldId::McpToken,
@@ -33,10 +37,12 @@ impl FieldId {
         FieldId::MemoryFactInput,
     ];
 
-    pub const FORM_FIELDS: [FieldId; 9] = [
+    pub const FORM_FIELDS: [FieldId; 11] = [
+        FieldId::ModelProviderName,
         FieldId::ModelBaseUrl,
         FieldId::ModelName,
         FieldId::ModelApiKey,
+        FieldId::ModelRemoteFilter,
         FieldId::McpServerName,
         FieldId::McpEndpoint,
         FieldId::McpToken,
@@ -69,9 +75,11 @@ impl FieldId {
     pub fn placeholder(self) -> &'static str {
         match self {
             FieldId::Composer => "随心输入",
+            FieldId::ModelProviderName => "可选名称，例如 本地代理 / OpenRouter",
             FieldId::ModelBaseUrl => "https://api.openai.com/v1",
-            FieldId::ModelName => "例如 gpt-4o-mini / deepseek-chat",
+            FieldId::ModelName => "输入模型 ID（支持逗号分隔，回车添加）",
             FieldId::ModelApiKey => "sk-…（保存在 Windows 凭据管理器）",
+            FieldId::ModelRemoteFilter => "输入关键词筛选拉取到的模型…",
             FieldId::McpServerName => "magpie",
             FieldId::McpEndpoint => "http://127.0.0.1:8787/mcp",
             FieldId::McpToken => "可选 Bearer Token（保存在 Windows 凭据管理器）",
@@ -86,9 +94,11 @@ impl FieldId {
     pub fn element_id(self) -> &'static str {
         match self {
             FieldId::Composer => "composer-input",
+            FieldId::ModelProviderName => "field-model-provider-name",
             FieldId::ModelBaseUrl => "field-model-base-url",
             FieldId::ModelName => "field-model-name",
             FieldId::ModelApiKey => "field-model-api-key",
+            FieldId::ModelRemoteFilter => "field-model-remote-filter",
             FieldId::McpServerName => "field-mcp-server-name",
             FieldId::McpEndpoint => "field-mcp-endpoint",
             FieldId::McpToken => "field-mcp-token",

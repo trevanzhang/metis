@@ -27,7 +27,8 @@ pub use builtin_tools::{
     is_soul_path_real, is_within_workspace_real, resolve_shell_cwd, resolve_tool_path,
 };
 pub use connection::{
-    ConnectionErrorKind, ConnectionTestResult, DEFAULT_CONNECTION_TIMEOUT, test_model_connection,
+    ConnectionErrorKind, ConnectionTestResult, DEFAULT_CONNECTION_TIMEOUT, FetchModelsResult,
+    fetch_provider_models, fetch_provider_models_cancellable, test_model_connection,
     test_model_connection_cancellable,
 };
 pub use mcp::{

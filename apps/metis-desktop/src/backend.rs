@@ -19,25 +19,31 @@ use metis_agent::adapter::{
     RunRequest,
 };
 use metis_agent::builtin_tools::builtin_tool_registrations_with_secrets;
-use metis_agent::connection::{ConnectionTestResult, test_model_connection};
+use metis_agent::connection::{
+    ConnectionTestResult, FetchModelsResult, fetch_provider_models, test_model_connection,
+};
 use metis_agent::mcp::{McpServerConfig as AgentMcpServerConfig, McpService, McpStatus};
 use metis_agent::policy::{MetisToolPolicy, ReadOnlyToolPolicy, ToolPolicy};
 use metis_agent::provider::ProviderConfig;
 use metis_core::{
-    AccessMode, AppConfig, AppEvent, AppEventKind, AppPaths, CURRENT_MESSAGE_FORMAT_VERSION,
-    ChatMessage, ClearSummary, ConfigStore, MemoryActor, MemoryError, MemoryStore, MessageRole,
-    QueueState, QueuedMessage, RecoveryReport, RunState, RunStatus, SessionCoordinator,
-    SessionInfo, SessionSearchHit, SkillCatalog, SkillEntry, SkillSource, SourceLink, Store,
-    ToolCallRecord, ToolPhase, TranslationContext,
+    AccessMode, ActiveModelRef, AppConfig, AppEvent, AppEventKind, AppPaths,
+    CURRENT_MESSAGE_FORMAT_VERSION, ChatMessage, ClearSummary, ConfigStore, MemoryActor,
+    MemoryError, MemoryStore, MessageRole, ModelProviderConfig, QueueState, QueuedMessage,
+    RecoveryReport, RunState, RunStatus, SessionCoordinator, SessionInfo, SessionSearchHit,
+    SkillCatalog, SkillEntry, SkillSource, SourceLink, Store, ToolCallRecord, ToolPhase,
+    TranslationContext, default_provider_display_name,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
-use crate::credentials::{CredentialStore, MODEL_CREDENTIAL_REF, mcp_credential_ref};
+use crate::credentials::{
+    CredentialStore, MODEL_CREDENTIAL_REF, mcp_credential_ref, model_provider_credential_ref,
+};
 use crate::state::{
-    MemoryFactItem, MemoryHistoryItem, MemorySkillsSnapshot, SkillMenuItem, SkillSourceKind,
-    format_skill_invocation_prompt, parse_skill_invocation,
+    MODEL_LABEL_MAX_CHARS, MemoryFactItem, MemoryHistoryItem, MemorySkillsSnapshot, ModelMenuItem,
+    SkillMenuItem, SkillSourceKind, format_skill_invocation_prompt, model_short_name,
+    parse_skill_invocation,
 };
 
 pub const DEFAULT_MCP_SERVER_NAME: &str = "magpie";
@@ -337,12 +343,29 @@ impl McpStateView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelProviderView {
+    pub id: String,
+    pub name: String,
+    pub endpoint: String,
+    pub credential_ref: Option<String>,
+    pub has_api_key: bool,
+    pub models: Vec<String>,
+}
+
+/// Flattened selectable model entry used by `/model` and the composer switcher.
+pub type SelectableModel = ModelMenuItem;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelView {
     pub configured: bool,
+    pub active_provider_id: Option<String>,
+    pub active_provider_name: String,
     pub base_url: String,
     pub model_name: String,
     pub credential_ref: Option<String>,
     pub has_api_key: bool,
+    pub providers: Vec<ModelProviderView>,
+    pub selectable: Vec<SelectableModel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -448,10 +471,14 @@ impl StateSnapshot {
             current: None,
             model: ModelView {
                 configured: false,
+                active_provider_id: None,
+                active_provider_name: String::new(),
                 base_url: String::new(),
                 model_name: String::new(),
                 credential_ref: None,
                 has_api_key: false,
+                providers: Vec::new(),
+                selectable: Vec::new(),
             },
             mcp: McpView {
                 configured: false,
@@ -531,6 +558,10 @@ pub enum BackendEvent {
     App(AppEvent),
     Translation(TranslationEvent),
     ModelTest(ConnectionTestResult),
+    ModelsFetched {
+        provider_id: Option<String>,
+        result: FetchModelsResult,
+    },
     McpTest(McpTestReport),
     Notice(Notice),
 }
@@ -540,6 +571,40 @@ pub struct ModelSettingsInput {
     pub endpoint: String,
     pub model_name: String,
     /// Empty keeps the currently stored key.
+    pub api_key: String,
+    pub clear_api_key: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelProviderInput {
+    /// Existing provider ID to update, or `None` to create a new provider.
+    pub id: Option<String>,
+    pub name: String,
+    pub endpoint: String,
+    /// Empty keeps the currently stored key for this provider.
+    pub api_key: String,
+    pub clear_api_key: bool,
+    /// Ordered list of model IDs under this provider.
+    pub models: Vec<String>,
+    /// Optional model ID under this provider to activate right after saving.
+    pub activate_model: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchModelsInput {
+    pub provider_id: Option<String>,
+    pub endpoint: String,
+    /// Optional unsaved API key typed in the form; empty falls back to the
+    /// provider's stored credential if any.
+    pub api_key: String,
+    pub clear_api_key: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TestProviderModelInput {
+    pub provider_id: Option<String>,
+    pub endpoint: String,
+    pub model_name: String,
     pub api_key: String,
     pub clear_api_key: bool,
 }
@@ -1052,18 +1117,58 @@ impl Backend {
             return Err("请填写模型名称".to_string());
         }
         let mut config = self.config();
-        if input.clear_api_key {
-            let _ = self.inner.credentials.delete(MODEL_CREDENTIAL_REF);
-            config.model.credential_ref = None;
-        } else if !input.api_key.trim().is_empty() {
-            self.inner
-                .credentials
-                .set(MODEL_CREDENTIAL_REF, input.api_key.trim())
-                .map_err(|error| format!("保存 API Key 到凭据管理器失败：{error}"))?;
-            config.model.credential_ref = Some(MODEL_CREDENTIAL_REF.to_string());
+        if config.model_providers.is_empty() {
+            if input.clear_api_key {
+                let _ = self.inner.credentials.delete(MODEL_CREDENTIAL_REF);
+                config.model.credential_ref = None;
+            } else if !input.api_key.trim().is_empty() {
+                self.inner
+                    .credentials
+                    .set(MODEL_CREDENTIAL_REF, input.api_key.trim())
+                    .map_err(|error| format!("保存 API Key 到凭据管理器失败：{error}"))?;
+                config.model.credential_ref = Some(MODEL_CREDENTIAL_REF.to_string());
+            }
+            config.model.endpoint = endpoint;
+            config.model.model_name = model_name.to_string();
+        } else {
+            let active_id = config
+                .resolved_active_model()
+                .map(|active| active.provider_id)
+                .unwrap_or_else(|| config.model_providers[0].id.clone());
+            if let Some(provider) = config
+                .model_providers
+                .iter_mut()
+                .find(|provider| provider.id == active_id)
+            {
+                let cred_ref = provider
+                    .credential_ref
+                    .clone()
+                    .unwrap_or_else(|| model_provider_credential_ref(&provider.id));
+                if input.clear_api_key {
+                    let _ = self.inner.credentials.delete(&cred_ref);
+                    provider.credential_ref = None;
+                } else if !input.api_key.trim().is_empty() {
+                    self.inner
+                        .credentials
+                        .set(&cred_ref, input.api_key.trim())
+                        .map_err(|error| format!("保存 API Key 到凭据管理器失败：{error}"))?;
+                    provider.credential_ref = Some(cred_ref);
+                }
+                provider.endpoint = endpoint;
+                if !provider
+                    .models
+                    .iter()
+                    .any(|existing| existing == model_name)
+                {
+                    provider.models.push(model_name.to_string());
+                }
+                config.active_model = Some(ActiveModelRef {
+                    provider_id: provider.id.clone(),
+                    model_name: model_name.to_string(),
+                });
+            }
+            config.sync_legacy_model_mirror();
         }
-        config.model.endpoint = endpoint;
-        config.model.model_name = model_name.to_string();
         config
             .validate()
             .map_err(|error| format!("配置校验失败：{error}"))?;
@@ -1081,8 +1186,241 @@ impl Backend {
         Ok(())
     }
 
+    pub fn save_model_provider(&self, input: ModelProviderInput) -> Result<String, String> {
+        let endpoint = validate_endpoint(&input.endpoint, "Base URL")?;
+        let models = deduplicate_model_ids(&input.models);
+        if models.is_empty() {
+            return Err("请至少添加一个模型 ID".to_string());
+        }
+
+        let mut config = self.config();
+        materialize_model_providers(&mut config);
+
+        let requested_id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let existing_index = requested_id.as_ref().and_then(|target_id| {
+            config
+                .model_providers
+                .iter()
+                .position(|provider| provider.id.eq_ignore_ascii_case(target_id))
+        });
+        let provider_id = if let Some(idx) = existing_index {
+            config.model_providers[idx].id.clone()
+        } else if let Some(explicit) = requested_id {
+            explicit
+        } else {
+            allocate_provider_id(&config.model_providers, &input.name, &endpoint)
+        };
+
+        let previous_ref = existing_index
+            .and_then(|idx| config.model_providers[idx].credential_ref.clone())
+            .filter(|reference| !reference.trim().is_empty());
+        let canonical_ref = previous_ref
+            .clone()
+            .unwrap_or_else(|| model_provider_credential_ref(&provider_id));
+        let credential_ref = if input.clear_api_key {
+            let _ = self.inner.credentials.delete(&canonical_ref);
+            if let Some(prev) = &previous_ref {
+                let _ = self.inner.credentials.delete(prev);
+            }
+            None
+        } else if !input.api_key.trim().is_empty() {
+            self.inner
+                .credentials
+                .set(&canonical_ref, input.api_key.trim())
+                .map_err(|error| format!("保存 API Key 到凭据管理器失败：{error}"))?;
+            Some(canonical_ref)
+        } else {
+            previous_ref
+        };
+
+        let display_name = if input.name.trim().is_empty() {
+            default_provider_display_name(&endpoint, &provider_id)
+        } else {
+            input.name.trim().to_string()
+        };
+
+        let updated = ModelProviderConfig {
+            id: provider_id.clone(),
+            name: display_name,
+            endpoint,
+            credential_ref,
+            models: models.clone(),
+        };
+        if let Some(idx) = existing_index {
+            config.model_providers[idx] = updated;
+        } else {
+            config.model_providers.push(updated);
+        }
+
+        if let Some(activate) = input
+            .activate_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            && models.iter().any(|model| model == activate)
+        {
+            config.active_model = Some(ActiveModelRef {
+                provider_id: provider_id.clone(),
+                model_name: activate.to_string(),
+            });
+        } else if config.active_model.is_none() {
+            config.active_model = Some(ActiveModelRef {
+                provider_id: provider_id.clone(),
+                model_name: models[0].clone(),
+            });
+        }
+
+        config.sync_legacy_model_mirror();
+        config
+            .validate()
+            .map_err(|error| format!("配置校验失败：{error}"))?;
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config;
+        self.inner.emit_snapshot();
+        self.inner.emit(BackendEvent::Notice(Notice {
+            level: NoticeLevel::Info,
+            message: "模型配置已保存".to_string(),
+            action: None,
+        }));
+        Ok(provider_id)
+    }
+
+    pub fn delete_model_provider(&self, provider_id: &str) -> Result<(), String> {
+        let target_id = provider_id.trim();
+        if target_id.is_empty() {
+            return Err("未指定要删除的服务商".to_string());
+        }
+        let mut config = self.config();
+        materialize_model_providers(&mut config);
+        let Some(index) = config
+            .model_providers
+            .iter()
+            .position(|provider| provider.id.eq_ignore_ascii_case(target_id))
+        else {
+            return Err(format!("找不到服务商：{target_id}"));
+        };
+        let removed = config.model_providers.remove(index);
+        if let Some(reference) = removed.credential_ref.as_deref() {
+            let _ = self.inner.credentials.delete(reference);
+        }
+        let canonical = model_provider_credential_ref(&removed.id);
+        let _ = self.inner.credentials.delete(&canonical);
+        if config.model_providers.is_empty() {
+            config.active_model = None;
+            config.model = metis_core::ModelConfig::default();
+        } else {
+            config.sync_legacy_model_mirror();
+        }
+        config
+            .validate()
+            .map_err(|error| format!("配置校验失败：{error}"))?;
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config;
+        self.inner.emit_snapshot();
+        self.inner.emit(BackendEvent::Notice(Notice {
+            level: NoticeLevel::Info,
+            message: format!("已删除服务商：{}", removed.display_name()),
+            action: None,
+        }));
+        Ok(())
+    }
+
+    pub fn clear_provider_key(&self, provider_id: &str) -> Result<(), String> {
+        let target_id = provider_id.trim();
+        let mut config = self.config();
+        if config.model_providers.is_empty() {
+            return self.clear_model_key();
+        }
+        let Some(provider) = config
+            .model_providers
+            .iter_mut()
+            .find(|provider| provider.id.eq_ignore_ascii_case(target_id))
+        else {
+            return Err(format!("找不到服务商：{target_id}"));
+        };
+        if let Some(reference) = provider.credential_ref.take() {
+            let _ = self.inner.credentials.delete(&reference);
+        }
+        let canonical = model_provider_credential_ref(&provider.id);
+        let _ = self.inner.credentials.delete(&canonical);
+        config.sync_legacy_model_mirror();
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config;
+        self.inner.emit_snapshot();
+        Ok(())
+    }
+
+    pub fn select_active_model(
+        &self,
+        provider_id: &str,
+        model_name: &str,
+    ) -> Result<String, String> {
+        let target_provider = provider_id.trim();
+        let target_model = model_name.trim();
+        if target_provider.is_empty() || target_model.is_empty() {
+            return Err("请选择有效的服务商和模型".to_string());
+        }
+        let mut config = self.config();
+        materialize_model_providers(&mut config);
+        let Some(provider) = config
+            .model_providers
+            .iter()
+            .find(|provider| provider.id.eq_ignore_ascii_case(target_provider))
+        else {
+            return Err(format!("找不到服务商：{target_provider}"));
+        };
+        if !provider.models.iter().any(|model| model == target_model) {
+            return Err(format!(
+                "服务商 {} 下不存在模型 {target_model}",
+                provider.display_name()
+            ));
+        }
+        let resolved_provider_id = provider.id.clone();
+        let provider_label = provider.display_name();
+        config.active_model = Some(ActiveModelRef {
+            provider_id: resolved_provider_id,
+            model_name: target_model.to_string(),
+        });
+        config.sync_legacy_model_mirror();
+        config
+            .validate()
+            .map_err(|error| format!("配置校验失败：{error}"))?;
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config;
+        self.inner.emit_snapshot();
+        let short = model_short_name(target_model, MODEL_LABEL_MAX_CHARS);
+        self.inner.emit(BackendEvent::Notice(Notice {
+            level: NoticeLevel::Info,
+            message: format!("已切换模型：{short}（{provider_label}）"),
+            action: None,
+        }));
+        Ok(format!("{short} · {provider_label}"))
+    }
+
     pub fn clear_model_key(&self) -> Result<(), String> {
         let mut config = self.config();
+        if let Some(active) = config.resolved_active_model()
+            && !config.model_providers.is_empty()
+        {
+            return self.clear_provider_key(&active.provider_id);
+        }
         let _ = self.inner.credentials.delete(MODEL_CREDENTIAL_REF);
         if let Some(reference) = config.model.credential_ref.take() {
             let _ = self.inner.credentials.delete(&reference);
@@ -1097,14 +1435,27 @@ impl Backend {
     }
 
     pub fn test_model_settings(&self, input: ModelSettingsInput) {
+        self.test_provider_model(TestProviderModelInput {
+            provider_id: None,
+            endpoint: input.endpoint,
+            model_name: input.model_name,
+            api_key: input.api_key,
+            clear_api_key: input.clear_api_key,
+        });
+    }
+
+    pub fn test_provider_model(&self, input: TestProviderModelInput) {
         let endpoint = input.endpoint.trim().to_string();
         let model_name = input.model_name.trim().to_string();
+        let config = self.config();
         let key = if !input.api_key.trim().is_empty() {
             Some(input.api_key.trim().to_string())
         } else if input.clear_api_key {
             None
+        } else if let Some(provider_id) = input.provider_id.as_deref() {
+            self.inner.provider_api_key_by_id(&config, provider_id)
         } else {
-            self.inner.stored_model_key()
+            self.inner.model_api_key(&config)
         };
         let inner = self.inner.clone();
         self.inner.handle.spawn(async move {
@@ -1119,6 +1470,29 @@ impl Backend {
                 },
             };
             let _ = inner.event_tx.send(BackendEvent::ModelTest(result));
+        });
+    }
+
+    pub fn fetch_provider_models(&self, input: FetchModelsInput) {
+        let endpoint = input.endpoint.trim().to_string();
+        let provider_id = input.provider_id.clone();
+        let config = self.config();
+        let key = if !input.api_key.trim().is_empty() {
+            Some(input.api_key.trim().to_string())
+        } else if input.clear_api_key {
+            None
+        } else if let Some(id) = provider_id.as_deref() {
+            self.inner.provider_api_key_by_id(&config, id)
+        } else {
+            None
+        };
+        let inner = self.inner.clone();
+        self.inner.handle.spawn(async move {
+            let result = fetch_provider_models(&endpoint, key.as_deref()).await;
+            let _ = inner.event_tx.send(BackendEvent::ModelsFetched {
+                provider_id,
+                result,
+            });
         });
     }
 
@@ -1643,16 +2017,16 @@ impl Backend {
     ) -> Result<String, String> {
         let _lifecycle = lock(&self.inner.lifecycle_lock);
         let config = self.config();
-        if !config.is_model_configured() {
-            return Err("模型尚未配置：请先完成模型设置后再重做".to_string());
-        }
+        let active_model = config
+            .resolved_active_model()
+            .ok_or_else(|| "模型尚未配置：请先完成模型设置后再重做".to_string())?;
         let api_key = self
             .inner
             .model_api_key(&config)
             .ok_or_else(|| "尚未保存 API Key：请先在模型设置中填写".to_string())?;
         if let Err(error) = ProviderConfig::new(
-            config.model.endpoint.trim(),
-            config.model.model_name.trim(),
+            active_model.endpoint.trim(),
+            active_model.model_name.trim(),
             &api_key,
         ) {
             return Err(format!("模型配置无效：{error}"));
@@ -2380,12 +2754,60 @@ impl BackendInner {
     }
 
     fn model_view(&self, config: &AppConfig) -> ModelView {
-        ModelView {
-            configured: config.is_model_configured(),
-            base_url: config.model.endpoint.clone(),
-            model_name: config.model.model_name.clone(),
-            credential_ref: config.model.credential_ref.clone(),
-            has_api_key: self.model_api_key(config).is_some(),
+        let active = config.resolved_active_model();
+        let effective_providers = config.effective_model_providers();
+        let is_legacy_only = config.model_providers.is_empty();
+        let mut providers = Vec::with_capacity(effective_providers.len());
+        let mut selectable = Vec::new();
+        for provider in &effective_providers {
+            let has_api_key = self.provider_api_key(provider, is_legacy_only).is_some();
+            let display_name = provider.display_name();
+            for model_name in &provider.models {
+                let is_active = active.as_ref().is_some_and(|current| {
+                    current.provider_id == provider.id && current.model_name == *model_name
+                });
+                selectable.push(SelectableModel {
+                    provider_id: provider.id.clone(),
+                    provider_name: display_name.clone(),
+                    endpoint: provider.endpoint.clone(),
+                    model_name: model_name.clone(),
+                    has_api_key,
+                    active: is_active,
+                });
+            }
+            providers.push(ModelProviderView {
+                id: provider.id.clone(),
+                name: display_name,
+                endpoint: provider.endpoint.clone(),
+                credential_ref: provider.credential_ref.clone(),
+                has_api_key,
+                models: provider.models.clone(),
+            });
+        }
+        if let Some(active) = active {
+            ModelView {
+                configured: true,
+                active_provider_id: Some(active.provider_id),
+                active_provider_name: active.provider_name,
+                base_url: active.endpoint,
+                model_name: active.model_name,
+                credential_ref: active.credential_ref,
+                has_api_key: self.model_api_key(config).is_some(),
+                providers,
+                selectable,
+            }
+        } else {
+            ModelView {
+                configured: false,
+                active_provider_id: None,
+                active_provider_name: String::new(),
+                base_url: config.model.endpoint.clone(),
+                model_name: config.model.model_name.clone(),
+                credential_ref: config.model.credential_ref.clone(),
+                has_api_key: self.model_api_key(config).is_some(),
+                providers,
+                selectable,
+            }
         }
     }
 
@@ -2422,37 +2844,87 @@ impl BackendInner {
         }
     }
 
-    fn model_credential_ref(config: &AppConfig) -> String {
-        config
-            .model
+    fn provider_api_key(
+        &self,
+        provider: &ModelProviderConfig,
+        allow_legacy_fallback: bool,
+    ) -> Option<String> {
+        if let Some(reference) = provider
             .credential_ref
-            .clone()
-            .filter(|reference| !reference.trim().is_empty())
-            .unwrap_or_else(|| MODEL_CREDENTIAL_REF.to_string())
+            .as_deref()
+            .map(str::trim)
+            .filter(|reference| !reference.is_empty())
+            && let Some(secret) = self
+                .credentials
+                .get(reference)
+                .ok()
+                .flatten()
+                .filter(|secret| !secret.trim().is_empty())
+        {
+            return Some(secret);
+        }
+        if allow_legacy_fallback && provider.id.eq_ignore_ascii_case("default") {
+            return self
+                .credentials
+                .get(MODEL_CREDENTIAL_REF)
+                .ok()
+                .flatten()
+                .filter(|secret| !secret.trim().is_empty());
+        }
+        None
+    }
+
+    fn provider_api_key_by_id(&self, config: &AppConfig, provider_id: &str) -> Option<String> {
+        let is_legacy_only = config.model_providers.is_empty();
+        config
+            .effective_model_providers()
+            .iter()
+            .find(|provider| provider.id.eq_ignore_ascii_case(provider_id))
+            .and_then(|provider| self.provider_api_key(provider, is_legacy_only))
     }
 
     fn model_api_key(&self, config: &AppConfig) -> Option<String> {
-        let reference = Self::model_credential_ref(config);
-        self.credentials
-            .get(&reference)
-            .ok()
-            .flatten()
-            .filter(|secret| !secret.trim().is_empty())
-            .or_else(|| {
-                if reference != MODEL_CREDENTIAL_REF {
-                    self.credentials
-                        .get(MODEL_CREDENTIAL_REF)
-                        .ok()
-                        .flatten()
-                        .filter(|secret| !secret.trim().is_empty())
-                } else {
-                    None
-                }
-            })
-    }
-
-    fn stored_model_key(&self) -> Option<String> {
-        self.model_api_key(&lock(&self.config).clone())
+        if let Some(active) = config.resolved_active_model() {
+            if let Some(reference) = active
+                .credential_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|reference| !reference.is_empty())
+                && let Some(secret) = self
+                    .credentials
+                    .get(reference)
+                    .ok()
+                    .flatten()
+                    .filter(|secret| !secret.trim().is_empty())
+            {
+                return Some(secret);
+            }
+            if config.model_providers.is_empty() && active.provider_id == "default" {
+                return self
+                    .credentials
+                    .get(MODEL_CREDENTIAL_REF)
+                    .ok()
+                    .flatten()
+                    .filter(|secret| !secret.trim().is_empty());
+            }
+            return None;
+        }
+        if config.model_providers.is_empty() {
+            let reference = config
+                .model
+                .credential_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|reference| !reference.is_empty())
+                .unwrap_or(MODEL_CREDENTIAL_REF);
+            return self
+                .credentials
+                .get(reference)
+                .ok()
+                .flatten()
+                .filter(|secret| !secret.trim().is_empty());
+        }
+        None
     }
 
     // ---- MCP runtime ------------------------------------------------------
@@ -2871,9 +3343,12 @@ impl BackendInner {
                 runtime.mcp.view.is_connected(),
             )
         };
+        let active_model = config
+            .resolved_active_model()
+            .ok_or_else(|| "模型尚未配置".to_string())?;
         let provider = ProviderConfig::new(
-            config.model.endpoint.trim(),
-            config.model.model_name.trim(),
+            active_model.endpoint.trim(),
+            active_model.model_name.trim(),
             api_key,
         )
         .map_err(|error| error.to_string())?
@@ -2893,6 +3368,14 @@ impl BackendInner {
         let mut active_secrets: Vec<String> = Vec::new();
         if !api_key.trim().is_empty() {
             active_secrets.push(api_key.trim().to_string());
+        }
+        let is_legacy_only = config.model_providers.is_empty();
+        for model_provider in &config.effective_model_providers() {
+            if let Some(secret) = self.provider_api_key(model_provider, is_legacy_only)
+                && !active_secrets.iter().any(|existing| existing == &secret)
+            {
+                active_secrets.push(secret);
+            }
         }
         for server in &config.mcp_servers {
             if let Some(reference) = server.credential_ref.as_deref()
@@ -2920,9 +3403,12 @@ impl BackendInner {
         config: &AppConfig,
         api_key: &str,
     ) -> Result<Arc<AgentAdapter>, String> {
+        let active_model = config
+            .resolved_active_model()
+            .ok_or_else(|| "模型尚未配置".to_string())?;
         let provider = ProviderConfig::new(
-            config.model.endpoint.trim(),
-            config.model.model_name.trim(),
+            active_model.endpoint.trim(),
+            active_model.model_name.trim(),
             api_key,
         )
         .map_err(|error| error.to_string())?
@@ -3387,6 +3873,93 @@ pub fn parse_tool_list(input: &str) -> Vec<String> {
         }
     }
     tools
+}
+
+/// Parse one or more model IDs separated by commas, semicolons, or newlines.
+pub fn parse_model_id_input(input: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    for part in input.split([',', '，', ';', '；', '\n', '\r']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !models.iter().any(|existing| existing == trimmed) {
+            models.push(trimmed.to_string());
+        }
+    }
+    models
+}
+
+fn deduplicate_model_ids(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        for parsed in parse_model_id_input(item) {
+            if !out.iter().any(|existing| existing == &parsed) {
+                out.push(parsed);
+            }
+        }
+    }
+    out
+}
+
+fn materialize_model_providers(config: &mut AppConfig) {
+    if !config.model_providers.is_empty() {
+        return;
+    }
+    let effective = config.effective_model_providers();
+    if effective.is_empty() {
+        return;
+    }
+    if config.active_model.is_none()
+        && let Some(first) = effective.first()
+        && let Some(model_name) = first.models.first()
+    {
+        config.active_model = Some(ActiveModelRef {
+            provider_id: first.id.clone(),
+            model_name: model_name.clone(),
+        });
+    }
+    config.model_providers = effective;
+}
+
+fn allocate_provider_id(existing: &[ModelProviderConfig], name: &str, endpoint: &str) -> String {
+    if existing.is_empty() {
+        return "default".to_string();
+    }
+    let seed = if !name.trim().is_empty() {
+        name.trim().to_string()
+    } else {
+        default_provider_display_name(endpoint, "provider")
+    };
+    let slug: String = seed
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect();
+    let collapsed = slug
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let base = if collapsed.is_empty() {
+        "provider".to_string()
+    } else {
+        collapsed.chars().take(28).collect()
+    };
+    if !existing
+        .iter()
+        .any(|provider| provider.id.eq_ignore_ascii_case(&base))
+    {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !existing
+            .iter()
+            .any(|provider| provider.id.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 fn derive_title(seed: &str) -> String {

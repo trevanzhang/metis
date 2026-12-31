@@ -34,6 +34,80 @@ impl ModelConfig {
     }
 }
 
+/// A named OpenAI-compatible provider entry holding one shared endpoint,
+/// one credential reference, and any number of selectable model IDs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelProviderConfig {
+    /// Stable provider identifier (unique, case-insensitive).
+    pub id: String,
+    /// Optional human-readable label (falls back to host or `id`).
+    pub name: String,
+    /// OpenAI-compatible endpoint or provider base URL (non-secret).
+    pub endpoint: String,
+    /// Name of the credential entry holding this provider's API key.
+    pub credential_ref: Option<String>,
+    /// Ordered, deduplicated model IDs available under this provider.
+    pub models: Vec<String>,
+}
+
+impl ModelProviderConfig {
+    pub fn display_name(&self) -> String {
+        let trimmed = self.name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        default_provider_display_name(&self.endpoint, &self.id)
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.endpoint.trim().is_empty() && self.models.iter().any(|model| !model.trim().is_empty())
+    }
+}
+
+/// Pointer to the currently active `(provider_id, model_name)` pair.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ActiveModelRef {
+    pub provider_id: String,
+    pub model_name: String,
+}
+
+/// Fully resolved active model combining provider connection info and model ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedModel {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub endpoint: String,
+    pub model_name: String,
+    pub credential_ref: Option<String>,
+}
+
+/// Derive a concise, readable provider label from an endpoint URL when the user
+/// has not assigned a custom name.
+pub fn default_provider_display_name(endpoint: &str, fallback_id: &str) -> String {
+    let trimmed = endpoint.trim();
+    if let Some(after_scheme) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let host_port = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !host_port.is_empty() {
+            return host_port.to_string();
+        }
+    }
+    let fallback = fallback_id.trim();
+    if !fallback.is_empty() {
+        fallback.to_string()
+    } else {
+        "默认服务商".to_string()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HotkeyConfig {
@@ -97,6 +171,14 @@ impl McpServerConfig {
 pub struct AppConfig {
     pub schema_version: u32,
     pub model: ModelConfig,
+    /// Configured model providers (each with its own endpoint, credential_ref
+    /// and list of models). Empty in legacy single-model configs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_providers: Vec<ModelProviderConfig>,
+    /// Active `(provider_id, model_name)` selection when `model_providers` is
+    /// populated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<ActiveModelRef>,
     pub hotkey: HotkeyConfig,
     pub mcp_servers: Vec<McpServerConfig>,
     /// Default access mode for builtin file/shell tools. Missing in legacy
@@ -110,6 +192,8 @@ impl Default for AppConfig {
         Self {
             schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
             model: ModelConfig::default(),
+            model_providers: Vec::new(),
+            active_model: None,
             hotkey: HotkeyConfig::default(),
             mcp_servers: Vec::new(),
             access_mode: AccessMode::default(),
@@ -145,6 +229,71 @@ impl AppConfig {
             ));
         }
 
+        let mut seen_providers = std::collections::HashSet::new();
+        for provider in &self.model_providers {
+            let id = provider.id.trim();
+            if id.is_empty() {
+                return Err(ConfigError::Validation(
+                    "model_providers entries must have a non-empty id".into(),
+                ));
+            }
+            if !seen_providers.insert(id.to_ascii_lowercase()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate model provider id: {id}"
+                )));
+            }
+            if let Some(credential_ref) = &provider.credential_ref
+                && credential_ref.trim().is_empty()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "model provider {id} has an empty credential_ref"
+                )));
+            }
+            let mut seen_models = std::collections::HashSet::new();
+            for model in &provider.models {
+                let model = model.trim();
+                if model.is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "model provider {id} has an empty model entry"
+                    )));
+                }
+                if !seen_models.insert(model.to_string()) {
+                    return Err(ConfigError::Validation(format!(
+                        "model provider {id} has duplicate model entry: {model}"
+                    )));
+                }
+            }
+        }
+        if let Some(active) = &self.active_model {
+            if active.provider_id.trim().is_empty() || active.model_name.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "active_model.provider_id and active_model.model_name must not be empty".into(),
+                ));
+            }
+            if !self.model_providers.is_empty() {
+                let Some(provider) = self
+                    .model_providers
+                    .iter()
+                    .find(|provider| provider.id == active.provider_id)
+                else {
+                    return Err(ConfigError::Validation(format!(
+                        "active_model references unknown provider '{}'",
+                        active.provider_id
+                    )));
+                };
+                if !provider
+                    .models
+                    .iter()
+                    .any(|model| model == &active.model_name)
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "active_model '{}' is not listed under provider '{}'",
+                        active.model_name, active.provider_id
+                    )));
+                }
+            }
+        }
+
         let mut seen_names = std::collections::HashSet::new();
         for server in &self.mcp_servers {
             let name = server.name.trim();
@@ -176,8 +325,133 @@ impl AppConfig {
         Ok(())
     }
 
+    /// Effective provider list: returns `model_providers` when present, or
+    /// synthesizes a single `"default"` provider from the legacy `[model]`
+    /// section so existing single-model configs keep working seamlessly.
+    pub fn effective_model_providers(&self) -> Vec<ModelProviderConfig> {
+        if !self.model_providers.is_empty() {
+            return self.model_providers.clone();
+        }
+        let has_legacy = !self.model.endpoint.trim().is_empty()
+            || !self.model.model_name.trim().is_empty()
+            || self.model.credential_ref.is_some();
+        if !has_legacy {
+            return Vec::new();
+        }
+        let models = if self.model.model_name.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![self.model.model_name.trim().to_string()]
+        };
+        vec![ModelProviderConfig {
+            id: "default".to_string(),
+            name: default_provider_display_name(&self.model.endpoint, "default"),
+            endpoint: self.model.endpoint.trim().to_string(),
+            credential_ref: self.model.credential_ref.clone(),
+            models,
+        }]
+    }
+
+    /// Resolve the currently active provider + model. Falls back to the first
+    /// usable `(provider, model)` entry if `active_model` is unset, or to the
+    /// legacy `[model]` section when `model_providers` is empty.
+    pub fn resolved_active_model(&self) -> Option<ResolvedModel> {
+        let providers = self.effective_model_providers();
+        if providers.is_empty() {
+            return None;
+        }
+        if let Some(active) = &self.active_model
+            && let Some(provider) = providers
+                .iter()
+                .find(|provider| provider.id == active.provider_id)
+            && !provider.endpoint.trim().is_empty()
+            && provider
+                .models
+                .iter()
+                .any(|model| model == &active.model_name)
+        {
+            return Some(ResolvedModel {
+                provider_id: provider.id.clone(),
+                provider_name: provider.display_name(),
+                endpoint: provider.endpoint.trim().to_string(),
+                model_name: active.model_name.clone(),
+                credential_ref: provider.credential_ref.clone(),
+            });
+        }
+        for provider in &providers {
+            if provider.endpoint.trim().is_empty() {
+                continue;
+            }
+            if let Some(model_name) = provider.models.iter().find(|m| !m.trim().is_empty()) {
+                return Some(ResolvedModel {
+                    provider_id: provider.id.clone(),
+                    provider_name: provider.display_name(),
+                    endpoint: provider.endpoint.trim().to_string(),
+                    model_name: model_name.trim().to_string(),
+                    credential_ref: provider.credential_ref.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    /// Keep `active_model` valid against `model_providers` and mirror the
+    /// active model into the legacy `[model]` section for backwards
+    /// compatibility.
+    pub fn sync_legacy_model_mirror(&mut self) {
+        if self.model_providers.is_empty() {
+            self.active_model = None;
+            return;
+        }
+        let valid_active = self.active_model.as_ref().and_then(|active| {
+            let provider = self
+                .model_providers
+                .iter()
+                .find(|provider| provider.id == active.provider_id)?;
+            if provider
+                .models
+                .iter()
+                .any(|model| model == &active.model_name)
+            {
+                Some((provider.clone(), active.model_name.clone()))
+            } else {
+                None
+            }
+        });
+        let chosen = valid_active.or_else(|| {
+            self.model_providers.iter().find_map(|provider| {
+                provider
+                    .models
+                    .first()
+                    .map(|model| (provider.clone(), model.clone()))
+            })
+        });
+        if let Some((provider, model_name)) = chosen {
+            self.active_model = Some(ActiveModelRef {
+                provider_id: provider.id,
+                model_name: model_name.clone(),
+            });
+            self.model = ModelConfig {
+                endpoint: provider.endpoint,
+                model_name,
+                credential_ref: provider.credential_ref,
+            };
+        } else {
+            self.active_model = None;
+            if let Some(first) = self.model_providers.first() {
+                self.model = ModelConfig {
+                    endpoint: first.endpoint.clone(),
+                    model_name: String::new(),
+                    credential_ref: first.credential_ref.clone(),
+                };
+            } else {
+                self.model = ModelConfig::default();
+            }
+        }
+    }
+
     pub fn is_model_configured(&self) -> bool {
-        self.model.is_configured()
+        self.resolved_active_model().is_some()
     }
 
     pub fn mcp_server(&self, name: &str) -> Option<&McpServerConfig> {
@@ -548,5 +822,90 @@ alternatives = ["Ctrl+Alt+Space"]
         let parsed: AppConfig = toml::from_str(legacy).unwrap();
         assert_eq!(parsed.access_mode, AccessMode::Restricted);
         parsed.validate().unwrap();
+        let providers = parsed.effective_model_providers();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "default");
+        assert_eq!(providers[0].name, "example.invalid");
+        assert_eq!(providers[0].models, vec!["example-model".to_string()]);
+        let active = parsed.resolved_active_model().unwrap();
+        assert_eq!(active.provider_id, "default");
+        assert_eq!(active.model_name, "example-model");
+    }
+
+    #[test]
+    fn multi_provider_config_validates_round_trips_and_syncs_legacy_mirror() {
+        let mut config = AppConfig {
+            model_providers: vec![
+                ModelProviderConfig {
+                    id: "local".into(),
+                    name: "本地代理".into(),
+                    endpoint: "http://127.0.0.1:3425/v1".into(),
+                    credential_ref: Some("metis/model/local/api_key".into()),
+                    models: vec!["deepseek-v4.1-flash".into(), "claude-sonnet-4".into()],
+                },
+                ModelProviderConfig {
+                    id: "openai".into(),
+                    name: String::new(),
+                    endpoint: "https://api.openai.com/v1".into(),
+                    credential_ref: Some("metis/model/openai/api_key".into()),
+                    models: vec!["gpt-4.1".into()],
+                },
+            ],
+            active_model: Some(ActiveModelRef {
+                provider_id: "openai".into(),
+                model_name: "gpt-4.1".into(),
+            }),
+            ..AppConfig::default()
+        };
+        config.sync_legacy_model_mirror();
+        config.validate().unwrap();
+        assert_eq!(config.model.endpoint, "https://api.openai.com/v1");
+        assert_eq!(config.model.model_name, "gpt-4.1");
+        assert_eq!(
+            config.model.credential_ref.as_deref(),
+            Some("metis/model/openai/api_key")
+        );
+
+        let active = config.resolved_active_model().unwrap();
+        assert_eq!(active.provider_id, "openai");
+        assert_eq!(active.provider_name, "api.openai.com");
+        assert_eq!(active.model_name, "gpt-4.1");
+
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        let parsed: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed, config);
+
+        // Duplicate provider IDs (case-insensitive) and invalid active_model are rejected.
+        let dup = AppConfig {
+            model_providers: vec![
+                ModelProviderConfig {
+                    id: "OpenAI".into(),
+                    endpoint: "https://api.openai.com/v1".into(),
+                    models: vec!["gpt-4.1".into()],
+                    ..ModelProviderConfig::default()
+                },
+                ModelProviderConfig {
+                    id: "openai".into(),
+                    endpoint: "https://api.openai.com/v1".into(),
+                    models: vec!["gpt-4o".into()],
+                    ..ModelProviderConfig::default()
+                },
+            ],
+            ..AppConfig::default()
+        };
+        assert!(matches!(dup.validate(), Err(ConfigError::Validation(_))));
+
+        let bad_active = AppConfig {
+            model_providers: config.model_providers.clone(),
+            active_model: Some(ActiveModelRef {
+                provider_id: "openai".into(),
+                model_name: "nonexistent".into(),
+            }),
+            ..AppConfig::default()
+        };
+        assert!(matches!(
+            bad_active.validate(),
+            Err(ConfigError::Validation(_))
+        ));
     }
 }

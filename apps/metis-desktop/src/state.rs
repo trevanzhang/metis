@@ -416,6 +416,31 @@ pub struct MemorySkillsSnapshot {
     pub history: Vec<MemoryHistoryItem>,
 }
 
+/// One selectable model entry shown in `/model` and the composer switcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelMenuItem {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub endpoint: String,
+    pub model_name: String,
+    pub has_api_key: bool,
+    pub active: bool,
+}
+
+/// Static commands for the memory, skills and model panels.
+pub const MODEL_COMMAND: LocalCommandSpec = LocalCommandSpec {
+    name: "/model",
+    usage: "/model 关键词",
+    description: "快速切换当前模型或管理服务商",
+};
+
+/// Action row appended to the `/model` browser to open the 「模型」 settings page.
+pub const MODEL_SETTINGS_COMMAND: LocalCommandSpec = LocalCommandSpec {
+    name: "/model-settings",
+    usage: "设置",
+    description: "打开「模型」设置页管理服务商与模型列表",
+};
+
 /// Static commands for the memory and skills panels.
 pub const MEMORY_SKILL_COMMANDS: [LocalCommandSpec; 2] = [
     LocalCommandSpec {
@@ -438,30 +463,46 @@ pub const SKILLS_SETTINGS_COMMAND: LocalCommandSpec = LocalCommandSpec {
     description: "打开「记忆与技能」设置页管理目录",
 };
 
-/// A row in the unified slash menu: built-in command, matching session or skill.
+/// A row in the unified slash menu: built-in command, matching session, model or skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashMenuEntry {
     Command(LocalCommandSpec),
     Session(ResumeSession),
+    Model(ModelMenuItem),
+    OpenModelSettings,
     Skill(SkillMenuItem),
     OpenSkillsSettings,
 }
 
-/// Filter built-in commands, `/resume` sessions and discovered skills for the
-/// current composer draft.
-///
-/// Ordering:
-/// - bare `/` lists built-in commands first, then every `~/.metis/skills`
-///   skill; public `~/.agents/skills` entries stay out of the top-level menu
-/// - `/resume ...` keeps the classic `command_menu_entries` behavior
-/// - `/skills ` and `/skills <query>` browse public skills (non-`MetisHome`)
-///   and always end with the settings shortcut
-/// - other drafts list prefix-matching commands, then `MetisHome` skills whose
-///   name starts with the typed token, then ones whose description contains it
+/// Filter built-in commands, `/resume` sessions, `/model` entries and
+/// discovered skills for the current composer draft.
 pub fn slash_menu_entries(
     input: &str,
     sessions: &[ResumeSession],
     skills: &[SkillMenuItem],
+) -> Vec<SlashMenuEntry> {
+    slash_menu_entries_with_models(input, sessions, skills, &[])
+}
+
+/// Filter built-in commands, `/resume` sessions, `/model` entries and
+/// discovered skills for the current composer draft.
+///
+/// Ordering:
+/// - bare `/` lists built-in commands (`/new`, `/resume`, `/model`, `/memory`,
+///   `/skills`) first, then every `~/.metis/skills` skill; public
+///   `~/.agents/skills` entries stay out of the top-level menu
+/// - `/resume ...` keeps the classic `command_menu_entries` behavior
+/// - `/model` and `/model <query>` browse configured models across all
+///   providers and always end with the model settings shortcut
+/// - `/skills ` and `/skills <query>` browse public skills (non-`MetisHome`)
+///   and always end with the settings shortcut
+/// - other drafts list prefix-matching commands, then `MetisHome` skills whose
+///   name starts with the typed token, then ones whose description contains it
+pub fn slash_menu_entries_with_models(
+    input: &str,
+    sessions: &[ResumeSession],
+    skills: &[SkillMenuItem],
+    models: &[ModelMenuItem],
 ) -> Vec<SlashMenuEntry> {
     if !input.starts_with('/') {
         return Vec::new();
@@ -475,6 +516,9 @@ pub fn slash_menu_entries(
             })
             .collect();
     }
+    if is_model_command_input(input) {
+        return model_browser_entries(input, models);
+    }
     if is_skills_command_input(input) {
         return public_skills_browser_entries(input, skills);
     }
@@ -486,6 +530,7 @@ pub fn slash_menu_entries(
     if trimmed == "/" {
         let mut entries: Vec<SlashMenuEntry> = LOCAL_COMMANDS
             .iter()
+            .chain(std::iter::once(&MODEL_COMMAND))
             .chain(MEMORY_SKILL_COMMANDS.iter())
             .copied()
             .map(SlashMenuEntry::Command)
@@ -501,7 +546,11 @@ pub fn slash_menu_entries(
     }
     let typed = raw_name.to_lowercase();
     let mut entries = Vec::new();
-    for spec in LOCAL_COMMANDS.iter().chain(MEMORY_SKILL_COMMANDS.iter()) {
+    for spec in LOCAL_COMMANDS
+        .iter()
+        .chain(std::iter::once(&MODEL_COMMAND))
+        .chain(MEMORY_SKILL_COMMANDS.iter())
+    {
         let command_name = spec.name.trim_start_matches('/');
         if command_name.to_lowercase().starts_with(&typed) {
             entries.push(SlashMenuEntry::Command(*spec));
@@ -522,6 +571,69 @@ pub fn slash_menu_entries(
             entries.push(SlashMenuEntry::Skill((*skill).clone()));
         }
     }
+    entries
+}
+
+pub fn is_model_command_input(input: &str) -> bool {
+    let trimmed = input.trim_start();
+    let Some(rest) = trimmed
+        .strip_prefix("/model")
+        .or_else(|| trimmed.strip_prefix("/MODEL"))
+        .or_else(|| {
+            if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("/model") {
+                Some(&trimmed[6..])
+            } else {
+                None
+            }
+        })
+    else {
+        return false;
+    };
+    rest.chars().next().is_none_or(char::is_whitespace)
+}
+
+/// Filter configured models for `/model` and `/model <query>`, ranking by
+/// short-name prefix, full-name prefix, model substring, then provider match,
+/// followed by the model settings action row.
+pub fn filter_model_menu_items(models: &[ModelMenuItem], query: &str) -> Vec<ModelMenuItem> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return models.to_vec();
+    }
+    let mut ranked: Vec<(u8, usize, &ModelMenuItem)> = Vec::new();
+    for (index, item) in models.iter().enumerate() {
+        let short = model_short_name(&item.model_name, 128).to_lowercase();
+        let full = item.model_name.to_lowercase();
+        let provider = item.provider_name.to_lowercase();
+        let endpoint = item.endpoint.to_lowercase();
+        let rank = if short.starts_with(&needle) {
+            0
+        } else if full.starts_with(&needle) {
+            1
+        } else if full.contains(&needle) {
+            2
+        } else if provider.contains(&needle) || endpoint.contains(&needle) {
+            3
+        } else {
+            continue;
+        };
+        ranked.push((rank, index, item));
+    }
+    ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+    ranked
+        .into_iter()
+        .map(|(_, _, item)| item.clone())
+        .collect()
+}
+
+fn model_browser_entries(input: &str, models: &[ModelMenuItem]) -> Vec<SlashMenuEntry> {
+    let trimmed = input.trim_start();
+    let query = trimmed.get(6..).unwrap_or("").trim();
+    let mut entries: Vec<SlashMenuEntry> = filter_model_menu_items(models, query)
+        .into_iter()
+        .map(SlashMenuEntry::Model)
+        .collect();
+    entries.push(SlashMenuEntry::OpenModelSettings);
     entries
 }
 
@@ -605,9 +717,14 @@ pub fn parse_skill_invocation<'a>(
     let lower = raw_name.to_lowercase();
     let builtin_conflict = LOCAL_COMMANDS
         .iter()
+        .chain(std::iter::once(&MODEL_COMMAND))
         .chain(MEMORY_SKILL_COMMANDS.iter())
         .any(|spec| spec.name.trim_start_matches('/').to_lowercase() == lower)
         || SKILLS_SETTINGS_COMMAND
+            .name
+            .trim_start_matches('/')
+            .eq_ignore_ascii_case(&lower)
+        || MODEL_SETTINGS_COMMAND
             .name
             .trim_start_matches('/')
             .eq_ignore_ascii_case(&lower);
@@ -1632,12 +1749,13 @@ mod tests {
         let sessions = fictional_resume_sessions();
         let skills = sample_skills();
         let entries = slash_menu_entries("/", &sessions, &skills);
-        assert_eq!(entries.len(), 4 + 1);
+        assert_eq!(entries.len(), 5 + 1);
         assert!(matches!(&entries[0], SlashMenuEntry::Command(c) if c.name == "/new"));
         assert!(matches!(&entries[1], SlashMenuEntry::Command(c) if c.name == "/resume"));
-        assert!(matches!(&entries[2], SlashMenuEntry::Command(c) if c.name == "/memory"));
-        assert!(matches!(&entries[3], SlashMenuEntry::Command(c) if c.name == "/skills"));
-        assert!(matches!(&entries[4], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
+        assert!(matches!(&entries[2], SlashMenuEntry::Command(c) if c.name == "/model"));
+        assert!(matches!(&entries[3], SlashMenuEntry::Command(c) if c.name == "/memory"));
+        assert!(matches!(&entries[4], SlashMenuEntry::Command(c) if c.name == "/skills"));
+        assert!(matches!(&entries[5], SlashMenuEntry::Skill(s) if s.name == "pdf-tools"));
         // Public ~/.agents/skills and custom skills must never leak into `/`.
         assert!(
             entries
@@ -1646,6 +1764,71 @@ mod tests {
         );
         // Bare slash with trailing whitespace behaves the same.
         assert_eq!(slash_menu_entries("/  ", &sessions, &skills), entries);
+    }
+
+    #[test]
+    fn slash_menu_model_browser_filters_by_model_and_provider() {
+        let sessions = fictional_resume_sessions();
+        let skills = sample_skills();
+        let models = vec![
+            ModelMenuItem {
+                provider_id: "local".into(),
+                provider_name: "本地代理".into(),
+                endpoint: "http://127.0.0.1:3425/v1".into(),
+                model_name: "opencode-go/deepseek-v4.1-flash".into(),
+                has_api_key: true,
+                active: true,
+            },
+            ModelMenuItem {
+                provider_id: "local".into(),
+                provider_name: "本地代理".into(),
+                endpoint: "http://127.0.0.1:3425/v1".into(),
+                model_name: "opencode-go/claude-sonnet-4".into(),
+                has_api_key: true,
+                active: false,
+            },
+            ModelMenuItem {
+                provider_id: "openai".into(),
+                provider_name: "OpenAI".into(),
+                endpoint: "https://api.openai.com/v1".into(),
+                model_name: "gpt-4.1".into(),
+                has_api_key: true,
+                active: false,
+            },
+        ];
+
+        // Prefix `/mo` matches `/model` command.
+        let prefix = slash_menu_entries_with_models("/mo", &sessions, &skills, &models);
+        assert_eq!(prefix.len(), 1);
+        assert!(matches!(&prefix[0], SlashMenuEntry::Command(c) if c.name == "/model"));
+
+        // `/model` and `/model ` list all models plus settings row.
+        let all = slash_menu_entries_with_models("/model", &sessions, &skills, &models);
+        assert_eq!(all.len(), 4);
+        assert!(matches!(&all[0], SlashMenuEntry::Model(m) if m.active));
+        assert!(matches!(&all[3], SlashMenuEntry::OpenModelSettings));
+        assert_eq!(
+            slash_menu_entries_with_models("/model ", &sessions, &skills, &models),
+            all
+        );
+
+        // Short-name match works across vendor prefix (`opencode-go/deepseek-...`).
+        let deep = slash_menu_entries_with_models("/model deep", &sessions, &skills, &models);
+        assert_eq!(deep.len(), 2);
+        assert!(matches!(&deep[0], SlashMenuEntry::Model(m) if m.model_name.contains("deepseek")));
+        assert!(matches!(&deep[1], SlashMenuEntry::OpenModelSettings));
+
+        // Provider name match works too.
+        let by_provider =
+            slash_menu_entries_with_models("/model openai", &sessions, &skills, &models);
+        assert_eq!(by_provider.len(), 2);
+        assert!(matches!(&by_provider[0], SlashMenuEntry::Model(m) if m.model_name == "gpt-4.1"));
+
+        // No match still keeps settings reachable.
+        let none =
+            slash_menu_entries_with_models("/model nonexistent", &sessions, &skills, &models);
+        assert_eq!(none.len(), 1);
+        assert!(matches!(&none[0], SlashMenuEntry::OpenModelSettings));
     }
 
     #[test]

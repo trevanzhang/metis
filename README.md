@@ -1,6 +1,6 @@
 # Metis
 
-> 以简驭繁  随势而变
+> 以简驭繁  随心而动
 >
 > *Minimal harness   Practical wisdom*
 

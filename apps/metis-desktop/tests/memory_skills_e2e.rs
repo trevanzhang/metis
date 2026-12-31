@@ -564,6 +564,14 @@ async fn system_prompt_states_sovereign_identity_and_live_access_mode() {
         "missing sovereign identity line: {first_prompt}"
     );
     assert!(
+        first_prompt.contains(&format!("当前运行：Metis v{}", env!("CARGO_PKG_VERSION"))),
+        "missing runtime version line: {first_prompt}"
+    );
+    assert!(
+        first_prompt.contains("当前模型：mock-model"),
+        "missing active model name line: {first_prompt}"
+    );
+    assert!(
         first_prompt.contains("你不是 Orca、Claude Code、Codex 或其他任何工具的子会话或附庸"),
         "missing independence clause: {first_prompt}"
     );

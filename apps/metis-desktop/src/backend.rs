@@ -29,9 +29,9 @@ use metis_core::{
     AccessMode, ActiveModelRef, AppConfig, AppEvent, AppEventKind, AppPaths,
     CURRENT_MESSAGE_FORMAT_VERSION, ChatMessage, ClearSummary, ConfigStore, MemoryActor,
     MemoryError, MemoryStore, MessageRole, ModelProviderConfig, QueueState, QueuedMessage,
-    RecoveryReport, RunState, RunStatus, SessionCoordinator, SessionInfo, SessionSearchHit,
-    SkillCatalog, SkillEntry, SkillSource, SourceLink, Store, ToolCallRecord, ToolPhase,
-    TranslationContext, default_provider_display_name,
+    RecoveryReport, ResolvedModel, RunState, RunStatus, SessionCoordinator, SessionInfo,
+    SessionSearchHit, SkillCatalog, SkillEntry, SkillSource, SourceLink, Store, ToolCallRecord,
+    ToolPhase, TranslationContext, default_provider_display_name,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
@@ -63,7 +63,17 @@ fn build_chat_system_prompt(
     catalog: &SkillCatalog,
     access_mode: AccessMode,
     mcp_connected: bool,
+    active_model: Option<&ResolvedModel>,
 ) -> String {
+    let runtime_line = match active_model {
+        Some(model) => format!(
+            "当前运行：Metis v{}，当前模型：{}（服务商：{}）。",
+            env!("CARGO_PKG_VERSION"),
+            model.model_name,
+            model.provider_name
+        ),
+        None => format!("当前运行：Metis v{}。", env!("CARGO_PKG_VERSION")),
+    };
     let env_line = if cfg!(windows) {
         "环境：Windows，Shell 为 PowerShell，工作区：~/.metis/workspace/。"
     } else if cfg!(target_os = "macos") {
@@ -72,9 +82,9 @@ fn build_chat_system_prompt(
         "环境：Unix，Shell 为 bash/sh，工作区：~/.metis/workspace/。"
     };
     let access_line = if access_mode.is_full_access() {
-        "当前访问模式：完全访问（FullAccess）——本机文件与命令操作默认放行，但 config.toml、%LOCALAPPDATA%\\metis\\ 及毁灭性命令仍受硬保护。"
+        "当前访问模式：完全访问（FullAccess）——本机文件与命令操作默认放行；~/.metis/config.toml 仅允许只读禁止修改，%LOCALAPPDATA%\\metis\\ 及毁灭性命令仍受硬保护。"
     } else {
-        "当前访问模式：限制访问（Restricted）——工作区 ~/.metis/workspace/ 读写、常规只读查询、记忆写入与技能读取默认放行；越界写入、修改 SOUL.md 或技能文件、系统变更命令会暂停等待用户审批。"
+        "当前访问模式：限制访问（Restricted）——工作区 ~/.metis/workspace/ 读写、常规只读查询（含只读 ~/.metis/config.toml）、记忆写入与技能读取默认放行；越界写入、修改 SOUL.md 或技能文件、系统变更命令会暂停等待用户审批；禁止修改 ~/.metis/config.toml 或访问 %LOCALAPPDATA%\\metis\\。"
     };
     let search_hint = if mcp_connected {
         "联网搜索工具已连接。"
@@ -84,6 +94,7 @@ fn build_chat_system_prompt(
     let mut prompt = format!(
         "你是 Metis（墨提斯），独立运行在本机的原生桌面端 Agent，拥有自己的主目录 ~/.metis/、工作区 ~/.metis/workspace/、长期记忆与技能体系；你不是 Orca、Claude Code、Codex 或其他任何工具的子会话或附庸。\n\
 用用户的语言简洁回答；不要啰嗦、不要提前预告步骤。\n\
+{runtime_line}\n\
 {env_line}\n\
 {access_line}\n\
 4 个内置工具已就绪：builtin__read_file、builtin__write_file、builtin__edit_file、builtin__shell。\n\
@@ -3358,6 +3369,7 @@ impl BackendInner {
             catalog,
             self.access_mode(),
             mcp_connected,
+            Some(&active_model),
         ));
         let policy: Arc<dyn ToolPolicy> = Arc::new(
             MetisToolPolicy::new(self.paths.clone())

@@ -958,7 +958,7 @@ mod tests {
             "User prefers concise answers in Chinese.",
             "The task-list is long and risk-free.",
             "Visit https://example.com/docs/memory?page=2 for details.",
-            "Deploy date is 2026-12-31 and path is C:\\Users\\ferri\\.metis\\workspace\\notes.md",
+            "Deploy date is 2026-12-31 and path is C:\\Users\\example\\.metis\\workspace\\notes.md",
             "Saved to C:\\skills\\sk-very-long-directory-name\\notes.md",
             "\u{4eca}\u{5929}\u{5929}\u{6c14}\u{5f88}\u{597d}\u{ff0c}\u{8bb0}\u{4f4f}\u{660e}\u{5929}\u{5f00}\u{4f1a}",
             "Bearer short",

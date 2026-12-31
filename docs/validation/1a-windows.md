@@ -38,7 +38,7 @@
 
 ## 3. 自动验证结果（已执行）
 
-以下命令均在 worktree 根目录 `C:\Users\ferri\orca\workspaces\metis\impl-desktop` 执行并全部通过：
+以下命令均在独立 worktree 根目录执行并全部通过：
 
 | 命令 | 结果 |
 | --- | --- |

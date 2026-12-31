@@ -1,22 +1,43 @@
-# 验证规范与取证口径
+# Metis 验证门禁与验收清单
 
-[返回首页](../README.md) · 2026-12-30 · 通用验收口径，具体阶段与里程碑以 [实施计划](implementation-plan.md) 为准
+[返回首页](../README.md)
 
-路线已选定，工程按 [实施计划](implementation-plan.md) 的**路线 A（Phase 0 → 1A → 1B → 2 → 3）**推进。优先排除两类风险：应用是否会打断用户工作，以及一次任务是否会意外执行两次。
+## 1. 自动化验证门禁（每次合入必跑）
 
-## 阶段验收映射
+在仓库根目录执行（Windows PowerShell 5.1）：
 
-| 阶段 | 验证焦点 | 关键可观察结果 | 产出记录 |
-| --- | --- | --- | --- |
-| Phase 1A | Windows + GPUI 热键、输入与基础渲染 | 多缩放与常用应用下唤起立即可输入；中文候选零误发、零误隐藏；核查 `Alt + Shift + X` 与系统切语言冲突；基础 Markdown 与流式选区稳定；隐藏回到原应用且草稿不丢 | `docs/validation/1a-windows.md` |
-| Phase 1B | 真实模型、Magpie 与执行权限 | OpenAI Compatible 流式多轮、分片参数、搜索来源、只读 MCP、取消与断线；拒绝、无效参数和 `length` 截断均为零调用且截断后不续发模型请求；拆分冷启动与首次延迟；明确内置客户端与 rmcp 选型依据 | `docs/validation/1b-agent.md` |
-| Phase 2 | 本地连续性、并发隔离与便携测试包 | 隐藏/跨天/重启恢复活跃会话、草稿与阅读位置；断网本地执行 `/new` 与 `/resume` 零模型请求；独立翻译内存隔离、跨会话并发不抢焦点；用 `METIS_HOME` 隔离干净环境走通完整流程，退出无残留子进程 | `docs/validation/2-desktop.md` |
-| Phase 3 | 有副作用任务、中断恢复与长时资源 | 审批绑定最终参数与有效期；断线/强杀后不重复执行写操作，未知结果先核实；长对话原文/摘要分离与中文检索对比；测量长时内存与包体积 | `docs/validation/3-stability.md` |
+```powershell
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --release -p metis-desktop --locked
+```
 
-## 取证口径
+### 当前自动测试覆盖面（341+ 项测试）
 
-- **证据分层**：区分本地模拟、真实模型、真实 MCP、完整桌面应用四种证据。保留失败记录与环境版本，回归对照使用同一模型、相同提示和工具；不保存凭据，日志与截图均须脱敏。
-- **延迟拆解**：冷启动从进程启动算起（单独观察首次加载/安全扫描与客户端构造），常驻唤起从系统收到热键到输入框实际接受字符；网络耗时再拆分为首连、首字与整轮完成。常驻样本至少区分中位数、P95、最大值与失败次数，冷启动小样本只列原始值不下尾延迟结论。
-- **资源计量**：内存分开记录 GUI、Agent（同进程按阶段增量估算）、外部 MCP 子进程及 GPU。覆盖首次启动、长对话、空闲、多任务、隐藏过夜与关闭会话后的释放情况。
-- **参考观察值**：常驻唤起 ≤ 100 ms、空闲内存 ≤ 50 MiB、普通对话 ≤ 100 MiB 及精简分发体积均为待实测的观察起点，不是已验收指标。
-- **回归基线**：[现有模拟测试](../research/README.md) 直接作为内核回归起点，在独立临时目录复现，不覆盖原始归档。正式安装器、完整数据库 schema 细节和后续扩展能力随各阶段验收记录冻结。
+- **`metis-core`**：三层路径与硬保护分类、TOML 配置、本地命令防误触发、SQLite 迁移/FTS5/恢复/重做截断、标准 `SKILL.md` 多目录发现与覆盖、分层记忆解析/密钥检测/防误删/撤销栈。
+- **`metis-agent`**：`StopReason::ToolUse` 与 `finish_reason=length` 同步中止、回执防重放、MCP 白名单/凭据隔离/跨域重定向/Job Object 子进程回收、4 原语审批流与超时暂停、记忆与技能权限矩阵与脱敏/防误删拦截、日志脱敏。
+- **`metis-desktop`**：GFM Markdown 解析与 CJK 避头尾断行、G5 双主题解析与矢量图标状态、回环 E2E（模型配置与续聊、排队与 `steer`、独立翻译、MCP 联网来源、原地重做、记忆与技能多目录发现及动态 Prompt 刷新）。
+
+### 探针工具（可选独立实测）
+
+```powershell
+# 本地 mock 全链路冒烟
+cargo run -p metis-agent --example probe -- --mode mock
+```
+
+## 2. Windows 实机人工验收清单
+
+自动测试无法完全替代真实桌面交互，涉及 UI 或平台层大改时需在真机复核：
+
+- **窗口与图标**：正常显示时任务栏与 `Alt+Tab` 出现 Metis G5 图标，隐藏后退回托盘；单实例重复启动直接唤醒现有窗口；切换应用焦点归还正常。
+- **G5 双主题**：在设置「外观与通用」中切换「跟随系统 / 银白陶瓷 / 黑曜石」（或以 `METIS_THEME=ceramic` / `METIS_THEME=obsidian` 启动），确认对话区、表格、代码块、斜杠菜单、设置弹窗与欢迎标均无对比度异常或裁切。
+- **中文输入与快捷键**：微软拼音组字与选词期间 `Enter` / `Esc` / 方向键不被应用误吞；`Alt + Shift + X` 呼出与隐藏稳定；长回复 CJK 标点无孤立行首。
+- **记忆与技能实机**：
+  - 输入 `/` 可看到 `~/.agents/skills` 与 `~/.metis/skills` 中的真实技能；
+  - 选中 `/<skill-name>` 提交后，模型通过 `builtin__read_file` 读取 `SKILL.md` 并执行；
+  - 在「记忆与技能」中新增、忘记、撤销记忆，以及点击打开 `MEMORY.md` / `SOUL.md` / 技能目录均生效。
+- **安全边界实机**：在「限制访问」下查询本机配置或写入 `~/.metis/workspace/` 免审批；写入工作区外或修改 `SOUL.md` / 技能文件触发审批条；尝试读写 `config.toml` 或 `metis.db` 被硬拒绝。
+
+历史分阶段实测记录保留在 [1a-windows.md](validation/1a-windows.md)、[1b-agent.md](validation/1b-agent.md)、[2-desktop.md](validation/2-desktop.md)。

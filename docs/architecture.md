@@ -1,42 +1,79 @@
-# 系统架构与技术决策 01 · 采用 yoagent
+# Metis 系统架构与技术决策
 
-[返回首页](../README.md) · 2026-12-30 · 本文记录内核选型（ADR-01）与当前生效分层架构，后续重大选型结论按 ADR 形式追加
+[返回首页](../README.md)
 
-## 决策及依据
+## 1. 分层架构与 Workspace 拓扑
 
-metis 采用原生 Rust Agent 路线，复用 [yoagent](https://github.com/yologdev/yoagent/tree/v0.28.4)。实测基线为 0.28.4（MIT）。后续升级应对照本地用例复测。版本基线不代表永久锁定某个补丁版本。
+Metis 采用纯原生 Rust 三层 workspace 架构，无 Node / Python 宿主依赖。
 
-选型的关键约束来自交互。一个窗口要能延续主会话，在其他任务执行时仍可及时处理独立请求，还要允许用户选择何时排队、何时调整当前任务。yoagent 已提供多轮推理、流式事件、工具钩子、MCP、消息序列化及可并存的 Agent 实例，能在 Windows Rust 程序中直接使用。由宿主管理产品状态，可避免为每个会话启动独立的完整 CLI。
+```text
+apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层、Backend & RuntimeBridge)
+        |
+        +---> crates/metis-agent   (yoagent 0.28.4 适配、4 原语工具、安全门禁、MCP 隔离、日志脱敏)
+        |             |
+        +-------------+---> crates/metis-core   (零 UI/Agent 依赖：契约、路径、配置、SQLite、Skills、Memory)
+```
 
-Pi 的执行循环、上下文管理和事件设计仍值得借鉴。早期的 Pi Core + Node 子进程方案已被本次决定取代。无需为产品安装 Node 或 Python。当前实验使用 Node 驱动模拟模型和 MCP；第三方 MCP 服务可能自带运行环境要求。Rust 依赖链仍含 `aws-lc-sys` 等原生组件。
+### 各 Crate 职责
 
-## 推荐的职责划分
-
-| 层 | 负责的内容 | 待验证的选择 |
+| Crate | 核心模块 | 职责边界 |
 | --- | --- | --- |
-| 窗口与系统集成 | 热键、焦点、中文输入、显式输入材料（后续扩展选区与附件）、消息渲染与工具卡片、UI 与 Tokio 异步桥接 | GPUI、gpui-component、Windows API |
-| 应用层 | 活跃会话、运行任务、普通排队托管、草稿、历史检索、目录与沙箱边界、撤销授权 | Tokio、SQLite、FTS5 中文检索、系统凭据存储 |
-| Agent 适配层 | 绑定会话与运行实例，转换事件，处理停止原因（含截断中止）和工具请求，对接运行中 `steer` | yoagent 执行循环、Provider、RunHooks、上下文管理 |
-| 工具层 | 发现能力、白名单筛选、验证参数、检查授权、执行、核对回执与子进程生命周期管理 | 内置 MCP 客户端与 rmcp 对照、Magpie、Windows 原生工具 |
+| `crates/metis-core` | `contracts`, `paths`, `config`, `command`, `session`, `run`, `queue`, `events`, `store`, `skills`, `memory` | 稳定跨 crate 契约、目录解析与硬保护分类、TOML 配置、SQLite + FTS5 持久化与崩溃恢复、标准 `SKILL.md` 多目录扫描、分层 Markdown 记忆与行级审计撤销。严禁引入 `gpui` 或 `yoagent`。 |
+| `crates/metis-agent` | `adapter`, `provider`, `policy`, `builtin_tools`, `receipt`, `mcp`, `search`, `connection`, `redact`, `secret` | `yoagent 0.28.4` 封装、OpenAI Compatible 流式适配、4 个内置原语工具（复用 `yoagent` 3 文件工具 + 跨平台宿主 `shell`）、`MetisToolPolicy` 双模式门禁、记忆写保护钩子、HTTP/SSE 与 stdio MCP 隔离、敏感信息脱敏。 |
+| `apps/metis-desktop` | `backend`, `runtime`, `credentials`, `settings`, `state`, `markdown`, `platform/windows/*`, `ui/*` | Tokio 后台运行时与 `RuntimeBridge`、Windows Credential Manager 凭据存取、单实例唤醒、全局热键、系统托盘、G5 双主题与矢量图标、`pulldown-cmark` 渲染与 CJK 避头尾排版。 |
 
-应用内部按 `session_id`、`run_id` 和 `tool_call_id` 关联消息与事件。界面只订阅状态，隐藏窗口不会销毁运行实例。普通会话按需重建，保留正在执行和等待批准的实例。会话数量无需等于常驻 Agent 数量。
+## 2. 运行时数据流与并发模型
 
-## 请求与会话
+1. **线程分离**：GPUI 主线程只负责渲染与交互状态；所有模型流式请求、SQLite 读写、MCP 连接与工具执行运行在 `RuntimeBridge` 持有的 Tokio 多线程运行时中。
+2. **事件驱动**：`Backend` 将状态快照（`StateSnapshot`）、流式文本增量、工具审批请求、来源链接与通知通过单条无界通道转发为 `PlatformEvent::Backend`，由 GPUI 前台任务统一消费并刷新界面。
+3. **会话与运行态分离**：窗口隐藏（`SW_HIDE`）不销毁 `Backend` 或正在执行的任务；切换会话不会中止后台会话的运行。每轮运行按需构建 `AgentAdapter` 并动态组装最新 System Prompt（核心指令 + `SOUL.md` + `MEMORY.md` + 专题列表 + `<available_skills>` 轻量索引），确保记忆和技能改动在下一轮即刻生效。
+4. **队列与实时调整**：忙时按 `Enter` 由 `metis-core` 的应用层队列托管（可编辑、删除、异常暂停），待当前轮终态后逐条派发；用户按 `Ctrl + Enter` 时再经 `yoagent` 的 `steer` 通道在执行边界注入指令。
+5. **原地重做（Regenerate）**：`Store::truncate_for_regenerate` 原子截断指定 AI 回复及其后续轮次消息与运行记录，随后基于截断后的真实历史重新发起推理，重启后状态保持一致。
 
-- **快速问答、翻译**。可直接向已配置模型请求。无需先分类，也无需等待日历或其他无关 MCP 服务。明确的独立操作只发送选定材料。
-- **联网搜索**。接入可用的搜索与网页读取工具，保存原始链接及必要的来源信息。Pi 的 `tool_search` 表示发现工具，与互联网搜索用途不同。
-- **多步执行**。按任务提供工具，允许读操作并行。可能冲突的写操作按资源协调。任务状态区分运行中、等待确认、成功、失败、取消和结果待核实。
-- **命令与队列**。`/new` 和 `/resume` 由宿主本地解析。恢复已有任务时优先重新订阅，避免重复派发。忙时按 `Enter` 的普通排队由应用层统一托管（支持编辑、删除与失败暂停），待本轮收到终态事件后再由应用层逐条派发，不提前灌入框架内部队列；用户主动按 `Ctrl + Enter` 调整当前任务时，再通过 `yoagent` 的 `steer` 在执行边界插入指令。两者均不能撤销外部已发生的动作。
-- **长会话**。用户完整记录、发给模型的有效上下文、压缩摘要和长期记忆分开。保存格式记录版本及 Provider 专有字段。历史可读和运行可恢复是两项验收。新进程能读出对话记录，不保证它能安全重放中断中的操作。
+## 3. 目录隔离与权限安全模型
 
-## 工具执行的三个关键边界
+### 3.1 本地路径与资产分类
 
-1. **停止原因先于执行（拦截须同步中止循环）**。在 OpenAI Compatible 模拟响应中，完整 `{}` 参数配合 `finish_reason=length` 仍触发了调用。实验使用 `ExtensionMode::Required` 和 `before_tool` 检查 `StopReason::ToolUse`，截断调用降至零（见 [实验 Gate](../research/yoagent/main.rs) 和 [结果](../research/yoagent/checked.ndjson)）。但原始日志 `guardcut` 同时暴露出：仅返回 `ToolDecision::Deny` 仍会触发 `ToolExecutionStart` 并把拒绝文本回传模型发起下一轮请求。因此生产策略必须做到两点：一是按本轮助手消息快照（而非简单假设 `c.messages.last()` 始终是助手消息，避免同轮多工具时被前一个工具结果覆盖）校验所有支持协议的停止原因；二是检测到 `length` 截断或非法结束时，拒绝执行并同步 `abort()` 中止当前循环，防止模型自动重试或编造完成文案。
-2. **访问模式、授权与目录沙箱**。来自网页、文件、剪贴板和服务端的内容按外部不可信资料对待。内置 4 原语（复用 `yoagent` 原生跨平台 `read_file` / `write_file` / `edit_file` + 跨平台宿主 `shell`）由双访问模式（`AccessMode::{Restricted, FullAccess}`）管控：`Restricted`（默认）在 `~/.metis/workspace/` 沙箱内及常规只读探测中默认放行，仅在跳出沙箱工作区写入或执行越界/系统变更时暂停等待审批（等待审批期间不计入整轮运行超时）；`FullAccess` 直接放行本机工具调用。无论哪种模式，本地数据三层隔离硬红线保持生效：`~/.metis/` 根配置与 `%LOCALAPPDATA%\metis\` 运行态数据库默认禁止 Agent 写入或直访，密钥与令牌仅存 Windows Credential Manager。对发信、覆盖、删除等外部副作用显示实际对象和影响范围。超时后先查询结果，再决定是否重试。工具事件或模型的完成文案无法单独证明外部操作成功。
-3. **Windows 工具链与子进程生命周期**。0.28.4 的 [bash](https://github.com/yologdev/yoagent/blob/v0.28.4/src/tools/bash.rs) 和 [list_files](https://github.com/yologdev/yoagent/blob/v0.28.4/src/tools/list.rs) 使用 `bash` 和 `find`，搜索依赖外部命令。建议先只注册需要的能力，文件操作采用 Rust 原生接口并限定工作区边界，命令执行再按需要接入 PowerShell。运行外部 stdio MCP 时控制传入的环境变量（避免把模型凭据交给无关子进程），并通过 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）绑定子进程生命周期，防止主进程异常退出后遗留孤儿进程。
+- **用户主目录**（`~/.metis/`，可由 `METIS_HOME` 覆盖）：存放 `config.toml`、`SOUL.md`、`MEMORY.md`、`memory/`、`skills/`、`workspace/`。
+- **公共技能目录**（`~/.agents/skills/`，可由 `METIS_SHARED_SKILLS_DIR` 覆盖或设为 `none` 禁用）：自动扫描并与 `~/.metis/skills/` 合并去重，同名时 `~/.metis/skills/` 优先生效。
+- **运行态目录**（Windows `%LOCALAPPDATA%\metis\`，隔离模式 `<METIS_HOME>/data`，可由 `METIS_DATA_DIR` 覆盖）：存放 `metis.db`、`memory-history.json` 与日志。
+- **凭据存储**：API Key 与 MCP Token 仅保存在 Windows Credential Manager，配置文件只存引用名（`credential_ref`）。
 
-## 可借鉴的上游
+### 3.2 工具访问权限矩阵
 
-- [yoagent 消息与队列](https://github.com/yologdev/yoagent/blob/v0.28.4/src/agent.rs)、[会话树](https://github.com/yologdev/yoagent/blob/v0.28.4/src/session.rs)、[扩展与钩子](https://github.com/yologdev/yoagent/blob/v0.28.4/src/extension.rs)。
-- [官方 Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk) 适合对照验证 HTTP 鉴权、连接生命周期和工具共享。是否引入第二套客户端仍待决定。
-- [Goose 状态机](https://github.com/aaif-goose/goose/tree/main/crates/oi-kit-agent) 和 [ADK-Rust](https://github.com/zavora-ai/adk-rust) 的审批、持久化与恢复适合作为复杂任务的设计参考。
+| 目标路径 / 操作 | `read_file` | `write_file` / `edit_file`（限制访问） | `write_file` / `edit_file`（完全访问） | `shell` |
+| --- | --- | --- | --- | --- |
+| `workspace/**` | 自动放行 | 自动放行 | 自动放行 | 只读及工作区内操作放行；系统变更/越界写入审批 |
+| `MEMORY.md` & `memory/**` | 自动放行 | 自动放行（强制脱敏 + 防误删 + 自动审计） | 自动放行（强制脱敏 + 防误删 + 自动审计） | 放行只读检查；保护字面量拦截 `config.toml`/`memory-history.json` |
+| `~/.metis/skills/**` & `~/.agents/skills/**`（含符号链接） | 自动放行 | 触发审批（防提示词注入篡改技能） | 自动放行 | 放行读取与查看；变更/执行受限命令按规则审批 |
+| `SOUL.md` | 自动放行 | 触发审批（防静默篡改人设） | 自动放行 | 同上 |
+| `config.toml`、`metis.db`、`memory-history.json`、`data_dir/**`、未放行根目录文件 | 硬拒绝 | 硬拒绝 | 硬拒绝 | 硬拒绝 |
+
+### 3.3 不可违背的运行时安全不变量
+
+1. **停止原因门禁与截断同步中止**：通过 `yoagent` 的 `ExtensionMode::Required` + `before_tool` 钩子，按 `tool_call_id` 定位对应助手消息快照校验 `StopReason::ToolUse`。若为 `StopReason::Length`，直接拒绝工具并同步调用 `abort()` 终止循环，杜绝模型收到拒绝文本后重试或编造成功。
+2. **记忆写入三重护栏**：
+   - **密钥拦截**：阻止将常见密钥格式（`sk-...`、`ghp_...`、`AKIA...`、PEM 私钥、`Bearer` 令牌）及当前运行态配置的活跃模型 Key / MCP Token 写入记忆文件。
+   - **防批量清空**：当 `MEMORY.md` 原有 `>= 3` 条事实时，单次写入/编辑若导致剩余原有事实不足一半，直接拒绝并提示模型改用定向 `builtin__edit_file`。
+   - **可撤销审计**：每次成功修改 `MEMORY.md` 自动追加行级 diff 到 `memory-history.json`（保留最近 200 条），支持一键还原。
+3. **审批超时隔离**：工具进入 `WaitingApproval` 后暂停整轮运行超时计时，避免用户思考期间误触发超时。
+4. **子进程生命周期治理**：`builtin__shell` 与 stdio MCP 子进程启动前剥离敏感环境变量，并挂载至 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）或 Unix 进程组，确保超时、取消或主进程异常退出时整棵子进程树被回收，不留孤儿进程。
+5. **工具回执防重放**：`ToolReceipt` 按 `tool_call_id` 跟踪 `NotDispatched -> WaitingApproval -> Dispatched -> Completed / Denied / Failed / Unknown`，丢回执或中断时标记为 `Unknown / verifiable = false` 并保留原 ID，防止盲目重放外部副作用。
+
+## 4. 桌面 UI 架构（G5 Shell）
+
+- **双主题 Token（`ui/theme.rs` + `ui/appearance.rs`）**：通过 `ResolvedTheme::{Obsidian, Ceramic}` 驱动全局 `ThemePalette`，支持 `System / Ceramic / Obsidian` 持久化偏好与 `METIS_THEME` 环境变量覆盖。
+- **矢量图标契约（`ui/icons.rs`）**：统一使用 `UiIcon` 枚举和 GPUI `PathBuilder` 渲染 1.5px 描边/填充矢量路径，消除系统字体缺字与 DPI 模糊问题。
+- **GFM Markdown 与 CJK 排版（`markdown.rs` + `ui/markdown_view.rs` + `ui/text_layout.rs`）**：使用 `pulldown-cmark 0.13` 解析完整 GFM；`text_layout.rs` 绕过 GPUI 默认 `LineWrapper`，自行度量字形宽度并执行中英文避头尾断行，保持字节偏移、点击定位与多块选区严格对齐。
+- **Win32 平台层（`platform/windows/*`）**：封装多屏 DPI 位置恢复、全局热键、命名管道单实例、系统托盘、`ShellExecuteW` 本地路径/安全 URL 打开，以及窗口 `WS_EX_APPWINDOW & !WS_EX_TOOLWINDOW` 样式与双尺寸图标资源绑定。
+
+## 5. 架构决策记录（ADR）
+
+- **ADR-01：原生 Rust + `yoagent 0.28.4` 内核**
+  放弃 Node/Python 子进程宿主方案，直接在 Rust 进程内管理多会话 `AgentAdapter`、流式事件、运行中 `steer` 与安全钩子，换取毫秒级冷启动与单一二进制分发。
+- **ADR-02：薄 Harness——冻结 4 原语 + 双轨扩展（Skills + MCP）**
+  借鉴 Freehand 与 Pi 的设计哲学，复用 `yoagent` 原生跨平台 3 文件工具（共享 `ReadLog` 防半读覆盖）+ 自研跨平台宿主 `shell` 工具作为唯四内置原语；外部知识归 Skills，外部服务归 MCP。
+- **ADR-03：文件优先分层记忆 + 主流 `~/.agents/skills` 公共目录兼容**
+  借鉴 Orca 机器人的纯文本资产架构，使用 `SOUL.md`、`MEMORY.md`、`memory/<topic>.md` 与宿主审计栈替代黑盒向量数据库；默认扫描 `~/.agents/skills` 与 `~/.metis/skills` 且遵循标准 `SKILL.md` 渐进披露，保证主流 Agent 用户零迁移成本。
+- **ADR-04：GPUI `0.2.2` 原生窗口 + G5 双主题与自研 CJK 断行**
+  以原生 GPU 渲染实现轻量桌面壳，通过集中式 `ThemePalette`、`UiIcon` 矢量路径与自研 `text_layout.rs` 补齐 GPUI 在双主题切换、Windows 图标字形与中文标点避头尾上的原生短板。

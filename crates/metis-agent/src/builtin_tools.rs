@@ -17,11 +17,14 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use metis_core::contracts::AppPaths;
+use metis_core::memory::{
+    MemoryActor, MemoryError, MemoryStore, detect_potential_secret, validate_agent_memory_write,
+};
 use metis_core::normalize_path;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -225,21 +228,79 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     }
 }
 
-/// `true` when `path` lies in protected configuration or runtime data:
-/// anything under `data_dir`, or under `home_dir` outside `workspace_dir`.
-/// Symlinks are resolved when possible so a link inside the workspace cannot
-/// expose `~/.metis/config.toml` or `metis.db`.
+/// `true` when `path` lies in hard-protected configuration or runtime data:
+/// anything under `data_dir`, the configuration file, or anything under
+/// `home_dir` except the workspace, `MEMORY.md`, `memory/**`, `SOUL.md`, and
+/// `skills/**`. Symlinks are resolved when possible so a link inside the
+/// workspace cannot expose `~/.metis/config.toml` or `metis.db`, while a
+/// symlinked skill directory pointing outside `home_dir` stays accessible.
 pub fn is_protected_path(paths: &AppPaths, path: &Path) -> bool {
-    if paths.is_protected_config_or_data(path) {
+    if paths.is_hard_protected_path(path) {
         return true;
     }
-    let real = canonicalize_best_effort(path);
-    let real_key = path_key(&real);
+    let real_key = path_key(&canonicalize_best_effort(path));
     let data_key = path_key(&canonicalize_best_effort(&paths.data_dir));
+    if key_within(&real_key, &data_key) {
+        return true;
+    }
     let home_key = path_key(&canonicalize_best_effort(&paths.home_dir));
-    let workspace_key = path_key(&canonicalize_best_effort(&paths.workspace_dir));
-    key_within(&real_key, &data_key)
-        || (key_within(&real_key, &home_key) && !key_within(&real_key, &workspace_key))
+    if !key_within(&real_key, &home_key) {
+        return false;
+    }
+    let allowed_roots = [
+        paths.workspace_dir.clone(),
+        paths.memory_dir(),
+        paths.skills_dir(),
+        paths.memory_index_path(),
+        paths.soul_path(),
+    ];
+    if allowed_roots
+        .iter()
+        .any(|root| key_within(&real_key, &path_key(&canonicalize_best_effort(root))))
+    {
+        return false;
+    }
+    true
+}
+
+/// `true` when `path` is the memory index (`MEMORY.md`) or lies inside the
+/// memory directory (`memory/`), checked both lexically and after resolving
+/// symlinks so a link cannot spoof or bypass the memory guard.
+pub fn is_memory_path_real(paths: &AppPaths, path: &Path) -> bool {
+    if paths.is_memory_path(path) {
+        return true;
+    }
+    let real_key = path_key(&canonicalize_best_effort(path));
+    let memory_dir_key = path_key(&canonicalize_best_effort(&paths.memory_dir()));
+    let index_key = path_key(&canonicalize_best_effort(&paths.memory_index_path()));
+    key_within(&real_key, &memory_dir_key) || real_key == index_key
+}
+
+/// `true` when `path` is the memory index (`MEMORY.md`), checked lexically
+/// and after resolving symlinks.
+pub fn is_memory_index_path_real(paths: &AppPaths, path: &Path) -> bool {
+    if path_key(path) == path_key(&paths.memory_index_path()) {
+        return true;
+    }
+    path_key(&canonicalize_best_effort(path))
+        == path_key(&canonicalize_best_effort(&paths.memory_index_path()))
+}
+
+/// `true` when `path` is the persona file (`SOUL.md`), checked lexically and
+/// after resolving symlinks.
+pub fn is_soul_path_real(paths: &AppPaths, path: &Path) -> bool {
+    if paths.is_soul_path(path) {
+        return true;
+    }
+    path_key(&canonicalize_best_effort(path))
+        == path_key(&canonicalize_best_effort(&paths.soul_path()))
+}
+
+/// `true` when `path` is inside the Metis skills directory or the optional
+/// shared agents skills directory and does not resolve into a protected
+/// location. Skill subdirectories may be symlinks to external directories.
+pub fn is_skill_path_real(paths: &AppPaths, path: &Path, shared_skills_dir: Option<&Path>) -> bool {
+    paths.is_skill_path(path, shared_skills_dir) && !is_protected_path(paths, path)
 }
 
 /// Whether `path` is inside the workspace, resolving symlinks when possible
@@ -328,6 +389,7 @@ impl AgentTool for BuiltinReadFileTool {
 pub struct BuiltinWriteFileTool {
     paths: AppPaths,
     inner: WriteFileTool,
+    extra_secrets: Arc<RwLock<Vec<String>>>,
 }
 
 impl BuiltinWriteFileTool {
@@ -337,7 +399,13 @@ impl BuiltinWriteFileTool {
             inner: WriteFileTool::new()
                 .with_allowed_paths(Vec::new())
                 .with_read_log(read_log),
+            extra_secrets: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    pub fn with_extra_secrets(mut self, extra_secrets: Arc<RwLock<Vec<String>>>) -> Self {
+        self.extra_secrets = extra_secrets;
+        self
     }
 }
 
@@ -361,15 +429,44 @@ impl AgentTool for BuiltinWriteFileTool {
 
     async fn execute(&self, params: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let resolved = path_guard(&self.paths, &params, &ctx)?;
-        self.inner
+        let mut memory_guard = None;
+        if is_memory_path_real(&self.paths, &resolved) {
+            let before_content = std::fs::read_to_string(&resolved).ok();
+            let is_index = is_memory_index_path_real(&self.paths, &resolved);
+            let Some(content) = params.get("content").and_then(Value::as_str) else {
+                return Err(ToolError::InvalidArgs("missing 'content' parameter".into()));
+            };
+            let secrets = self
+                .extra_secrets
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            validate_agent_memory_write(before_content.as_deref(), content, is_index, &secrets)
+                .map_err(map_memory_guard_error)?;
+            memory_guard = Some((before_content, content.to_string(), is_index));
+        }
+        let result = self
+            .inner
             .execute(with_resolved_path(params, &resolved), ctx)
-            .await
+            .await?;
+        if let Some((before_content, content, is_index)) = memory_guard
+            && is_index
+            && let Err(error) = MemoryStore::new(self.paths.clone()).record_external_write(
+                before_content.as_deref().unwrap_or(""),
+                &content,
+                MemoryActor::Agent,
+            )
+        {
+            tracing::warn!("failed to record memory audit entry: {error}");
+        }
+        Ok(result)
     }
 }
 
 pub struct BuiltinEditFileTool {
     paths: AppPaths,
     inner: EditFileTool,
+    extra_secrets: Arc<RwLock<Vec<String>>>,
 }
 
 impl BuiltinEditFileTool {
@@ -377,7 +474,13 @@ impl BuiltinEditFileTool {
         Self {
             paths,
             inner: EditFileTool::new().with_allowed_paths(Vec::new()),
+            extra_secrets: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    pub fn with_extra_secrets(mut self, extra_secrets: Arc<RwLock<Vec<String>>>) -> Self {
+        self.extra_secrets = extra_secrets;
+        self
     }
 }
 
@@ -401,26 +504,112 @@ impl AgentTool for BuiltinEditFileTool {
 
     async fn execute(&self, params: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         let resolved = path_guard(&self.paths, &params, &ctx)?;
-        self.inner
+        let mut memory_guard = None;
+        if is_memory_path_real(&self.paths, &resolved) {
+            let before_content = std::fs::read_to_string(&resolved).ok();
+            let is_index = is_memory_index_path_real(&self.paths, &resolved);
+            let Some(new_text) = params.get("new_text").and_then(Value::as_str) else {
+                return Err(ToolError::InvalidArgs(
+                    "missing 'new_text' parameter".into(),
+                ));
+            };
+            let secrets = self
+                .extra_secrets
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(reason) = detect_potential_secret(new_text, &secrets) {
+                return Err(map_memory_guard_error(MemoryError::SecretDetected {
+                    reason,
+                }));
+            }
+            if is_index
+                && let Some(before) = before_content.as_deref()
+                && let Some(old_text) = params.get("old_text").and_then(Value::as_str)
+                && before.contains(old_text)
+            {
+                let candidate = before.replacen(old_text, new_text, 1);
+                validate_agent_memory_write(Some(before), &candidate, true, &secrets)
+                    .map_err(map_memory_guard_error)?;
+            }
+            memory_guard = Some((before_content, is_index));
+        }
+        let result = self
+            .inner
             .execute(with_resolved_path(params, &resolved), ctx)
-            .await
+            .await?;
+        if let Some((before_content, is_index)) = memory_guard
+            && is_index
+        {
+            match std::fs::read_to_string(&resolved) {
+                Ok(after_content) => {
+                    if let Err(error) = MemoryStore::new(self.paths.clone()).record_external_write(
+                        before_content.as_deref().unwrap_or(""),
+                        &after_content,
+                        MemoryActor::Agent,
+                    ) {
+                        tracing::warn!("failed to record memory audit entry: {error}");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("failed to read memory index after edit: {error}");
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn map_memory_guard_error(error: MemoryError) -> ToolError {
+    match error {
+        MemoryError::SecretDetected { reason } => ToolError::Failed(format!(
+            "refusing to write secret to memory ({reason}); never store API keys or tokens in memory"
+        )),
+        MemoryError::AccidentalWipe {
+            existing_facts,
+            remaining_facts,
+        } => ToolError::Failed(format!(
+            "refusing bulk overwrite of MEMORY.md ({existing_facts} existing facts would drop to {remaining_facts}); use builtin__edit_file for targeted updates so existing facts are preserved"
+        )),
+        other => ToolError::Failed(format!("refusing memory write: {other}")),
     }
 }
 
 /// Construct the four built-in tools with a fresh shared [`ReadLog`].
 pub fn builtin_tools(paths: &AppPaths) -> Vec<Arc<dyn AgentTool>> {
+    builtin_tools_with_secrets(paths, Arc::new(RwLock::new(Vec::new())))
+}
+
+/// Construct the four built-in tools with injected secret values that the
+/// memory guard must reject.
+pub fn builtin_tools_with_secrets(
+    paths: &AppPaths,
+    extra_secrets: Arc<RwLock<Vec<String>>>,
+) -> Vec<Arc<dyn AgentTool>> {
     let read_log = ReadLog::new();
     vec![
         Arc::new(BuiltinReadFileTool::new(paths.clone(), read_log.clone())),
-        Arc::new(BuiltinWriteFileTool::new(paths.clone(), read_log)),
-        Arc::new(BuiltinEditFileTool::new(paths.clone())),
+        Arc::new(
+            BuiltinWriteFileTool::new(paths.clone(), read_log)
+                .with_extra_secrets(Arc::clone(&extra_secrets)),
+        ),
+        Arc::new(BuiltinEditFileTool::new(paths.clone()).with_extra_secrets(extra_secrets)),
         Arc::new(ShellTool::new(paths.clone())),
     ]
 }
 
 /// Registrations for `AdapterConfig::with_registration`.
 pub fn builtin_tool_registrations(paths: &AppPaths) -> Vec<ToolRegistration> {
-    builtin_tools(paths)
+    builtin_tool_registrations_with_secrets(paths, Arc::new(RwLock::new(Vec::new())))
+}
+
+/// Registrations for `AdapterConfig::with_registration` with injected secret
+/// values enforced by the memory write guard.
+pub fn builtin_tool_registrations_with_secrets(
+    paths: &AppPaths,
+    extra_secrets: Arc<RwLock<Vec<String>>>,
+) -> Vec<ToolRegistration> {
+    builtin_tools_with_secrets(paths, extra_secrets)
         .into_iter()
         .map(|tool| {
             ToolRegistration::new(

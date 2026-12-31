@@ -21,8 +21,10 @@ pub use adapter::{
 pub use builtin_tools::{
     BUILTIN_EDIT_FILE, BUILTIN_READ_FILE, BUILTIN_SERVER_NAME, BUILTIN_SHELL, BUILTIN_WRITE_FILE,
     BuiltinEditFileTool, BuiltinReadFileTool, BuiltinWriteFileTool, SHELL_MAX_OUTPUT_BYTES,
-    ShellTool, builtin_display_name, builtin_tool_registrations, builtin_tools, is_protected_path,
-    is_within_workspace_real, resolve_shell_cwd, resolve_tool_path,
+    ShellTool, builtin_display_name, builtin_tool_registrations,
+    builtin_tool_registrations_with_secrets, builtin_tools, builtin_tools_with_secrets,
+    is_memory_index_path_real, is_memory_path_real, is_protected_path, is_skill_path_real,
+    is_soul_path_real, is_within_workspace_real, resolve_shell_cwd, resolve_tool_path,
 };
 pub use connection::{
     ConnectionErrorKind, ConnectionTestResult, DEFAULT_CONNECTION_TIMEOUT, test_model_connection,

@@ -8,6 +8,7 @@
 //! helpers) are hard-denied.
 
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use metis_core::contracts::{AccessMode, AppPaths, ToolPolicyDecision};
@@ -16,8 +17,9 @@ use yoagent::StopReason;
 
 use crate::builtin_tools::{
     BUILTIN_EDIT_FILE, BUILTIN_READ_FILE, BUILTIN_SERVER_NAME, BUILTIN_SHELL, BUILTIN_WRITE_FILE,
-    builtin_tool_schema, is_protected_path, is_within_workspace_real, normalize_builtin_tool_name,
-    resolve_shell_cwd, resolve_tool_path,
+    builtin_tool_schema, is_memory_path_real, is_protected_path, is_skill_path_real,
+    is_soul_path_real, is_within_workspace_real, normalize_builtin_tool_name, resolve_shell_cwd,
+    resolve_tool_path,
 };
 
 /// Where a tool call would act. The policy uses it to keep side effects out:
@@ -755,7 +757,10 @@ fn collapse_whitespace(text: &str) -> String {
 }
 
 fn protected_literal_mentioned(normalized: &str) -> bool {
-    if normalized.contains("config.toml") || normalized.contains("metis.db") {
+    if normalized.contains("config.toml")
+        || normalized.contains("metis.db")
+        || normalized.contains("memory-history.json")
+    {
         return true;
     }
     if normalized.contains("localappdata%/metis")
@@ -777,7 +782,7 @@ fn protected_literal_mentioned(normalized: &str) -> bool {
             if prefix_ok {
                 let rest = &normalized[idx + token.len()..];
                 let rest = rest.trim_start_matches(['%', '}', '"', '\'']);
-                if !rest.starts_with("/workspace") {
+                if !metis_subpath_allowed(rest) {
                     return true;
                 }
             }
@@ -785,6 +790,43 @@ fn protected_literal_mentioned(normalized: &str) -> bool {
         }
     }
     false
+}
+
+fn metis_subpath_allowed(rest: &str) -> bool {
+    const ALLOWED_SUBPATHS: &[&str] = &["workspace", "skills", "memory", "memory.md", "soul.md"];
+    for segment in ALLOWED_SUBPATHS {
+        let prefix = format!("/{segment}");
+        if let Some(after) = rest.strip_prefix(&prefix)
+            && (after.is_empty()
+                || after.starts_with('/')
+                || after.starts_with(['"', '\'', ' ', '\t', ';', '|', ')', '}', ']', ',']))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_path_occurrences(input: &str, needle: &str) -> String {
+    if needle.is_empty() {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(index) = rest.find(needle) {
+        out.push_str(&rest[..index]);
+        let after = &rest[index + needle.len()..];
+        let boundary = after.is_empty()
+            || after.starts_with(['/', '"', '\'', ' ', '\t', ';', '|', ')', '}', ']', ',']);
+        if boundary {
+            rest = after;
+        } else {
+            out.push_str(needle);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn path_key(path: &std::path::Path) -> String {
@@ -810,6 +852,7 @@ pub fn command_touches_protected_path(paths: &AppPaths, command: &str) -> bool {
     for protected in [
         path_key(&paths.database_path()),
         path_key(&paths.config_path()),
+        path_key(&paths.memory_history_path()),
         path_key(&paths.data_dir),
     ] {
         if !protected.is_empty() && normalized.contains(&protected) {
@@ -821,6 +864,11 @@ pub fn command_touches_protected_path(paths: &AppPaths, command: &str) -> bool {
     let mut stripped = normalized;
     if !workspace.is_empty() {
         stripped = stripped.replace(&workspace, "");
+    }
+    if !home.is_empty() {
+        for suffix in ["workspace", "skills", "memory.md", "memory", "soul.md"] {
+            stripped = strip_path_occurrences(&stripped, &format!("{home}/{suffix}"));
+        }
     }
     !home.is_empty() && stripped.contains(&home)
 }
@@ -1601,19 +1649,29 @@ pub struct MetisToolPolicy {
     paths: AppPaths,
     mcp: Arc<dyn ToolPolicy>,
     access_mode: SharedAccessMode,
+    shared_skills_dir: Option<PathBuf>,
 }
 
 impl MetisToolPolicy {
     pub fn new(paths: AppPaths) -> Self {
+        let shared_skills_dir = AppPaths::resolve_shared_skills_dir();
         Self {
             paths,
             mcp: Arc::new(ReadOnlyToolPolicy::empty()),
             access_mode: Arc::new(RwLock::new(AccessMode::Restricted)),
+            shared_skills_dir,
         }
     }
 
     pub fn with_mcp_policy(mut self, mcp: Arc<dyn ToolPolicy>) -> Self {
         self.mcp = mcp;
+        self
+    }
+
+    /// Override the shared agents skills directory (`~/.agents/skills` by
+    /// default), for deterministic tests and desktop wiring.
+    pub fn with_shared_skills_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.shared_skills_dir = dir;
         self
     }
 
@@ -1707,17 +1765,37 @@ impl MetisToolPolicy {
                         resolved.display()
                     ));
                 }
-                if mode.is_full_access() || is_within_workspace_real(&self.paths, &resolved) {
-                    ToolPolicyDecision::Allow
-                } else {
-                    let workspace = metis_core::normalize_path(&self.paths.workspace_dir);
-                    ToolPolicyDecision::RequireApproval {
+                if is_within_workspace_real(&self.paths, &resolved)
+                    || is_memory_path_real(&self.paths, &resolved)
+                    || mode.is_full_access()
+                {
+                    return ToolPolicyDecision::Allow;
+                }
+                let workspace = metis_core::normalize_path(&self.paths.workspace_dir);
+                if is_soul_path_real(&self.paths, &resolved) {
+                    return ToolPolicyDecision::RequireApproval {
                         summary: format!(
-                            "正在请求修改沙箱工作区外的文件：{}\n工具：{BUILTIN_SERVER_NAME}__{tool}\n工作目录：{}",
+                            "正在请求修改人格文件 SOUL.md：{}\n工具：{BUILTIN_SERVER_NAME}__{tool}\n工作目录：{}",
                             resolved.display(),
                             workspace.display()
                         ),
-                    }
+                    };
+                }
+                if is_skill_path_real(&self.paths, &resolved, self.shared_skills_dir.as_deref()) {
+                    return ToolPolicyDecision::RequireApproval {
+                        summary: format!(
+                            "正在请求修改技能文件：{}\n工具：{BUILTIN_SERVER_NAME}__{tool}\n工作目录：{}",
+                            resolved.display(),
+                            workspace.display()
+                        ),
+                    };
+                }
+                ToolPolicyDecision::RequireApproval {
+                    summary: format!(
+                        "正在请求修改沙箱工作区外的文件：{}\n工具：{BUILTIN_SERVER_NAME}__{tool}\n工作目录：{}",
+                        resolved.display(),
+                        workspace.display()
+                    ),
                 }
             }
             BUILTIN_SHELL => {

@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use gpui::{AnyElement, App, ClickEvent, SharedString, Window, div, prelude::*, px};
 
+use super::settings_ui::{self, ButtonTone, NoticeTone};
 use super::theme::{
-    MONO_FONT, UI_FONT, accent, accent_border, accent_soft, border, border_strong, cta_bg,
-    cta_bg_hover, cta_fg, danger, divider, surface, surface_hover, surface_raised, surface_subtle,
-    text_muted, text_primary, text_secondary,
+    MONO_FONT, UI_FONT, accent, border, divider, surface_raised, text_muted, text_primary,
+    text_secondary, tooltip_string,
 };
 use crate::state::{
     MemoryHistoryItem, MemorySkillsSnapshot, SkillMenuItem, SkillSourceKind, truncate_single_line,
@@ -85,7 +85,7 @@ pub fn render_memory_skills_panel(
     div()
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(10.0))
         .w_full()
         .child(render_memory_section(
             snapshot,
@@ -99,39 +99,6 @@ pub fn render_memory_skills_panel(
         .into_any_element()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ButtonTone {
-    Normal,
-    Accent,
-    Danger,
-    Muted,
-}
-
-fn section_title(label: &'static str) -> AnyElement {
-    div()
-        .flex_none()
-        .text_size(px(12.0))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .font_family(UI_FONT)
-        .text_color(text_secondary())
-        .child(label)
-        .into_any_element()
-}
-
-fn group_card(rows: Vec<AnyElement>) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .rounded(px(12.0))
-        .bg(surface())
-        .border_1()
-        .border_color(border())
-        .overflow_hidden()
-        .children(rows)
-        .into_any_element()
-}
-
 fn panel_button(
     id: String,
     label: impl Into<SharedString>,
@@ -139,71 +106,33 @@ fn panel_button(
     on_action: &ActionCallback,
     action: MemorySkillsAction,
 ) -> AnyElement {
-    let (bg, border_color, text, hover_bg, hover_text) = match tone {
-        ButtonTone::Normal => (
-            surface_subtle(),
-            border_strong(),
-            text_secondary(),
-            surface_hover(),
-            text_primary(),
-        ),
-        ButtonTone::Accent => (cta_bg(), cta_bg(), cta_fg(), cta_bg_hover(), cta_fg()),
-        ButtonTone::Danger => (
-            surface_subtle(),
-            border_strong(),
-            danger(),
-            surface_hover(),
-            danger(),
-        ),
-        ButtonTone::Muted => (
-            surface_subtle(),
-            border(),
-            text_muted(),
-            surface_hover(),
-            text_secondary(),
-        ),
-    };
     let label: SharedString = label.into();
     let on_action = Arc::clone(on_action);
-    div()
-        .id(SharedString::from(id))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(8.0))
-        .bg(bg)
-        .border_1()
-        .border_color(border_color)
-        .text_size(px(12.0))
-        .font_family(UI_FONT)
-        .text_color(text)
-        .hover(|style| style.bg(hover_bg).text_color(hover_text))
-        .cursor_pointer()
+    settings_ui::action_button_shell(SharedString::from(id), label, true, tone)
         .on_click(
             move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
                 on_action(action.clone(), window, cx);
             },
         )
-        .child(label)
         .into_any_element()
 }
 
-fn count_badge(label: String) -> AnyElement {
-    div()
-        .flex_none()
-        .px(px(7.0))
-        .py(px(1.5))
-        .rounded_full()
-        .bg(surface_raised())
-        .border_1()
-        .border_color(border())
-        .text_size(px(10.5))
-        .font_family(UI_FONT)
-        .text_color(text_secondary())
-        .child(label)
+fn panel_link(
+    id: String,
+    label: impl Into<SharedString>,
+    muted: bool,
+    on_action: &ActionCallback,
+    action: MemorySkillsAction,
+) -> AnyElement {
+    let on_action = Arc::clone(on_action);
+    settings_ui::link_shell(SharedString::from(id))
+        .when(muted, |link| link.text_color(text_muted()))
+        .child(label.into())
+        .on_click(
+            move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                on_action(action.clone(), window, cx);
+            },
+        )
         .into_any_element()
 }
 
@@ -223,27 +152,6 @@ pub(crate) fn source_badge(source: SkillSourceKind) -> AnyElement {
         .into_any_element()
 }
 
-fn status_banner(message: &str, is_error: bool) -> AnyElement {
-    let (bg, border_color, text) = if is_error {
-        (surface_subtle(), border_strong(), danger())
-    } else {
-        (accent_soft(), accent_border(), accent())
-    };
-    div()
-        .w_full()
-        .px(px(12.0))
-        .py(px(8.0))
-        .rounded(px(10.0))
-        .bg(bg)
-        .border_1()
-        .border_color(border_color)
-        .text_size(px(11.5))
-        .font_family(UI_FONT)
-        .text_color(text)
-        .child(message.to_string())
-        .into_any_element()
-}
-
 fn render_memory_section(
     snapshot: &MemorySkillsSnapshot,
     add_fact_input: AnyElement,
@@ -253,116 +161,113 @@ fn render_memory_section(
 ) -> AnyElement {
     let mut children: Vec<AnyElement> = Vec::new();
 
-    // Section header: label, count badge and compact actions.
-    let mut header = div()
-        .flex()
-        .flex_row()
-        .items_center()
+    // Section header: title, count and compact link actions.
+    let header = settings_ui::row()
+        .child(settings_ui::heading("记忆 · MEMORY.md"))
+        .child(settings_ui::caption(format!("{} 条", snapshot.memory_facts.len())).flex_none());
+    let mut actions = settings_ui::row()
         .flex_wrap()
-        .gap(px(6.0))
-        .w_full()
-        .mb(px(4.0))
-        .child(section_title("记忆 · MEMORY.md"))
-        .child(count_badge(format!("{} 条", snapshot.memory_facts.len())))
-        .child(panel_button(
+        .gap(px(4.0))
+        .child(panel_link(
             "memory-refresh".to_string(),
             "刷新",
-            ButtonTone::Normal,
+            false,
             on_action,
             MemorySkillsAction::Refresh,
         ));
     if has_undoable_history(&snapshot.history) {
-        header = header.child(panel_button(
+        actions = actions.child(panel_link(
             "memory-undo".to_string(),
             "撤销",
-            ButtonTone::Accent,
+            false,
             on_action,
             MemorySkillsAction::UndoLast,
         ));
     }
-    header = header
-        .child(panel_button(
+    actions = actions
+        .child(panel_link(
             "memory-open-file".to_string(),
             "打开记忆",
-            ButtonTone::Normal,
+            false,
             on_action,
             MemorySkillsAction::OpenPath(snapshot.memory_path.clone()),
         ))
-        .child(panel_button(
+        .child(panel_link(
             "memory-open-soul".to_string(),
             "SOUL.md",
-            if snapshot.has_soul {
-                ButtonTone::Normal
-            } else {
-                ButtonTone::Muted
-            },
+            !snapshot.has_soul,
             on_action,
             MemorySkillsAction::OpenPath(snapshot.soul_path.clone()),
         ));
-    children.push(header.into_any_element());
-
-    // Quick add row: caller-provided input (flex_1) + remember button.
     children.push(
         div()
             .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
+            .flex_col()
+            .gap(px(6.0))
             .w_full()
+            .child(header)
+            .child(actions)
+            .into_any_element(),
+    );
+
+    // Quick add row: caller-provided input (flex_1) + remember button.
+    children.push(
+        settings_ui::card()
+            .p(px(14.0))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(add_fact_input),
+                settings_ui::row()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(add_fact_input),
+                    )
+                    .child(panel_button(
+                        "memory-add-fact".to_string(),
+                        "记住",
+                        ButtonTone::Primary,
+                        on_action,
+                        MemorySkillsAction::AddFact,
+                    )),
             )
-            .child(panel_button(
-                "memory-add-fact".to_string(),
-                "记住",
-                ButtonTone::Accent,
-                on_action,
-                MemorySkillsAction::AddFact,
-            ))
             .into_any_element(),
     );
 
     if let Some(error) = error_message.filter(|message| !message.trim().is_empty()) {
-        children.push(status_banner(error, true));
+        children.push(
+            settings_ui::notice_line(error, NoticeTone::Error)
+                .flex_none()
+                .into_any_element(),
+        );
     }
     if let Some(info) = info_message.filter(|message| !message.trim().is_empty()) {
-        children.push(status_banner(info, false));
+        children.push(
+            settings_ui::notice_line(info, NoticeTone::Info)
+                .flex_none()
+                .into_any_element(),
+        );
     }
 
     // Fact list inside one grouped card.
     if snapshot.memory_facts.is_empty() {
         children.push(
-            div()
-                .w_full()
-                .px(px(14.0))
-                .py(px(12.0))
-                .rounded(px(12.0))
-                .bg(surface())
-                .border_1()
-                .border_color(border())
-                .text_size(px(12.0))
-                .font_family(UI_FONT)
-                .text_color(text_muted())
-                .child("暂无长期记忆。可在上方手动记住一条，或在对话中让 Metis 记住重要信息。")
+            settings_ui::card()
+                .child(
+                    settings_ui::caption(
+                        "暂无长期记忆。可在上方手动记住一条，或在对话中让 Metis 记住重要信息。",
+                    )
+                    .p(px(18.0)),
+                )
                 .into_any_element(),
         );
     } else {
         let total = snapshot.memory_facts.len();
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(total);
+        let mut list = settings_ui::card();
         for (index, fact) in snapshot.memory_facts.iter().enumerate() {
-            let mut row = div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(8.0))
-                .w_full()
-                .px(px(14.0))
-                .py(px(11.0));
+            let mut row = settings_ui::row().items_start().px(px(14.0)).py(px(11.0));
             if index + 1 < total {
                 row = row.border_b_1().border_color(divider());
             }
@@ -376,7 +281,7 @@ fn render_memory_section(
                     div()
                         .flex_none()
                         .pt(px(1.0))
-                        .text_size(px(10.0))
+                        .text_size(px(12.0))
                         .font_family(MONO_FONT)
                         .text_color(text_muted())
                         .child(date.to_string()),
@@ -387,7 +292,7 @@ fn render_memory_section(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
-                        .text_size(px(12.0))
+                        .text_size(px(14.0))
                         .font_family(UI_FONT)
                         .text_color(text_primary())
                         .child(fact.text.clone()),
@@ -399,107 +304,62 @@ fn render_memory_section(
                     on_action,
                     MemorySkillsAction::ForgetFact(fact.raw_line.clone()),
                 ));
-            rows.push(row.into_any_element());
+            list = list.child(row);
         }
-        children.push(group_card(rows));
+        children.push(list.into_any_element());
     }
 
     // Topic chips open the memory directory.
     if !snapshot.topic_files.is_empty() {
-        let mut chips: Vec<AnyElement> = Vec::with_capacity(snapshot.topic_files.len() + 1);
-        chips.push(
-            div()
-                .flex_none()
-                .text_size(px(11.0))
-                .font_family(UI_FONT)
-                .text_color(text_muted())
-                .child("专题：")
-                .into_any_element(),
-        );
+        let mut topics = settings_ui::row()
+            .flex_wrap()
+            .gap(px(4.0))
+            .child(settings_ui::caption("专题："));
         for (index, topic) in snapshot.topic_files.iter().enumerate() {
-            chips.push(panel_button(
+            topics = topics.child(panel_link(
                 format!("memory-topic-{index}"),
                 truncate_single_line(topic, 28),
-                ButtonTone::Normal,
+                false,
                 on_action,
                 MemorySkillsAction::OpenPath(snapshot.memory_dir.clone()),
             ));
         }
-        children.push(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .w_full()
-                .children(chips)
-                .into_any_element(),
-        );
+        children.push(topics.into_any_element());
     }
 
     // Recent history: up to three latest entries in a grouped card.
     if !snapshot.history.is_empty() {
+        children.push(settings_ui::heading("最近变更").into_any_element());
         let shown: Vec<&MemoryHistoryItem> = snapshot.history.iter().take(3).collect();
         let total = shown.len();
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(total);
+        let mut list = settings_ui::card();
         for (index, item) in shown.into_iter().enumerate() {
-            let mut row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .w_full()
-                .px(px(14.0))
-                .py(px(9.0))
-                .text_size(px(11.5))
-                .font_family(UI_FONT)
-                .text_color(text_secondary())
-                .child(format_history_summary(item));
-            if item.undoable {
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .px(px(7.0))
-                        .py(px(1.5))
-                        .rounded_full()
-                        .bg(surface_raised())
-                        .border_1()
-                        .border_color(border())
-                        .text_size(px(10.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_secondary())
-                        .child("可撤销"),
-                );
-            }
+            let mut row = settings_ui::row().px(px(14.0)).py(px(11.0));
             if index + 1 < total {
                 row = row.border_b_1().border_color(divider());
             }
-            rows.push(row.into_any_element());
-        }
-        children.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .w_full()
-                .child(
-                    div()
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(settings_ui::caption(format_history_summary(item))),
+            );
+            if item.undoable {
+                row = row.child(
+                    settings_ui::caption("可撤销")
                         .flex_none()
-                        .text_size(px(11.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_muted())
-                        .child("最近变更"),
-                )
-                .child(group_card(rows))
-                .into_any_element(),
-        );
+                        .text_color(accent()),
+                );
+            }
+            list = list.child(row);
+        }
+        children.push(list.into_any_element());
     }
 
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .w_full()
         .children(children)
         .into_any_element()
@@ -529,28 +389,13 @@ fn render_skill_group(
     open_button: Option<(String, &'static str, String)>,
     on_action: &ActionCallback,
 ) -> AnyElement {
-    let mut header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0))
-        .w_full()
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(12.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .font_family(UI_FONT)
-                .text_color(text_primary())
-                .child(title),
-        )
-        .child(count_badge(format!("{} 个", skills.len())));
+    let mut header =
+        settings_ui::row().child(settings_ui::heading(format!("{title}  {}", skills.len())));
     if let Some((id, label, path)) = open_button {
-        header = header.child(panel_button(
+        header = header.child(panel_link(
             id,
             label,
-            ButtonTone::Normal,
+            false,
             on_action,
             MemorySkillsAction::OpenPath(path),
         ));
@@ -558,35 +403,18 @@ fn render_skill_group(
     let header_block = div()
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(6.0))
         .w_full()
         .child(header)
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(11.0))
-                .font_family(UI_FONT)
-                .text_color(text_muted())
-                .child(subtitle),
-        );
+        .child(settings_ui::caption(subtitle));
 
     let body = if skills.is_empty() {
-        div()
-            .w_full()
-            .px(px(14.0))
-            .py(px(12.0))
-            .rounded(px(12.0))
-            .bg(surface())
-            .border_1()
-            .border_color(border())
-            .text_size(px(11.5))
-            .font_family(UI_FONT)
-            .text_color(text_muted())
-            .child(empty_hint)
+        settings_ui::card()
+            .child(settings_ui::caption(empty_hint).p(px(18.0)))
             .into_any_element()
     } else {
         let total = skills.len();
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(total);
+        let mut list = settings_ui::card();
         for (index, skill) in skills.iter().enumerate() {
             let description = truncate_single_line(&skill.description, 96);
             let description = if description.is_empty() {
@@ -594,52 +422,57 @@ fn render_skill_group(
             } else {
                 description
             };
-            let mut row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .w_full()
-                .px(px(14.0))
-                .py(px(11.0))
+            let mut row = settings_ui::row().px(px(14.0)).py(px(11.0));
+            if index + 1 < total {
+                row = row.border_b_1().border_color(divider());
+            }
+            row = row
                 .child(
                     div()
-                        .flex_none()
-                        .text_size(px(12.0))
-                        .font_family(MONO_FONT)
-                        .text_color(accent())
-                        .child(format!("/{}", skill.name)),
-                )
-                .child(source_badge(skill.source))
-                .child(
-                    div()
-                        .flex_1()
                         .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(11.5))
-                        .font_family(UI_FONT)
-                        .text_color(text_secondary())
-                        .child(description),
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "skill-name-{id_prefix}-{index}"
+                                        )))
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(14.0))
+                                        .font_family(MONO_FONT)
+                                        .text_color(accent())
+                                        .child(format!("/{}", skill.name))
+                                        .tooltip(tooltip_string(skill.name.clone())),
+                                )
+                                .child(source_badge(skill.source)),
+                        )
+                        .child(settings_ui::caption(description).truncate()),
                 )
                 .child(panel_button(
                     format!("skill-use-{id_prefix}-{index}"),
                     "使用",
-                    ButtonTone::Accent,
+                    ButtonTone::Primary,
                     on_action,
                     MemorySkillsAction::UseSkill(skill.name.clone()),
                 ));
-            if index + 1 < total {
-                row = row.border_b_1().border_color(divider());
-            }
-            rows.push(row.into_any_element());
+            list = list.child(row);
         }
-        group_card(rows)
+        list.into_any_element()
     };
 
     div()
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(10.0))
         .w_full()
         .child(header_block)
         .child(body)
@@ -654,16 +487,9 @@ fn render_skills_section(
 
     let mut children: Vec<AnyElement> = Vec::new();
     children.push(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap(px(6.0))
-            .w_full()
-            .mb(px(2.0))
-            .child(section_title("技能 · Skills"))
-            .child(count_badge(format!("{} 个", snapshot.skills.len())))
+        settings_ui::row()
+            .child(settings_ui::heading("技能 · Skills"))
+            .child(settings_ui::caption(format!("{} 个", snapshot.skills.len())).flex_none())
             .into_any_element(),
     );
 

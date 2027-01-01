@@ -1,4 +1,7 @@
 //! Model settings keep provider drafts local until Save.
+use super::settings_ui::{
+    NoticeTone, caption, card, entry, footer, heading, lines, link, notice_line, row, scroll_body,
+};
 use super::*;
 use icons::UiIcon;
 
@@ -55,80 +58,6 @@ impl Panel {
 
 fn icon(kind: UiIcon) -> AnyElement {
     icons::render_ui_icon(kind, 20., 14., text_secondary())
-}
-fn row() -> gpui::Div {
-    div().flex().items_center().gap(px(8.)).w_full().flex_none()
-}
-fn card() -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w_full()
-        .bg(surface())
-        .border_1()
-        .border_color(border())
-        .rounded(px(11.))
-        .overflow_hidden()
-}
-fn heading(label: impl Into<String>) -> gpui::Div {
-    div()
-        .flex_1()
-        .font(ui_font_bold())
-        .text_size(px(17.))
-        .child(label.into())
-}
-fn caption(label: impl Into<String>) -> gpui::Div {
-    div()
-        .text_size(px(12.))
-        .text_color(text_secondary())
-        .child(label.into())
-}
-fn lines(title: String, sub: String) -> gpui::Div {
-    div()
-        .min_w(px(0.))
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap(px(3.))
-        .child(div().truncate().child(title))
-        .child(caption(sub).truncate())
-}
-fn link(
-    id: impl Into<SharedString>,
-    cx: &mut Context<MetisView>,
-    action: impl Fn(&mut MetisView, &mut Window, &mut Context<MetisView>) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .px(px(5.))
-        .py(px(5.))
-        .rounded(px(6.))
-        .text_size(px(13.))
-        .cursor_pointer()
-        .hover(|s| s.bg(surface_hover()))
-        .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
-            cx.stop_propagation();
-            action(this, w, cx);
-            cx.notify();
-        }))
-}
-fn entry(
-    id: impl Into<SharedString>,
-    cx: &mut Context<MetisView>,
-    action: impl Fn(&mut MetisView, &mut Window, &mut Context<MetisView>) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    link(id, cx, action)
-        .w_full()
-        .rounded(px(0.))
-        .px(px(14.))
-        .py(px(11.))
-        .text_size(px(14.))
-        .gap(px(8.))
 }
 
 impl MetisView {
@@ -473,10 +402,7 @@ impl MetisView {
             Some(_) => (danger(), "连接失败"),
             None => (text_muted(), "未测试"),
         };
-        row()
-            .border_t_1()
-            .border_color(divider())
-            .p(px(14.))
+        footer()
             .child(div().size(px(8.)).rounded_full().bg(color))
             .child(div().flex_1().text_size(px(13.)).child(label))
             .child(Self::action_button(
@@ -520,25 +446,15 @@ impl MetisView {
         } else {
             self.model_home(cx)
         };
-        let mut body = div()
-            .id(if detail {
-                "detail-scroll"
-            } else {
-                "providers-scroll"
-            })
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .px(px(16.))
-            .py(px(12.))
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .text_size(px(14.));
+        let mut body = scroll_body(if detail {
+            "detail-scroll"
+        } else {
+            "providers-scroll"
+        });
         if let Some(error) = self.settings_error.clone() {
-            body = body.child(caption(error).text_color(danger()).flex_none());
+            body = body.child(notice_line(error, NoticeTone::Error).flex_none());
         } else if let Some(info) = self.settings_info.clone() {
-            body = body.child(caption(info).flex_none());
+            body = body.child(notice_line(info, NoticeTone::Info).flex_none());
         }
         if let Some(r) = &self.model_test_result {
             let elapsed = Self::format_elapsed(r.elapsed_ms);
@@ -553,9 +469,15 @@ impl MetisView {
                 )
             };
             body = body.child(
-                caption(msg)
-                    .flex_none()
-                    .when(!r.ok, |el| el.text_color(danger())),
+                notice_line(
+                    msg,
+                    if r.ok {
+                        NoticeTone::Info
+                    } else {
+                        NoticeTone::Error
+                    },
+                )
+                .flex_none(),
             );
         }
         div()

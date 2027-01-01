@@ -10,6 +10,7 @@ use gpui::{AnyElement, ClickEvent, Context, SharedString, Window, div, px, rgb};
 
 use crate::settings::ThemePreference;
 
+use super::settings_ui;
 use super::theme;
 use super::theme::ResolvedTheme;
 
@@ -147,7 +148,7 @@ pub fn render_theme_selector<V: 'static>(
                 .flex_col()
                 .gap(px(8.0))
                 .p(px(9.0))
-                .rounded(px(12.0))
+                .rounded(px(11.0))
                 .bg(theme::surface())
                 .border_1()
                 .border_color(if is_selected {
@@ -164,7 +165,7 @@ pub fn render_theme_selector<V: 'static>(
                 .child(render_swatch(meta.swatch))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(14.0))
                         .font_family(theme::UI_FONT)
                         .text_color(if is_selected {
                             theme::text_primary()
@@ -187,17 +188,7 @@ pub fn render_theme_selector<V: 'static>(
 
 /// A grouped settings card with rounded corners and hairline border.
 pub fn preference_group(rows: impl IntoIterator<Item = AnyElement>) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .rounded(px(12.0))
-        .bg(theme::surface())
-        .border_1()
-        .border_color(theme::border())
-        .overflow_hidden()
-        .children(rows)
-        .into_any_element()
+    settings_ui::card().children(rows).into_any_element()
 }
 
 /// A single settings row: title + optional muted description on the left and
@@ -212,12 +203,12 @@ pub fn preference_row(
     let mut main = div()
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(3.0))
         .flex_1()
         .min_w(px(0.0))
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(px(14.0))
                 .font_family(theme::UI_FONT)
                 .text_color(theme::text_primary())
                 .truncate()
@@ -226,10 +217,9 @@ pub fn preference_row(
     if let Some(description) = description {
         main = main.child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(12.0))
                 .font_family(theme::UI_FONT)
-                .text_color(theme::text_muted())
-                .truncate()
+                .text_color(theme::text_secondary())
                 .child(description.to_string()),
         );
     }
@@ -241,9 +231,9 @@ pub fn preference_row(
         .gap(px(12.0))
         .w_full()
         .px(px(14.0))
-        .py(px(12.0))
+        .py(px(11.0))
         .when(has_divider, |el| {
-            el.border_b_1().border_color(theme::border())
+            el.border_b_1().border_color(theme::divider())
         })
         .child(main)
         .child(div().flex_none().child(control))

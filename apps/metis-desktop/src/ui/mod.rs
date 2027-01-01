@@ -58,9 +58,9 @@ use crate::platform::windows::hotkey::{
 };
 use crate::platform::windows::tray::TrayController;
 use crate::platform::windows::window::{
-    ForegroundSnapshot, capture_foreground_target, ensure_window_visible, foreground_monitor,
-    hide_window, hwnd_from_raw, open_external_url, place_show_focus, restore_foreground,
-    should_hide_now, show_and_focus, snapshot_placement,
+    ForegroundSnapshot, apply_dwm_window_chrome, capture_foreground_target, ensure_window_visible,
+    foreground_monitor, hide_window, hwnd_from_raw, open_external_url, place_show_focus,
+    restore_foreground, should_hide_now, show_and_focus, snapshot_placement,
 };
 use crate::runtime::{MemoryActionKind, OperationKind, RuntimeBridge, SettingsApply, UiEvent};
 use crate::settings::{DesktopSettings, ThemePreference};
@@ -93,15 +93,18 @@ use input::{
 use markdown_view::{plain_blocks_from_ast, render_parsed_blocks};
 use memory_skills::{ActionCallback, MemorySkillsAction};
 use theme::{
-    MONO_FONT, OUTER_PADDING, ResolvedTheme, SLOGAN_EN_FONT, SLOGAN_ZH_FONT, TOP_BAR_HEIGHT,
-    UI_FONT, WORDMARK_FONT, accent, accent_border, accent_soft, access_full_bg, access_full_border,
-    access_full_text, access_restricted_bg, access_restricted_border, access_restricted_text,
-    backdrop_scrim, bg_top, border, border_strong, canvas_transparent, composer_bg,
-    composer_border, composer_focus_border, cta_bg, cta_bg_hover, cta_fg, danger, danger_fg,
-    divider, gradient_end, popup_bg, popup_border, seg_active_bg, shadow_composer, shadow_float,
-    shadow_popup, success, surface, surface_hover, surface_raised, surface_subtle, text_muted,
-    text_primary, text_secondary, tile_bg, tile_border, tooltip, tooltip_string, ui_font_bold,
-    user_bubble, user_bubble_border, warning, warning_bg, watermark_opacity,
+    COMPOSER_BOTTOM_PADDING, COMPOSER_CAPSULE_GAP, COMPOSER_CAPSULE_PADDING_BOTTOM,
+    COMPOSER_CAPSULE_PADDING_TOP, COMPOSER_CAPSULE_PADDING_X, COMPOSER_INPUT_MIN_HEIGHT,
+    COMPOSER_OUTER_PADDING, MONO_FONT, OUTER_PADDING, ResolvedTheme, SLOGAN_EN_FONT,
+    SLOGAN_ZH_FONT, TOP_BAR_HEIGHT, UI_FONT, WORDMARK_FONT, accent, accent_border, accent_soft,
+    access_full_bg, access_full_border, access_full_text, access_restricted_bg,
+    access_restricted_border, access_restricted_text, backdrop_scrim, bg_top, border,
+    border_strong, canvas_transparent, composer_bg, composer_border, composer_focus_border, cta_bg,
+    cta_bg_hover, cta_fg, danger, danger_fg, divider, gradient_end, popup_bg, popup_border,
+    seg_active_bg, shadow_composer, shadow_float, shadow_popup, success, surface, surface_hover,
+    surface_raised, surface_subtle, text_muted, text_primary, text_secondary, tile_bg, tile_border,
+    tooltip, tooltip_string, ui_font_bold, user_bubble, user_bubble_border, warning, warning_bg,
+    watermark_opacity,
 };
 
 const INPUT_PLACEHOLDER: &str = "输入消息，或用 @ 引用工作区文件";
@@ -682,12 +685,14 @@ impl MetisView {
             if resolved != this.resolved_theme {
                 this.resolved_theme = resolved;
                 theme::set_active_theme(resolved);
+                this.sync_dwm_chrome();
                 cx.notify();
             }
         });
         self._subscriptions.push(activation);
         self._subscriptions.push(bounds);
         self._subscriptions.push(appearance);
+        self.sync_dwm_chrome();
 
         let weak = cx.entity().downgrade();
         window.on_next_frame(move |_window, cx| {
@@ -704,6 +709,12 @@ impl MetisView {
         self.hwnd = hwnd;
     }
 
+    fn sync_dwm_chrome(&self) {
+        if self.hwnd != 0 {
+            apply_dwm_window_chrome(hwnd_from_raw(self.hwnd), self.resolved_theme.is_dark());
+        }
+    }
+
     pub fn hwnd(&self) -> isize {
         self.hwnd
     }
@@ -716,6 +727,7 @@ impl MetisView {
     /// that was foreground before launch, with saved per-display placement.
     pub fn initial_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hwnd = hwnd_from_raw(self.hwnd);
+        self.sync_dwm_chrome();
         self.original_foreground = capture_foreground_target();
         let target = foreground_monitor();
         if let Some(monitor) = target {
@@ -5002,6 +5014,7 @@ impl MetisView {
         let resolved = theme::resolve_theme(pref, window.appearance(), None);
         self.resolved_theme = resolved;
         theme::set_active_theme(resolved);
+        self.sync_dwm_chrome();
         cx.notify();
     }
 
@@ -6577,7 +6590,7 @@ impl MetisView {
                 .flex_col()
                 .gap(px(4.0))
                 .w_full()
-                .px(px(OUTER_PADDING))
+                .px(px(COMPOSER_OUTER_PADDING))
                 .pb(px(6.0))
                 .child(header)
                 .children(rows)
@@ -6856,7 +6869,7 @@ impl MetisView {
                 .flex()
                 .flex_col()
                 .w_full()
-                .px(px(OUTER_PADDING))
+                .px(px(COMPOSER_OUTER_PADDING))
                 .pb(px(6.0))
                 .child(
                     div()
@@ -6934,7 +6947,9 @@ impl MetisView {
     }
 
     fn strip_capacity(width: f32) -> usize {
-        ((width - OUTER_PADDING * 2. - 55.) / 144.).floor().max(1.) as usize
+        ((width - COMPOSER_OUTER_PADDING * 2. - 55.) / 144.)
+            .floor()
+            .max(1.) as usize
     }
 
     fn strip_count(&self) -> usize {
@@ -7588,8 +7603,8 @@ impl MetisView {
             .id("composer-input")
             .flex_none()
             .w(composer_width)
-            .min_h(px(22.0))
-            .max_h(px(f32::from(visible_height).max(22.0)))
+            .min_h(px(COMPOSER_INPUT_MIN_HEIGHT))
+            .max_h(px(f32::from(visible_height).max(COMPOSER_INPUT_MIN_HEIGHT)))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -7643,7 +7658,7 @@ impl MetisView {
             .child(input_element);
 
         let viewport_width = f32::from(window.viewport_size().width);
-        let controls_available = (viewport_width - OUTER_PADDING * 2.0 - 28.0 - 2.0).max(220.0);
+        let controls_available = composer_controls_available(viewport_width);
         let controls_gap = if viewport_width < 400.0 { 5.0 } else { 8.0 };
         let controls_fixed = 28.0 + 28.0 + 30.0 + 5.0 * controls_gap;
         let controls_flexible = (controls_available - controls_fixed).max(120.0);
@@ -8014,11 +8029,11 @@ impl MetisView {
         let capsule = div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(COMPOSER_CAPSULE_GAP))
             .w_full()
-            .px(px(14.0))
-            .pt(px(12.0))
-            .pb(px(10.0))
+            .px(px(COMPOSER_CAPSULE_PADDING_X))
+            .pt(px(COMPOSER_CAPSULE_PADDING_TOP))
+            .pb(px(COMPOSER_CAPSULE_PADDING_BOTTOM))
             .rounded(px(18.0))
             .bg(composer_bg())
             .border_1()
@@ -8049,8 +8064,8 @@ impl MetisView {
             .flex()
             .flex_col()
             .w_full()
-            .px(px(OUTER_PADDING))
-            .pb(px(16.0))
+            .px(px(COMPOSER_OUTER_PADDING))
+            .pb(px(COMPOSER_BOTTOM_PADDING))
             .pt(px(4.0))
             .children(edit_hint)
             .children(thumbnail_strip)
@@ -8124,9 +8139,9 @@ impl MetisView {
             .id("tool-steps-toggle")
             .flex()
             .items_center()
-            .gap(px(7.0))
-            .px(px(11.0))
-            .py(px(6.0))
+            .gap(px(5.0))
+            .px(px(8.0))
+            .py(px(2.5))
             .rounded_full()
             .bg(surface_subtle())
             .border_1()
@@ -8140,14 +8155,15 @@ impl MetisView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(5.0))
                     .min_w(px(0.0))
-                    .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot_color))
+                    .child(div().flex_none().size(px(5.0)).rounded_full().bg(dot_color))
                     .child(
                         div()
                             .min_w(px(0.0))
                             .truncate()
-                            .text_size(px(12.0))
+                            .text_size(px(10.5))
+                            .line_height(px(14.0))
                             .font_family(UI_FONT)
                             .text_color(text_secondary())
                             .child(label),
@@ -8160,8 +8176,8 @@ impl MetisView {
                     } else {
                         icons::UiIcon::ChevronRight
                     },
-                    14.0,
-                    11.0,
+                    12.0,
+                    9.5,
                     text_muted(),
                     text_primary(),
                 ))
@@ -8233,8 +8249,8 @@ impl MetisView {
                 .flex_col()
                 .gap(px(6.0))
                 .w_full()
-                .px(px(OUTER_PADDING))
-                .pb(px(8.0))
+                .px(px(COMPOSER_OUTER_PADDING))
+                .pb(px(4.0))
                 .children(children)
                 .into_any_element(),
         )
@@ -8321,8 +8337,11 @@ impl MetisView {
         div()
             .id("access-mode-menu")
             .absolute()
-            .left(px(OUTER_PADDING + 14.0 + 28.0 + 8.0))
-            .bottom(px(composer_height + 14.0 + 8.0))
+            .left(px(COMPOSER_OUTER_PADDING
+                + COMPOSER_CAPSULE_PADDING_X
+                + 28.0
+                + 8.0))
+            .bottom(px(composer_popup_bottom(composer_height)))
             .w(px(ACCESS_MENU_WIDTH))
             .rounded(px(12.0))
             .bg(popup_bg())
@@ -8359,11 +8378,13 @@ impl MetisView {
         let pending = self.workspace_change_pending();
         let has_conversation = self.session_has_conversation();
         let active_run = self.session_has_active_run();
-        let width = (viewport_width - OUTER_PADDING * 2.0).clamp(220.0, WORKSPACE_MENU_WIDTH);
-        let desired_left = OUTER_PADDING + 14.0 + 28.0 + 8.0 + 28.0 + 8.0;
+        let width =
+            (viewport_width - COMPOSER_OUTER_PADDING * 2.0).clamp(220.0, WORKSPACE_MENU_WIDTH);
+        let desired_left =
+            COMPOSER_OUTER_PADDING + COMPOSER_CAPSULE_PADDING_X + 28.0 + 8.0 + 28.0 + 8.0;
         let left = desired_left
-            .min(viewport_width - OUTER_PADDING - width)
-            .max(OUTER_PADDING);
+            .min(viewport_width - COMPOSER_OUTER_PADDING - width)
+            .max(COMPOSER_OUTER_PADDING);
         let path_text = workspace.root.display().to_string();
         let path_text = if path_text.trim().is_empty() {
             "默认工作区".to_string()
@@ -8433,7 +8454,7 @@ impl MetisView {
             .id("workspace-menu")
             .absolute()
             .left(px(left))
-            .bottom(px(composer_height + 14.0 + 8.0))
+            .bottom(px(composer_popup_bottom(composer_height)))
             .w(px(width))
             .rounded(px(12.0))
             .bg(popup_bg())
@@ -8814,8 +8835,8 @@ impl MetisView {
         div()
             .id("model-switcher-menu")
             .absolute()
-            .right(px(OUTER_PADDING + 14.0))
-            .bottom(px(composer_height + 14.0 + 8.0))
+            .right(px(COMPOSER_OUTER_PADDING + COMPOSER_CAPSULE_PADDING_X))
+            .bottom(px(composer_popup_bottom(composer_height)))
             .w(px(MODEL_MENU_WIDTH))
             .rounded(px(12.0))
             .bg(popup_bg())
@@ -10003,7 +10024,7 @@ impl MetisView {
                 .flex()
                 .flex_col()
                 .w_full()
-                .px(px(OUTER_PADDING))
+                .px(px(COMPOSER_OUTER_PADDING))
                 .pb(px(6.0))
                 .child(row)
                 .into_any_element(),
@@ -10194,7 +10215,7 @@ impl MetisView {
                 .flex()
                 .flex_col()
                 .w_full()
-                .px(px(OUTER_PADDING))
+                .px(px(COMPOSER_OUTER_PADDING))
                 .pb(px(6.0))
                 .child(card)
                 .into_any_element(),
@@ -10304,7 +10325,7 @@ impl MetisView {
                 .flex()
                 .flex_col()
                 .w_full()
-                .px(px(OUTER_PADDING))
+                .px(px(COMPOSER_OUTER_PADDING))
                 .pb(px(6.0))
                 .child(row)
                 .into_any_element(),
@@ -10770,9 +10791,6 @@ impl Render for MetisView {
                 .flex()
                 .flex_col()
                 .bg(bg_top())
-                .rounded(px(theme::WINDOW_RADIUS))
-                .border_1()
-                .border_color(border())
                 .overflow_hidden()
                 .font_family(UI_FONT)
                 .text_color(text_primary())
@@ -10823,8 +10841,8 @@ impl Render for MetisView {
         let approval_bar = self.render_approval_bar(cx);
         let composer = self.render_composer(window, cx);
 
-        // Composer capsule height (top padding 12 + thumbnails + input + gap
-        // 8 + controls row 30 + bottom padding 10) for anchoring upward popups.
+        // Composer capsule height (top padding + input + gap + controls row +
+        // bottom padding, plus thumbnail strip) for anchoring upward popups.
         let thumb_count = self.strip_count();
         let thumbs_height = if thumb_count == 0 || self.editing_queue_id.is_some() {
             0.0
@@ -10838,7 +10856,7 @@ impl Render for MetisView {
             };
             rows as f32 * self.strip_item_height() + (rows.saturating_sub(1)) as f32 * 8.0 + 8.0
         };
-        let composer_height = input_height + 12.0 + 8.0 + 30.0 + 10.0 + thumbs_height;
+        let composer_height = composer_capsule_height(input_height, thumbs_height);
 
         let focus_handle = self.focus_handle.clone();
 
@@ -10851,9 +10869,6 @@ impl Render for MetisView {
             .flex()
             .flex_col()
             .bg(bg_top())
-            .rounded(px(theme::WINDOW_RADIUS))
-            .border_1()
-            .border_color(border())
             .overflow_hidden()
             .font_family(UI_FONT)
             .text_color(text_primary())
@@ -10898,6 +10913,31 @@ fn form_field_text_width(window_width: f32) -> Pixels {
     ((window_width - 48.0).clamp(280.0, 420.0) - 52.0)
         .max(120.0)
         .into()
+}
+
+/// Inner width available to the composer toolbar buttons row (capsule content
+/// width minus its 1px borders), floored for narrow layouts.
+fn composer_controls_available(viewport_width: f32) -> f32 {
+    (viewport_width - COMPOSER_OUTER_PADDING * 2.0 - COMPOSER_CAPSULE_PADDING_X * 2.0 - 2.0)
+        .max(220.0)
+}
+
+/// Capsule height (plus thumbnail strip block) used to anchor upward popups:
+/// input (at least `COMPOSER_INPUT_MIN_HEIGHT`) + top/bottom padding + gap +
+/// 30px toolbar row + thumbnail strip block.
+fn composer_capsule_height(input_height: f32, thumbs_height: f32) -> f32 {
+    input_height.max(COMPOSER_INPUT_MIN_HEIGHT)
+        + COMPOSER_CAPSULE_PADDING_TOP
+        + COMPOSER_CAPSULE_GAP
+        + 30.0
+        + COMPOSER_CAPSULE_PADDING_BOTTOM
+        + thumbs_height
+}
+
+/// Bottom offset (from window bottom edge) for upward popups anchored above
+/// the composer capsule/thumbnail strip.
+fn composer_popup_bottom(composer_height: f32) -> f32 {
+    composer_height + COMPOSER_BOTTOM_PADDING + 10.0
 }
 
 /// Width of the inline user prompt edit bubble, derived from viewport width so
@@ -11193,6 +11233,60 @@ fn messages_for_session(id: &str) -> Vec<DisplayMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_height_and_popup_anchor_follow_constants() {
+        let capsule_chrome = COMPOSER_CAPSULE_PADDING_TOP
+            + COMPOSER_CAPSULE_GAP
+            + 30.0
+            + COMPOSER_CAPSULE_PADDING_BOTTOM;
+        // Single-line 21px input grows to the 38px minimum capsule input height.
+        assert_eq!(
+            composer_capsule_height(input::INPUT_LINE_HEIGHT, 0.0),
+            COMPOSER_INPUT_MIN_HEIGHT + capsule_chrome
+        );
+        assert_eq!(
+            composer_capsule_height(10.0, 0.0),
+            COMPOSER_INPUT_MIN_HEIGHT + capsule_chrome
+        );
+        // Multi-line input beyond the minimum is preserved.
+        let multi = input::INPUT_LINE_HEIGHT * 3.0;
+        assert_eq!(composer_capsule_height(multi, 0.0), multi + capsule_chrome);
+        assert_eq!(
+            composer_capsule_height(input::INPUT_LINE_HEIGHT, 72.0)
+                - composer_capsule_height(input::INPUT_LINE_HEIGHT, 0.0),
+            72.0
+        );
+
+        // Popups sit cleanly above the capsule bottom margin with a positive
+        // gap above the composer block, and move upward with composer growth.
+        let base = composer_capsule_height(input::INPUT_LINE_HEIGHT, 0.0);
+        let anchor = composer_popup_bottom(base);
+        let clearance_above_block = anchor - (COMPOSER_BOTTOM_PADDING + base);
+        assert!(clearance_above_block > 0.0);
+        assert_eq!(composer_popup_bottom(base + 10.0) - anchor, 10.0);
+    }
+
+    #[test]
+    fn narrow_window_360_toolbar_budget_and_input_width_fit() {
+        let viewport = 360.0;
+        let available = composer_controls_available(viewport);
+        let capsule_inner =
+            viewport - COMPOSER_OUTER_PADDING * 2.0 - COMPOSER_CAPSULE_PADDING_X * 2.0 - 2.0;
+        assert!((available - capsule_inner).abs() < f32::EPSILON);
+
+        let controls_gap = if viewport < 400.0 { 5.0 } else { 8.0 };
+        let controls_fixed = 28.0 + 28.0 + 30.0 + 5.0 * controls_gap;
+        let controls_flexible = (available - controls_fixed).max(120.0);
+        let workspace_chip_max = (controls_flexible * 0.52).clamp(92.0, 168.0);
+        let model_chip_max =
+            (controls_flexible - workspace_chip_max).clamp(64.0, MODEL_CHIP_MAX_WIDTH);
+        assert!(controls_fixed + workspace_chip_max + model_chip_max <= available + 0.01);
+        assert_eq!(
+            f32::from(input_text_width(viewport.into())),
+            viewport - (COMPOSER_OUTER_PADDING + COMPOSER_CAPSULE_PADDING_X) * 2.0
+        );
+    }
 
     #[test]
     fn resume_rows_follow_reordering_removal_and_replacement() {

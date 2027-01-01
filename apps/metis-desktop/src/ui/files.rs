@@ -338,9 +338,9 @@ impl MetisView {
     pub(super) fn render_mentions(&self, height: f32, cx: &mut Context<Self>) -> AnyElement {
         let mut panel = div()
             .absolute()
-            .left(px(OUTER_PADDING))
-            .right(px(OUTER_PADDING))
-            .bottom(px(height + 22.))
+            .left(px(COMPOSER_OUTER_PADDING))
+            .right(px(COMPOSER_OUTER_PADDING))
+            .bottom(px(composer_popup_bottom(height)))
             .p(px(6.))
             .rounded(px(10.))
             .occlude()

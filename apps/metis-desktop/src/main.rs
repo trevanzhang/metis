@@ -166,7 +166,7 @@ fn main() {
                 .map(|hwnd| hwnd.0 as isize)
                 .unwrap_or(0);
             view.set_hwnd(raw_hwnd);
-            prepare_hidden_window(raw_hwnd);
+            prepare_hidden_window(raw_hwnd, theme::active_theme().is_dark());
             view.install(window, cx);
             window.on_window_should_close(cx, move |_window, cx| {
                 // Native window close / Alt+F4 only hides to the tray; real quit

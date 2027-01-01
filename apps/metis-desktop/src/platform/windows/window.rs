@@ -101,7 +101,11 @@ pub fn is_external_url_allowed(url: &str) -> bool {
 #[cfg(target_os = "windows")]
 mod win32 {
     use super::*;
-    use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, CloseHandle, FILETIME, HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows::Win32::System::Threading::{
@@ -392,13 +396,54 @@ mod win32 {
         }
     }
 
+    /// Apply native DWM chrome matching the resolved Metis theme: keep the
+    /// native rounded corner mask and immersive frame mode in sync so GPUI's
+    /// square client canvas fills 100% of the rounded window with no corner
+    /// wedges or double borders. Failures on older Windows are ignored.
+    pub fn apply_dwm_window_chrome(hwnd: HWND, is_dark: bool) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const core::ffi::c_void,
+                core::mem::size_of_val(&corner) as u32,
+            );
+            // Win32 BOOL is a 4-byte int; windows 0.61 does not re-export it here.
+            let dark: i32 = if is_dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const _ as *const core::ffi::c_void,
+                core::mem::size_of_val(&dark) as u32,
+            );
+            // COLORREF is 0x00BBGGRR: subtle neutral frame borders matched to
+            // Obsidian (dark) and Ceramic (light) G5 borders.
+            let border_color = if is_dark {
+                COLORREF(0x0036_2F2B)
+            } else {
+                COLORREF(0x00DEDAD8)
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_color as *const _ as *const core::ffi::c_void,
+                core::mem::size_of_val(&border_color) as u32,
+            );
+        }
+    }
+
     /// One-shot setup for a freshly created hidden GPUI window given its raw
     /// HWND address.
-    pub fn prepare_hidden_window(raw_hwnd: isize) {
+    pub fn prepare_hidden_window(raw_hwnd: isize, is_dark: bool) {
         if raw_hwnd != 0 {
             let hwnd = hwnd_from_raw(raw_hwnd);
             configure_floating_window(hwnd);
             apply_window_icon(hwnd);
+            apply_dwm_window_chrome(hwnd, is_dark);
         }
     }
 
@@ -643,10 +688,10 @@ mod win32 {
 
 #[cfg(target_os = "windows")]
 pub use win32::{
-    apply_dip_rect, capture_foreground_target, configure_floating_window, current_monitor,
-    ensure_window_visible, foreground_monitor, get_window_rect_px, hide_window, hwnd_from_raw,
-    hwnd_from_window, is_window_visible, open_external_url, open_local_path, own_process_id,
-    place_show_focus, prepare_hidden_window, process_loading_ms, resolve_show_rect,
+    apply_dip_rect, apply_dwm_window_chrome, capture_foreground_target, configure_floating_window,
+    current_monitor, ensure_window_visible, foreground_monitor, get_window_rect_px, hide_window,
+    hwnd_from_raw, hwnd_from_window, is_window_visible, open_external_url, open_local_path,
+    own_process_id, place_show_focus, prepare_hidden_window, process_loading_ms, resolve_show_rect,
     restore_foreground, should_hide_now, show_and_focus, snapshot_placement,
 };
 

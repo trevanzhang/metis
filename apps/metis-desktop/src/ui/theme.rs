@@ -23,6 +23,14 @@ pub const WINDOW_RADIUS: f32 = 14.0;
 
 pub const TOP_BAR_HEIGHT: f32 = 46.0;
 pub const OUTER_PADDING: f32 = 20.0;
+/// Composer sits wider and lower than the message stream (single source of truth).
+pub const COMPOSER_OUTER_PADDING: f32 = 10.0;
+pub const COMPOSER_BOTTOM_PADDING: f32 = 10.0;
+pub const COMPOSER_CAPSULE_PADDING_X: f32 = 14.0;
+pub const COMPOSER_CAPSULE_PADDING_TOP: f32 = 12.0;
+pub const COMPOSER_CAPSULE_PADDING_BOTTOM: f32 = 10.0;
+pub const COMPOSER_CAPSULE_GAP: f32 = 10.0;
+pub const COMPOSER_INPUT_MIN_HEIGHT: f32 = 38.0;
 pub const INPUT_MAX_LINES: usize = 6;
 
 pub const UI_FONT: &str = "Microsoft YaHei UI";

@@ -18,16 +18,17 @@ use super::MetisView;
 use super::fields::{FieldId, display_byte_for_content, display_text};
 use super::text_layout::{MultiLineLayout, clamp_to_char_boundary, layout_text};
 use super::theme::{
-    INPUT_MAX_LINES, OUTER_PADDING, accent, accent_soft, selection_bg, text_placeholder,
-    text_primary, text_secondary, ui_font,
+    COMPOSER_CAPSULE_PADDING_X, COMPOSER_OUTER_PADDING, INPUT_MAX_LINES, accent, accent_soft,
+    selection_bg, text_placeholder, text_primary, text_secondary, ui_font,
 };
 use crate::state::ImeCommitGuard;
 
 pub const INPUT_FONT_SIZE: f32 = 14.0;
 pub const INPUT_LINE_HEIGHT: f32 = 21.0;
 /// Fixed horizontal budget (DIP) outside the full-width input row inside the
-/// two-row capsule: outer margins 2*20 + capsule horizontal padding 2*14.
-pub const INPUT_HORIZONTAL_BUDGET: f32 = OUTER_PADDING * 2.0 + 28.0;
+/// two-row capsule: outer margins 2*10 + capsule horizontal padding 2*14.
+pub const INPUT_HORIZONTAL_BUDGET: f32 =
+    COMPOSER_OUTER_PADDING * 2.0 + COMPOSER_CAPSULE_PADDING_X * 2.0;
 
 /// An atomic inline reference such as `#图片1`. Caret movement, selection,
 /// replacement, backspace/delete all treat its byte range as one unit, and
@@ -885,6 +886,15 @@ pub fn byte_offset_for_mouse(
         position.x - bounds.left(),
         position.y - bounds.top() + px(f32::from(scroll_offset)),
     );
+    // `input_wrap` can be taller than the laid-out text (min_h 38px vs a single
+    // 21px line). Clicks in that lower blank band belong to the last line's end
+    // rather than feeding an out-of-line `y` into GPUI, which returns index 0
+    // for unwrapped lines.
+    if let Some(last) = layout.layout.entries.last()
+        && local.y >= last.top + last.height
+    {
+        return clamp_to_char_boundary(content, last.end.min(content.len()));
+    }
     let byte = layout.layout.byte_for_point(local);
     clamp_to_char_boundary(content, byte)
 }
@@ -944,7 +954,9 @@ mod tests {
     fn composer_metrics_follow_g5_scale_and_outer_padding() {
         assert_eq!(INPUT_FONT_SIZE, 14.0);
         assert_eq!(INPUT_LINE_HEIGHT, 21.0);
-        assert_eq!(INPUT_HORIZONTAL_BUDGET, 68.0);
+        assert_eq!(COMPOSER_OUTER_PADDING, 10.0);
+        assert_eq!(COMPOSER_CAPSULE_PADDING_X, 14.0);
+        assert_eq!(INPUT_HORIZONTAL_BUDGET, 48.0);
         assert_eq!(
             f32::from(input_text_width(px(480.0))),
             480.0 - INPUT_HORIZONTAL_BUDGET
@@ -966,6 +978,52 @@ mod tests {
             byte_offset_for_mouse("abc", &layout, None, px(0.0), point(px(10.0), px(10.0))),
             3
         );
+    }
+
+    #[test]
+    fn clicks_in_lower_blank_band_below_single_line_map_to_text_end() {
+        use super::super::text_layout::LineEntry;
+
+        let text = "你好世界";
+        let row = LineEntry {
+            start: 0,
+            end: text.len(),
+            line: gpui::WrappedLine::default(),
+            top: px(0.0),
+            height: px(INPUT_LINE_HEIGHT),
+            joins: Vec::new(),
+        };
+        let layout = InputLayout {
+            layout: MultiLineLayout {
+                entries: vec![row],
+                height: px(INPUT_LINE_HEIGHT),
+                width: px(120.0),
+                line_height: px(INPUT_LINE_HEIGHT),
+                text_len: text.len(),
+                text: text.into(),
+            },
+            is_placeholder: false,
+            visible_height: px(INPUT_LINE_HEIGHT),
+            text_width: px(432.0),
+            masked: false,
+        };
+        // `input_wrap` is 38px tall while text and InputElement are 21px tall.
+        let wrap_bounds = Bounds::new(point(px(100.0), px(500.0)), size(px(432.0), px(38.0)));
+        for y in [21.0, 24.0, 30.0, 37.5] {
+            for x in [0.0, 30.0, 200.0] {
+                assert_eq!(
+                    byte_offset_for_mouse(
+                        text,
+                        &layout,
+                        Some(wrap_bounds),
+                        px(0.0),
+                        point(px(100.0 + x), px(500.0 + y)),
+                    ),
+                    text.len(),
+                    "click at ({x}, {y}) in lower blank band must land at text end"
+                );
+            }
+        }
     }
 
     fn token(id: &str, label: &str, range: Range<usize>) -> AtomicToken {

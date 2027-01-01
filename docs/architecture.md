@@ -37,6 +37,8 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 - 草稿和滚动位置按会话合并，停止输入约 40 ms 后写盘。发送、切换等命令记录入队时的写入序号，只处理该序号之前及当时的更新。隐藏时请求保存，退出时限时等待队列排空。
 - `/resume` 由独立消费者读取最新查询，界面按请求编号、查询词和会话版本接收结果。历史摘要变化时使缓存失效。摘要复用搜索返回的最新运行状态，每批最多查询 500 个会话的草稿标志。
 - 每个 `TextDelta` 照常经过协调器并转发给界面。正文和运行进度约每 90 ms 保存，审批、工具、取消和终态等非文本转换立即尝试保存。硬崩溃时可能丢失尚未写盘的增量，定时周期不构成落盘时限保证。
+- 工作区切换命令（`SetWorkspace` / `PickWorkspaceFolder`）与草稿写入共用同一有序桥接队列：先冲刷该序号之前的草稿，再在后台执行目录校验、会话切换与持久化；文件夹选择器在独立 STA 线程调用 Windows `IFileOpenDialog`（`FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM`），结果通过 `UiEvent::WorkspacePick` 按请求编号回传，不阻塞 GPUI 主线程。
+- SQLite schema v3 为 `sessions` 增加可空列 `workspace_root`（旧库升级后为 `NULL`，语义等同内置默认工作区 `<home>/workspace`）；`SessionInfo.workspace_root` 带 serde 默认值以兼容旧数据。`SessionCoordinator::set_session_workspace` 与 `Store::update_session_workspace` 原子更新内存与持久化状态，历史摘要与 FTS 检索结果一并携带工作区根目录。
 - 主编辑框粘贴时 UI 线程只记录 Windows 剪贴板序号（`GetClipboardSequenceNumber`）并写入稳定插入锚点，后台线程按序号二次校验后读取快照；每个剪贴板全局格式在 `GlobalLock`/复制前先按 `GlobalSize` 限量（图片 10 MB、HTML 16 MB、文本 4 MB），避免在主线程无上限复制。连续粘贴按粘贴顺序而非解码完成顺序结算，锚点被编辑删除或会话切换时取消对应待处理项。带图片的提交通过 `SessionCoordinator::submit_message_immediate` 在同一把锁内原子决定立即启动或拒绝（绝不进入无法保存附件的队列）。视觉能力优先取配置中的显式 `image_input`，否则尝试未知兼容服务；仅在 HTTP 400/415/422 且响应明确指出图片/视觉输入被拒绝时写入 `app_state` 记住该服务商+模型+端点的拒绝，关闭 yoagent `image_input` 使后续文字追问用文字说明代替历史图片。
 
 离线验证可运行 `cargo run --release --locked -p metis-desktop --example p0_perf`。测试使用回环模型、临时数据库和内存凭据。设置 `METIS_SHARED_SKILLS_DIR=none` 可隔离机器上的共享技能。
@@ -58,12 +60,13 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 - **公共技能目录**（`~/.agents/skills/`，可由 `METIS_SHARED_SKILLS_DIR` 覆盖或设为 `none` 禁用）：自动扫描并与 `~/.metis/skills/` 合并去重，同名时 `~/.metis/skills/` 优先生效。
 - **运行态目录**（Windows `%LOCALAPPDATA%\metis\`，隔离模式 `<METIS_HOME>/data`，可由 `METIS_DATA_DIR` 覆盖）：存放 `metis.db`、`memory-history.json` 与日志。
 - **凭据存储**：API Key 与 MCP Token 仅保存在 Windows Credential Manager，配置文件只存引用名（`credential_ref`）。
+- **逐会话工作区**：每个会话可持久化自定义工作区根目录（`workspace_root`），默认与旧会话均为 `<home>/workspace`。`AppPaths::validate_workspace_root` 在 canonicalize 后拒绝缺失/文件/相对路径、磁盘根目录、`home_dir`（含配置、技能、记忆）、`data_dir`、共享技能目录及其祖先目录，并拒绝解析后指向受保护位置的符号链接以及被重定向到受保护位置的默认工作区；`Backend` 在会话启动/派发/重试/重生成与队列恢复前重新校验，缺失或失联根目录返回显式「工作区不可用」错误而非回退默认根目录，活动运行与排队任务固定使用启动时捕获的根目录快照（`workspace_dir` 设为校验后的实际根目录）。
 
 ### 3.2 工具访问权限矩阵
 
 | 目标路径 / 操作 | `read_file` | `write_file` / `edit_file`（限制访问） | `write_file` / `edit_file`（完全访问） | `shell` |
 | --- | --- | --- | --- | --- |
-| `workspace/**` | 自动放行 | 自动放行 | 自动放行 | 只读及工作区内操作放行；系统变更/越界写入审批 |
+| 会话工作区 `workspace/**`（默认或已校验自定义根） | 自动放行 | 自动放行 | 自动放行 | 只读及工作区内操作放行；系统变更/越界写入审批 |
 | `MEMORY.md` & `memory/**` | 自动放行 | 自动放行（强制脱敏 + 防误删 + 自动审计） | 自动放行（强制脱敏 + 防误删 + 自动审计） | 放行只读检查；保护字面量拦截 `config.toml`/`memory-history.json` |
 | `~/.metis/skills/**` & `~/.agents/skills/**`（含符号链接） | 自动放行 | 触发审批（防提示词注入篡改技能） | 自动放行 | 放行读取与查看；变更/执行受限命令按规则审批 |
 | `SOUL.md` | 自动放行 | 触发审批（防静默篡改人设） | 自动放行 | 同上 |
@@ -86,7 +89,8 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 - **双主题 Token（`ui/theme.rs` + `ui/appearance.rs`）**：通过 `ResolvedTheme::{Obsidian, Ceramic}` 驱动全局 `ThemePalette`，支持 `System / Ceramic / Obsidian` 持久化偏好与 `METIS_THEME` 环境变量覆盖。
 - **矢量图标契约（`ui/icons.rs`）**：统一使用 `UiIcon` 枚举和 GPUI `PathBuilder` 渲染 1.5px 描边/填充矢量路径，消除系统字体缺字与 DPI 模糊问题。
 - **GFM Markdown 与 CJK 排版（`markdown.rs` + `ui/markdown_view.rs` + `ui/text_layout.rs`）**：使用 `pulldown-cmark 0.13` 解析完整 GFM；`text_layout.rs` 绕过 GPUI 默认 `LineWrapper`，自行度量字形宽度并执行中英文避头尾断行，保持字节偏移、点击定位与多块选区严格对齐。
-- **Win32 平台层（`platform/windows/*`）**：封装多屏 DPI 位置恢复、全局热键、命名管道单实例、系统托盘、`ShellExecuteW` 本地路径/安全 URL 打开，以及窗口 `WS_EX_APPWINDOW & !WS_EX_TOOLWINDOW` 样式与双尺寸图标资源绑定。
+- **Win32 平台层（`platform/windows/*`）**：封装多屏 DPI 位置恢复、全局热键、命名管道单实例、系统托盘、`ShellExecuteW` 本地路径/安全 URL 打开、后台 STA 文件夹选择器，以及窗口 `WS_EX_APPWINDOW & !WS_EX_TOOLWINDOW` 样式与双尺寸图标资源绑定。
+- **输入框工具栏与工作区菜单（`ui/mod.rs` + `state.rs`）**：左侧控件顺序固定为加号、仅图标访问模式盾牌（`Shield` / `ShieldCheck` 与 `ThemePalette` 受限/完全色板）、文件夹图标与工作区名称；工作区与模型标签按可用宽度预算截断，`ToolbarFocusState` 管理 `Tab`/`Shift + Tab` 与方向键 roving focus；工作区菜单在输入框上方渲染，展示折行完整路径、选择文件夹与恢复默认（默认时禁用），支持 `↑`/`↓`/`Enter`/`Space`/`Esc`，不可用时切换为警告色与「重新选择文件夹」动作；`Esc` 优先级保持输入法组字 -> 命令菜单 -> 输入框弹出菜单 -> 临时卡片 -> 隐藏窗口。
 
 ## 5. 架构决策记录（ADR）
 

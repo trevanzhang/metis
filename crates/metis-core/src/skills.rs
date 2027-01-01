@@ -180,6 +180,26 @@ impl SkillCatalog {
         self.skills.iter().filter(|skill| !skill.hidden).collect()
     }
 
+    /// Return a cloned catalog excluding skills whose names appear in `disabled`
+    /// (trimmed, case-insensitive). Preserves `roots` and remaining skill order.
+    pub fn excluding_disabled(&self, disabled: &[String]) -> Self {
+        let disabled_keys: HashSet<String> = disabled
+            .iter()
+            .map(|entry| entry.trim().to_lowercase())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        let skills = self
+            .skills
+            .iter()
+            .filter(|skill| !disabled_keys.contains(&skill.name.trim().to_lowercase()))
+            .cloned()
+            .collect();
+        Self {
+            skills,
+            roots: self.roots.clone(),
+        }
+    }
+
     /// Look up a skill by name, case-insensitively. Hidden skills are
     /// included.
     pub fn find_by_name(&self, name: &str) -> Option<&SkillEntry> {
@@ -959,6 +979,52 @@ mod tests {
             dir: base.join("missing"),
         }]);
         assert!(empty_catalog.format_prompt_section(1000).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn excluding_disabled_filters_case_insensitively_and_updates_prompt() {
+        let base = temp_root();
+        let root = base.join("skills");
+        write_skill(
+            &root,
+            "one",
+            "SKILL.md",
+            "---\nname: Alpha\ndescription: keep or disable\n---\n",
+        );
+        write_skill(
+            &root,
+            "two",
+            "SKILL.md",
+            "---\nname: beta\ndescription: second skill\n---\n",
+        );
+
+        let catalog = SkillCatalog::discover(&[SkillRoot {
+            source: SkillSource::MetisHome,
+            dir: root,
+        }]);
+        let unchanged = catalog.excluding_disabled(&[]);
+        assert_eq!(unchanged, catalog);
+        assert_eq!(unchanged.roots, catalog.roots);
+
+        let disabled = vec!["  aLpHa ".to_string(), "   ".to_string()];
+        let filtered = catalog.excluding_disabled(&disabled);
+        assert_eq!(filtered.roots, catalog.roots);
+        assert_eq!(
+            filtered
+                .skills
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["beta"]
+        );
+
+        let section = filtered.format_prompt_section(6000).unwrap();
+        assert!(section.contains("- beta (metis):"));
+        assert!(!section.contains("- Alpha (metis):"));
+
+        let all_disabled = catalog.excluding_disabled(&["alpha".into(), "BETA".into()]);
+        assert!(all_disabled.format_prompt_section(6000).is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

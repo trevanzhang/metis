@@ -665,6 +665,13 @@ pub struct SkillMenuItem {
     pub description: String,
     pub source: SkillSourceKind,
     pub skill_file: String,
+    pub skill_dir: String,
+    pub enabled: bool,
+    pub version: Option<String>,
+    pub allowed_tools: Option<String>,
+    pub has_references: bool,
+    pub has_templates: bool,
+    pub has_scripts: bool,
 }
 
 /// One long-term memory fact parsed from `MEMORY.md`.
@@ -699,6 +706,10 @@ pub struct MemorySkillsSnapshot {
     pub memory_path: String,
     pub memory_dir: String,
     pub history: Vec<MemoryHistoryItem>,
+    pub journal_files: Vec<String>,
+    pub memory_journal_dir: String,
+    pub soul_content: Option<String>,
+    pub soul_line_count: usize,
 }
 
 /// One selectable model entry shown in `/model` and the composer switcher.
@@ -809,7 +820,7 @@ pub fn slash_menu_entries_with_models(
     }
     let home_skills: Vec<&SkillMenuItem> = skills
         .iter()
-        .filter(|skill| skill.source == SkillSourceKind::MetisHome)
+        .filter(|skill| skill.source == SkillSourceKind::MetisHome && skill.enabled)
         .collect();
     let trimmed = input.trim();
     if trimmed == "/" {
@@ -945,7 +956,7 @@ fn public_skills_browser_entries(input: &str, skills: &[SkillMenuItem]) -> Vec<S
         .to_lowercase();
     let public: Vec<&SkillMenuItem> = skills
         .iter()
-        .filter(|skill| skill.source != SkillSourceKind::MetisHome)
+        .filter(|skill| skill.source != SkillSourceKind::MetisHome && skill.enabled)
         .collect();
     let mut entries: Vec<SlashMenuEntry> = Vec::new();
     if query.is_empty() {
@@ -1016,7 +1027,7 @@ pub fn parse_skill_invocation<'a>(
     }
     let skill = skills
         .iter()
-        .find(|skill| skill.name.to_lowercase() == lower)?;
+        .find(|skill| skill.enabled && skill.name.to_lowercase() == lower)?;
     Some((skill, rest.trim()))
 }
 
@@ -2269,18 +2280,39 @@ mod tests {
                 description: "Extract tables from PDF files".into(),
                 source: SkillSourceKind::MetisHome,
                 skill_file: "/home/.metis/skills/pdf-tools/SKILL.md".into(),
+                skill_dir: String::new(),
+                enabled: true,
+                version: None,
+                allowed_tools: None,
+                has_references: false,
+                has_templates: false,
+                has_scripts: false,
             },
             SkillMenuItem {
                 name: "docx".into(),
                 description: "Create and convert PDF or Word documents".into(),
                 source: SkillSourceKind::SharedAgents,
                 skill_file: "/home/.agents/skills/docx/SKILL.md".into(),
+                skill_dir: String::new(),
+                enabled: true,
+                version: None,
+                allowed_tools: None,
+                has_references: false,
+                has_templates: false,
+                has_scripts: false,
             },
             SkillMenuItem {
                 name: "resume-helper".into(),
                 description: "Polish a resume".into(),
                 source: SkillSourceKind::Custom,
                 skill_file: "/tmp/skills/resume-helper/SKILL.md".into(),
+                skill_dir: String::new(),
+                enabled: true,
+                version: None,
+                allowed_tools: None,
+                has_references: false,
+                has_templates: false,
+                has_scripts: false,
             },
         ]
     }
@@ -2461,12 +2493,26 @@ mod tests {
                 description: "contains PDF converter".into(),
                 source: SkillSourceKind::MetisHome,
                 skill_file: "/home/.metis/skills/alpha/SKILL.md".into(),
+                skill_dir: String::new(),
+                enabled: true,
+                version: None,
+                allowed_tools: None,
+                has_references: false,
+                has_templates: false,
+                has_scripts: false,
             },
             SkillMenuItem {
                 name: "pdf-tools".into(),
                 description: "name prefix".into(),
                 source: SkillSourceKind::MetisHome,
                 skill_file: "/home/.metis/skills/pdf-tools/SKILL.md".into(),
+                skill_dir: String::new(),
+                enabled: true,
+                version: None,
+                allowed_tools: None,
+                has_references: false,
+                has_templates: false,
+                has_scripts: false,
             },
         ];
 
@@ -2530,18 +2576,39 @@ mod tests {
                 description: "handles PDF export".into(),
                 source: SkillSourceKind::SharedAgents,
                 skill_file: "/home/.agents/skills/other/SKILL.md".into(),
+                skill_dir: String::new(),
+                enabled: true,
+                version: None,
+                allowed_tools: None,
+                has_references: false,
+                has_templates: false,
+                has_scripts: false,
             },
             SkillMenuItem {
                 name: "my-pdf".into(),
                 description: "substring match".into(),
                 source: SkillSourceKind::SharedAgents,
                 skill_file: "/home/.agents/skills/my-pdf/SKILL.md".into(),
+                skill_dir: String::new(),
+                enabled: true,
+                version: None,
+                allowed_tools: None,
+                has_references: false,
+                has_templates: false,
+                has_scripts: false,
             },
             SkillMenuItem {
                 name: "pdf-tools".into(),
                 description: "prefix match".into(),
                 source: SkillSourceKind::SharedAgents,
                 skill_file: "/home/.agents/skills/pdf-tools/SKILL.md".into(),
+                skill_dir: String::new(),
+                enabled: true,
+                version: None,
+                allowed_tools: None,
+                has_references: false,
+                has_templates: false,
+                has_scripts: false,
             },
         ];
 
@@ -2562,6 +2629,13 @@ mod tests {
             description: "Polish a resume (Metis home)".into(),
             source: SkillSourceKind::MetisHome,
             skill_file: "/home/.metis/skills/resume-helper/SKILL.md".into(),
+            skill_dir: String::new(),
+            enabled: true,
+            version: None,
+            allowed_tools: None,
+            has_references: false,
+            has_templates: false,
+            has_scripts: false,
         });
 
         let all = slash_menu_entries("/resume", &sessions, &skills);
@@ -2625,12 +2699,26 @@ mod tests {
                 description: "fake memory skill".into(),
                 source: SkillSourceKind::Custom,
                 skill_file: "/tmp/memory/SKILL.md".into(),
+                skill_dir: String::new(),
+                enabled: true,
+                version: None,
+                allowed_tools: None,
+                has_references: false,
+                has_templates: false,
+                has_scripts: false,
             },
             SkillMenuItem {
                 name: "pdf-tools".into(),
                 description: "Extract tables from PDF files".into(),
                 source: SkillSourceKind::MetisHome,
                 skill_file: "/home/.metis/skills/pdf-tools/SKILL.md".into(),
+                skill_dir: String::new(),
+                enabled: true,
+                version: None,
+                allowed_tools: None,
+                has_references: false,
+                has_templates: false,
+                has_scripts: false,
             },
         ];
 
@@ -2684,5 +2772,53 @@ mod tests {
         assert_eq!(cjk.chars().count(), 4);
         assert_eq!(truncate_single_line("记忆与技能", 1), "…");
         assert_eq!(truncate_single_line("abc def", 0), "…");
+    }
+
+    #[test]
+    fn disabled_skills_are_hidden_from_menus_and_invocation() {
+        let sessions: Vec<ResumeSession> = Vec::new();
+        let mut skills = sample_skills();
+        skills[0].enabled = false;
+        skills[1].enabled = false;
+
+        let bare = slash_menu_entries("/", &sessions, &skills);
+        assert!(bare.iter().any(|entry| matches!(
+            entry,
+            SlashMenuEntry::Command(spec) if spec.name == "/skills"
+        )));
+        assert!(
+            !bare
+                .iter()
+                .any(|entry| matches!(entry, SlashMenuEntry::Skill(_)))
+        );
+        assert!(slash_menu_entries("/pdf", &sessions, &skills).is_empty());
+
+        let shared = slash_menu_entries("/skills ", &sessions, &skills);
+        assert!(!shared.iter().any(|entry| matches!(
+            entry,
+            SlashMenuEntry::Skill(skill) if skill.name == "docx"
+        )));
+        assert!(
+            shared
+                .iter()
+                .any(|entry| matches!(entry, SlashMenuEntry::OpenSkillsSettings))
+        );
+        assert!(
+            slash_menu_entries("/skills docx", &sessions, &skills)
+                .iter()
+                .all(|entry| !matches!(
+                    entry,
+                    SlashMenuEntry::Skill(skill) if skill.name == "docx"
+                ))
+        );
+
+        assert!(parse_skill_invocation("/pdf-tools extract", &skills).is_none());
+        assert!(parse_skill_invocation("/PDF-TOOLS extract", &skills).is_none());
+        assert!(parse_skill_invocation("/docx merge", &skills).is_none());
+
+        skills[0].enabled = true;
+        skills[1].enabled = true;
+        assert!(parse_skill_invocation("/pdf-tools extract", &skills).is_some());
+        assert!(parse_skill_invocation("/docx merge", &skills).is_some());
     }
 }

@@ -2295,6 +2295,9 @@ impl MetisView {
                     self.settings_error = Some(error);
                 }
             },
+            UiEvent::SkillToggle { result, .. } => {
+                self.apply_memory_action_result(result, cx);
+            }
             UiEvent::TranslationStart {
                 request_id: _,
                 source,

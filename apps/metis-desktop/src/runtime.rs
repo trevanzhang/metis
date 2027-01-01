@@ -188,6 +188,10 @@ pub enum UiCommand {
         path: String,
     },
     RefreshMemorySkills,
+    SetSkillEnabled {
+        name: String,
+        enabled: bool,
+    },
     SaveSettings {
         settings: DesktopSettings,
     },
@@ -284,6 +288,11 @@ pub enum UiEvent {
     },
     Memory {
         action: MemoryActionKind,
+        result: Result<String, String>,
+    },
+    SkillToggle {
+        name: String,
+        enabled: bool,
         result: Result<String, String>,
     },
     TranslationStart {
@@ -1122,6 +1131,10 @@ impl RuntimeBridge {
         self.enqueue(UiCommand::RefreshMemorySkills)
     }
 
+    pub fn set_skill_enabled(&self, name: String, enabled: bool) -> Result<(), String> {
+        self.enqueue(UiCommand::SetSkillEnabled { name, enabled })
+    }
+
     /// Queue the newest `/resume` query. The search worker keeps only the
     /// latest request, coalesces rapid edits and drops superseded results.
     pub fn request_session_search(&self, request_id: u64, query: String) -> bool {
@@ -1837,6 +1850,20 @@ async fn handle_command(
                 event_tx,
                 UiEvent::Memory {
                     action: MemoryActionKind::Refresh,
+                    result,
+                },
+            );
+        }
+        UiCommand::SetSkillEnabled { name, enabled } => {
+            let backend = backend.clone();
+            let task_name = name.clone();
+            let result =
+                flatten(blocking(move || backend.set_skill_enabled(task_name, enabled)).await);
+            send_ui(
+                event_tx,
+                UiEvent::SkillToggle {
+                    name,
+                    enabled,
                     result,
                 },
             );

@@ -195,6 +195,11 @@ pub struct AppConfig {
     /// config files, which deserialize as `Restricted`.
     #[serde(default)]
     pub access_mode: AccessMode,
+    /// Case-insensitive names of skills disabled by the user. Discovered skills
+    /// are enabled by default; disabled skills are excluded from the prompt and
+    /// slash menus.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_skills: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -207,6 +212,7 @@ impl Default for AppConfig {
             hotkey: HotkeyConfig::default(),
             mcp_servers: Vec::new(),
             access_mode: AccessMode::default(),
+            disabled_skills: Vec::new(),
         }
     }
 }
@@ -332,7 +338,33 @@ impl AppConfig {
                 }
             }
         }
+
+        let mut seen_disabled_skills = std::collections::HashSet::new();
+        for skill in &self.disabled_skills {
+            let trimmed = skill.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::Validation(
+                    "disabled_skills must not contain empty entries".into(),
+                ));
+            }
+            if !seen_disabled_skills.insert(trimmed.to_lowercase()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate disabled skill entry: {trimmed}"
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Whether `name` appears in `disabled_skills` (trimmed, case-insensitive).
+    pub fn is_skill_disabled(&self, name: &str) -> bool {
+        let needle = name.trim().to_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        self.disabled_skills
+            .iter()
+            .any(|entry| entry.trim().to_lowercase() == needle)
     }
 
     /// Effective provider list: returns `model_providers` when present, or
@@ -965,5 +997,70 @@ image_input = false
             bad_active.validate(),
             Err(ConfigError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn legacy_config_without_disabled_skills_parses_empty() {
+        let legacy = r#"
+schema_version = 1
+
+[model]
+endpoint = "https://example.invalid/v1"
+model_name = "example-model"
+
+[hotkey]
+primary = "Alt+Shift+X"
+"#;
+        let parsed: AppConfig = toml::from_str(legacy).unwrap();
+        assert!(parsed.disabled_skills.is_empty());
+        parsed.validate().unwrap();
+    }
+
+    #[test]
+    fn disabled_skills_serialization_skips_empty_and_round_trips_entries() {
+        let empty = toml::to_string_pretty(&AppConfig::default()).unwrap();
+        assert!(!empty.contains("disabled_skills"));
+
+        let config = AppConfig {
+            disabled_skills: vec!["PDF-Tools".to_string(), "docx".to_string()],
+            ..AppConfig::default()
+        };
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        assert!(serialized.contains("disabled_skills"));
+        let parsed: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed, config);
+        parsed.validate().unwrap();
+    }
+
+    #[test]
+    fn is_skill_disabled_trims_and_matches_case_insensitively() {
+        let mut config = AppConfig {
+            disabled_skills: vec!["PDF-Tools".to_string()],
+            ..AppConfig::default()
+        };
+        assert!(config.is_skill_disabled("pdf-tools"));
+        assert!(config.is_skill_disabled("  PDF-TOOLS  "));
+        assert!(!config.is_skill_disabled("pdf-tools-extra"));
+        assert!(!config.is_skill_disabled("   "));
+        assert!(!config.is_skill_disabled(""));
+
+        config.disabled_skills = vec!["  DocX ".to_string()];
+        assert!(config.is_skill_disabled("docx"));
+    }
+
+    #[test]
+    fn validate_rejects_blank_and_duplicate_disabled_skills() {
+        for bad in [
+            vec!["".to_string()],
+            vec!["   ".to_string()],
+            vec!["pdf".to_string(), " PDF ".to_string()],
+            vec!["PDF".to_string(), "pdf".to_string()],
+        ] {
+            let config = AppConfig {
+                disabled_skills: bad,
+                ..AppConfig::default()
+            };
+            assert!(matches!(config.validate(), Err(ConfigError::Validation(_))));
+        }
     }
 }

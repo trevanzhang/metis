@@ -573,6 +573,13 @@ mod tests {
             description: String::new(),
             source,
             skill_file: format!("/skills/{name}/SKILL.md"),
+            skill_dir: format!("/skills/{name}"),
+            enabled: true,
+            version: None,
+            allowed_tools: None,
+            has_references: false,
+            has_templates: false,
+            has_scripts: false,
         }
     }
 

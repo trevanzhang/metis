@@ -126,7 +126,15 @@ fn workspace_unavailable_message(root: &Path) -> String {
     )
 }
 
-fn skill_item_from_entry(skill: &SkillEntry) -> SkillMenuItem {
+fn skill_name_is_disabled(disabled_skills: &[String], name: &str) -> bool {
+    let needle = name.trim().to_lowercase();
+    !needle.is_empty()
+        && disabled_skills
+            .iter()
+            .any(|entry| entry.trim().to_lowercase() == needle)
+}
+
+fn skill_item_from_entry(skill: &SkillEntry, disabled_skills: &[String]) -> SkillMenuItem {
     let source = match &skill.source {
         SkillSource::MetisHome => SkillSourceKind::MetisHome,
         SkillSource::SharedAgents => SkillSourceKind::SharedAgents,
@@ -137,6 +145,13 @@ fn skill_item_from_entry(skill: &SkillEntry) -> SkillMenuItem {
         description: skill.description.clone(),
         source,
         skill_file: skill.skill_file.display().to_string(),
+        skill_dir: skill.skill_dir.display().to_string(),
+        enabled: !skill_name_is_disabled(disabled_skills, &skill.name),
+        version: skill.version.clone(),
+        allowed_tools: skill.allowed_tools.clone(),
+        has_references: skill.has_references,
+        has_templates: skill.has_templates,
+        has_scripts: skill.has_scripts,
     }
 }
 
@@ -145,19 +160,29 @@ pub fn build_memory_skills_snapshot(
     paths: &AppPaths,
     shared_skills_dir: Option<&Path>,
 ) -> MemorySkillsSnapshot {
+    build_memory_skills_snapshot_with_disabled(paths, shared_skills_dir, &[])
+}
+
+/// Build the Settings "记忆与技能" view-model snapshot marking `disabled_skills` entries as disabled.
+pub fn build_memory_skills_snapshot_with_disabled(
+    paths: &AppPaths,
+    shared_skills_dir: Option<&Path>,
+    disabled_skills: &[String],
+) -> MemorySkillsSnapshot {
     let catalog = SkillCatalog::discover_for_paths(paths, shared_skills_dir);
-    memory_skills_view(paths, shared_skills_dir, &catalog)
+    memory_skills_view(paths, shared_skills_dir, &catalog, disabled_skills)
 }
 
 fn memory_skills_view(
     paths: &AppPaths,
     shared_skills_dir: Option<&Path>,
     catalog: &SkillCatalog,
+    disabled_skills: &[String],
 ) -> MemorySkillsSnapshot {
     let skills = catalog
         .visible_skills()
         .into_iter()
-        .map(skill_item_from_entry)
+        .map(|skill| skill_item_from_entry(skill, disabled_skills))
         .collect();
     let store = MemoryStore::new(paths.clone());
     let memory_facts = store
@@ -170,7 +195,13 @@ fn memory_skills_view(
         })
         .collect();
     let topic_files = store.list_topics();
-    let has_soul = store.read_soul().is_some();
+    let journal_files = store.list_journals();
+    let soul_content = store.read_soul();
+    let has_soul = soul_content.is_some();
+    let soul_line_count = soul_content
+        .as_deref()
+        .map(|s| s.lines().count())
+        .unwrap_or(0);
     let history = store
         .history(10)
         .into_iter()
@@ -203,6 +234,10 @@ fn memory_skills_view(
         memory_path: paths.memory_index_path().display().to_string(),
         memory_dir: paths.memory_dir().display().to_string(),
         history,
+        journal_files,
+        memory_journal_dir: paths.memory_journal_dir().display().to_string(),
+        soul_content,
+        soul_line_count,
     }
 }
 
@@ -214,6 +249,7 @@ type InputStamp = Option<(std::time::SystemTime, u64)>;
 struct CachedMemorySkills {
     built: Instant,
     inputs: Vec<(PathBuf, InputStamp)>,
+    disabled_skills: Vec<String>,
     catalog: SkillCatalog,
     view: MemorySkillsSnapshot,
 }
@@ -224,8 +260,9 @@ impl CachedMemorySkills {
         Some((meta.modified().ok()?, meta.len()))
     }
 
-    fn current(&self) -> bool {
+    fn current(&self, disabled_skills: &[String]) -> bool {
         self.built.elapsed() < Duration::from_secs(2)
+            && self.disabled_skills == disabled_skills
             && self
                 .inputs
                 .iter()
@@ -248,8 +285,63 @@ fn memory_error_text(error: MemoryError) -> String {
     }
 }
 
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Canonicalize an existing target (or its nearest existing ancestor plus the
+/// remaining suffix) without `\\?\` prefixes so boundary comparisons resolve
+/// symlinks and `..` segments consistently on Windows.
+fn canonicalize_asset_path(path: &Path) -> PathBuf {
+    let normalized = normalize_lexical_path(path);
+    if let Ok(real) = std::fs::canonicalize(&normalized) {
+        return strip_verbatim_prefix(real);
+    }
+    let mut suffix = Vec::new();
+    let mut current = normalized.as_path();
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(real) = std::fs::canonicalize(parent) {
+            let mut resolved = strip_verbatim_prefix(real);
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        if parent == current {
+            break;
+        }
+        current = parent;
+    }
+    normalized
+}
+
 /// Prepare a known local memory/skill asset before handing it to the OS
 /// shell: ensure directories and seed MEMORY.md / SOUL.md when missing.
+///
+/// Only `SOUL.md`, `MEMORY.md`, `memory/`, `skills/` and the shared skills root
+/// are allowed; config, runtime data, and symlink/`..` escapes are rejected.
 fn prepare_local_asset_path(
     paths: &AppPaths,
     shared_skills_dir: Option<&Path>,
@@ -260,18 +352,61 @@ fn prepare_local_asset_path(
         return Err("路径为空".to_string());
     }
     let target = PathBuf::from(trimmed);
+    let resolved = canonicalize_asset_path(&target);
+    let lexical = normalize_lexical_path(&target);
+
+    let canon_data = canonicalize_asset_path(&paths.data_dir);
+    let canon_config = canonicalize_asset_path(&paths.config_path());
+    if resolved.starts_with(&canon_data)
+        || lexical.starts_with(normalize_lexical_path(&paths.data_dir))
+        || resolved == canon_config
+        || lexical == normalize_lexical_path(&paths.config_path())
+    {
+        return Err(format!(
+            "禁止打开配置文件或运行数据目录：{}",
+            target.display()
+        ));
+    }
+
+    let canon_soul = canonicalize_asset_path(&paths.soul_path());
+    let canon_memory_index = canonicalize_asset_path(&paths.memory_index_path());
+    let canon_memory = canonicalize_asset_path(&paths.memory_dir());
+    let canon_journal = canonicalize_asset_path(&paths.memory_journal_dir());
+    let canon_skills = canonicalize_asset_path(&paths.skills_dir());
+    let canon_shared = shared_skills_dir.map(canonicalize_asset_path);
+
+    let is_soul = resolved == canon_soul;
+    let is_memory_index = resolved == canon_memory_index;
+    let allowed_dirs = [
+        Some(canon_memory.as_path()),
+        Some(canon_journal.as_path()),
+        Some(canon_skills.as_path()),
+        canon_shared.as_deref(),
+    ];
+    let in_allowed_dir = allowed_dirs
+        .into_iter()
+        .flatten()
+        .any(|root| resolved.starts_with(root));
+    if !is_soul && !is_memory_index && !in_allowed_dir {
+        return Err(format!(
+            "路径不在允许打开的记忆或技能范围内：{}",
+            target.display()
+        ));
+    }
+
     let store = MemoryStore::new(paths.clone());
-    if target == paths.skills_dir()
-        || target == paths.memory_dir()
-        || shared_skills_dir.is_some_and(|dir| dir == target.as_path())
+    if resolved == canon_skills
+        || resolved == canon_memory
+        || resolved == canon_journal
+        || canon_shared.as_deref().is_some_and(|dir| dir == resolved)
     {
         std::fs::create_dir_all(&target)
             .map_err(|error| format!("创建目录失败 {}：{error}", target.display()))?;
-    } else if target == paths.memory_index_path() {
+    } else if is_memory_index {
         store
             .ensure_layout()
             .map_err(|error| format!("初始化记忆文件失败：{error}"))?;
-    } else if target == paths.soul_path() {
+    } else if is_soul {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("创建目录失败 {}：{error}", parent.display()))?;
@@ -1103,6 +1238,39 @@ impl Backend {
         self.inner.invalidate_memory_skills();
         self.inner.emit_snapshot();
         Ok("已撤销最近一次记忆修改".to_string())
+    }
+
+    /// Enable or disable a discovered skill by name (case-insensitive), persisting
+    /// the blacklist to `config.toml` and refreshing the cached snapshot.
+    pub fn set_skill_enabled(&self, name: String, enabled: bool) -> Result<String, String> {
+        let target = name.trim();
+        if target.is_empty() {
+            return Err("未指定技能名称".to_string());
+        }
+        let mut config = self.config();
+        if enabled {
+            let needle = target.to_lowercase();
+            config
+                .disabled_skills
+                .retain(|entry| entry.trim().to_lowercase() != needle);
+        } else if !config.is_skill_disabled(target) {
+            config.disabled_skills.push(target.to_string());
+        }
+        config
+            .validate()
+            .map_err(|error| format!("配置校验失败：{error}"))?;
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config;
+        self.inner.invalidate_memory_skills();
+        self.inner.emit_snapshot();
+        if enabled {
+            Ok(format!("已启用技能「{target}」"))
+        } else {
+            Ok(format!("已停用技能「{target}」"))
+        }
     }
 
     /// Reveal a memory or skill asset in the OS shell, creating missing
@@ -3648,8 +3816,9 @@ impl BackendInner {
     }
 
     fn memory_skills(&self, dispatch: bool) -> Arc<CachedMemorySkills> {
+        let disabled_skills = lock(&self.config).disabled_skills.clone();
         let mut cache = lock(&self.memory_skills_cache);
-        if !dispatch && let Some(hit) = cache.as_ref().filter(|hit| hit.current()) {
+        if !dispatch && let Some(hit) = cache.as_ref().filter(|hit| hit.current(&disabled_skills)) {
             return Arc::clone(hit);
         }
         let paths = &self.paths;
@@ -3658,6 +3827,7 @@ impl BackendInner {
         let inputs = [
             paths.memory_index_path(),
             paths.memory_dir(),
+            paths.memory_journal_dir(),
             paths.memory_history_path(),
             paths.soul_path(),
             paths.skills_dir(),
@@ -3670,10 +3840,11 @@ impl BackendInner {
             (path, stamp)
         })
         .collect();
-        let view = memory_skills_view(paths, shared, &catalog);
+        let view = memory_skills_view(paths, shared, &catalog, &disabled_skills);
         let fresh = Arc::new(CachedMemorySkills {
             built: Instant::now(),
             inputs,
+            disabled_skills,
             catalog,
             view,
         });
@@ -4838,7 +5009,7 @@ impl BackendInner {
         .with_image_input(self.provider_supports_images(&active_model))
         .with_system_prompt(build_chat_system_prompt(
             workspace_paths,
-            catalog,
+            &catalog.excluding_disabled(&config.disabled_skills),
             self.access_mode(),
             mcp_search_connected,
             Some(&active_model),
@@ -6087,6 +6258,280 @@ mod tests {
                 .iter()
                 .any(|s| s.name == "cache-check")
         );
+    }
+
+    #[tokio::test]
+    async fn set_skill_enabled_persists_and_filters_menus_and_prompt() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = AppPaths::from_home(dir.path());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let root = paths.skills_dir().join("pdf-tools");
+        std::fs::create_dir_all(root.join("references")).unwrap();
+        std::fs::write(
+            root.join("SKILL.md"),
+            "---\nname: pdf-tools\ndescription: Extract PDF tables\nversion: \"1.2.0\"\nallowed-tools: \"Read, Bash\"\n---\n",
+        )
+        .unwrap();
+        let shared_root = paths.home_dir.join("shared-skills");
+        let shared_skill_dir = shared_root.join("docx");
+        std::fs::create_dir_all(&shared_skill_dir).unwrap();
+        std::fs::write(
+            shared_skill_dir.join("SKILL.md"),
+            "---\nname: docx\ndescription: Word docs\n---\n",
+        )
+        .unwrap();
+
+        let backend = Backend::open_with_shared_skills_dir(
+            paths,
+            Some(shared_root.clone()),
+            Arc::new(crate::credentials::MemoryCredentialStore::new()),
+            tx,
+        )
+        .unwrap();
+
+        let initial = backend.refresh_memory_skills();
+        let pdf = initial
+            .skills
+            .iter()
+            .find(|s| s.name == "pdf-tools")
+            .unwrap();
+        assert!(pdf.enabled);
+        assert_eq!(pdf.version.as_deref(), Some("1.2.0"));
+        assert_eq!(pdf.allowed_tools.as_deref(), Some("Read, Bash"));
+        assert!(pdf.has_references);
+        assert!(!pdf.has_templates);
+        assert!(!pdf.has_scripts);
+        assert_eq!(pdf.skill_dir, root.display().to_string());
+        while rx.try_recv().is_ok() {}
+
+        let message = backend
+            .set_skill_enabled("  PDF-TOOLS ".to_string(), false)
+            .unwrap();
+        assert_eq!(message, "已停用技能「PDF-TOOLS」");
+        let mut saw_snapshot = false;
+        while let Ok(event) = rx.try_recv() {
+            if let BackendEvent::Snapshot(snapshot) = event {
+                let pdf = snapshot
+                    .memory_skills
+                    .skills
+                    .iter()
+                    .find(|s| s.name == "pdf-tools")
+                    .unwrap();
+                assert!(!pdf.enabled);
+                saw_snapshot = true;
+            }
+        }
+        assert!(saw_snapshot, "expected snapshot event after toggling skill");
+        let persisted = ConfigStore::from_paths(backend.paths()).load().unwrap();
+        assert_eq!(persisted.disabled_skills, vec!["PDF-TOOLS".to_string()]);
+        assert!(persisted.is_skill_disabled("pdf-tools"));
+
+        // Repeated disable does not duplicate entries.
+        backend
+            .set_skill_enabled("pdf-tools".to_string(), false)
+            .unwrap();
+        assert_eq!(
+            ConfigStore::from_paths(backend.paths())
+                .load()
+                .unwrap()
+                .disabled_skills
+                .len(),
+            1
+        );
+
+        let snap = backend.snapshot();
+        let pdf_item = snap
+            .memory_skills
+            .skills
+            .iter()
+            .find(|s| s.name == "pdf-tools")
+            .unwrap();
+        assert!(!pdf_item.enabled);
+        assert!(
+            snap.memory_skills
+                .skills
+                .iter()
+                .find(|s| s.name == "docx")
+                .unwrap()
+                .enabled
+        );
+        assert!(parse_skill_invocation("/pdf-tools tables", &snap.memory_skills.skills).is_none());
+
+        let catalog = SkillCatalog::discover_for_paths(backend.paths(), Some(&shared_root));
+        let prompt = build_chat_system_prompt(
+            backend.paths(),
+            &catalog.excluding_disabled(&persisted.disabled_skills),
+            persisted.access_mode,
+            false,
+            persisted.resolved_active_model().as_ref(),
+        );
+        assert!(!prompt.contains("- pdf-tools ("));
+        assert!(prompt.contains("- docx (shared)"));
+
+        // SharedAgents skill disable also reflects in snapshot enabled flags.
+        backend
+            .set_skill_enabled("docx".to_string(), false)
+            .unwrap();
+        let snap = backend.snapshot();
+        assert!(
+            !snap
+                .memory_skills
+                .skills
+                .iter()
+                .find(|s| s.name == "docx")
+                .unwrap()
+                .enabled
+        );
+
+        assert_eq!(
+            backend
+                .set_skill_enabled("Pdf-Tools".to_string(), true)
+                .unwrap(),
+            "已启用技能「Pdf-Tools」"
+        );
+        let reloaded = ConfigStore::from_paths(backend.paths()).load().unwrap();
+        assert_eq!(reloaded.disabled_skills, vec!["docx".to_string()]);
+        assert!(
+            parse_skill_invocation(
+                "/pdf-tools tables",
+                &backend.snapshot().memory_skills.skills
+            )
+            .is_some()
+        );
+
+        assert_eq!(
+            backend
+                .set_skill_enabled("   ".to_string(), false)
+                .unwrap_err(),
+            "未指定技能名称"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_memory_skills_invalidates_on_disabled_and_journal_changes() {
+        let (_dir, backend, _rx) = open_test_backend();
+        let paths = backend.paths().clone();
+        MemoryStore::new(paths.clone()).ensure_layout().unwrap();
+
+        let first = backend.inner.memory_skills(false);
+        assert!(Arc::ptr_eq(&first, &backend.inner.memory_skills(false)));
+        assert!(!first.current(&["alpha".to_string()]));
+        assert!(first.current(&first.disabled_skills));
+
+        // Changing config.disabled_skills invalidates without relying on TTL.
+        let mut next_cfg = backend.config();
+        next_cfg.disabled_skills = vec!["changed-skill".to_string()];
+        *lock(&backend.inner.config) = next_cfg;
+        let after_disabled = backend.inner.memory_skills(false);
+        assert!(!Arc::ptr_eq(&first, &after_disabled));
+
+        // Adding a journal file updates memory/journal stamp and journal_files.
+        std::thread::sleep(Duration::from_millis(30));
+        let journal_file = paths.memory_journal_dir().join("2027-01.md");
+        std::fs::write(&journal_file, "# Journal\n").unwrap();
+        let after_journal = backend.inner.memory_skills(false);
+        assert!(!Arc::ptr_eq(&after_disabled, &after_journal));
+        assert!(
+            after_journal
+                .view
+                .journal_files
+                .contains(&"2027-01.md".to_string())
+        );
+        assert_eq!(
+            after_journal.view.memory_journal_dir,
+            paths.memory_journal_dir().display().to_string()
+        );
+    }
+
+    #[test]
+    fn prepare_local_asset_path_enforces_boundaries_and_seeds_allowed_paths() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = AppPaths::from_home(dir.path());
+        std::fs::create_dir_all(&paths.home_dir).unwrap();
+        let shared_dir = dir.path().join("shared-skills");
+        let skill_dir = paths.skills_dir().join("demo-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        std::fs::create_dir_all(shared_dir.join("shared-skill")).unwrap();
+        std::fs::write(
+            shared_dir.join("shared-skill/SKILL.md"),
+            "---\nname: shared\n---\n",
+        )
+        .unwrap();
+
+        let shared_ref = Some(shared_dir.as_path());
+        let ok_cases = [
+            paths.soul_path(),
+            paths.memory_index_path(),
+            paths.memory_dir(),
+            paths.memory_journal_dir(),
+            paths.memory_dir().join("topic.md"),
+            paths.memory_journal_dir().join("2027-01.md"),
+            paths.skills_dir(),
+            skill_dir.clone(),
+            skill_dir.join("SKILL.md"),
+            shared_dir.clone(),
+            shared_dir.join("shared-skill"),
+            shared_dir.join("shared-skill/SKILL.md"),
+        ];
+        for allowed in ok_cases {
+            let prepared =
+                prepare_local_asset_path(&paths, shared_ref, &allowed.display().to_string());
+            assert!(prepared.is_ok(), "expected allowed: {}", allowed.display());
+        }
+        assert!(paths.memory_journal_dir().is_dir());
+        assert!(paths.soul_path().is_file());
+        assert!(paths.memory_index_path().is_file());
+
+        let rejected = [
+            paths.config_path().display().to_string(),
+            paths.data_dir.join("metis.db").display().to_string(),
+            paths
+                .data_dir
+                .join("memory-history.json")
+                .display()
+                .to_string(),
+            paths.home_dir.display().to_string(),
+            paths.home_dir.join("../outside.txt").display().to_string(),
+            paths
+                .memory_dir()
+                .join("../config.toml")
+                .display()
+                .to_string(),
+            paths
+                .memory_dir()
+                .join("journal/../../config.toml")
+                .display()
+                .to_string(),
+            paths
+                .skills_dir()
+                .join("../memory/../config.toml")
+                .display()
+                .to_string(),
+            paths
+                .skills_dir()
+                .join("../../config.toml")
+                .display()
+                .to_string(),
+        ];
+        for bad in rejected {
+            assert!(
+                prepare_local_asset_path(&paths, shared_ref, &bad).is_err(),
+                "expected rejection: {bad}"
+            );
+        }
+
+        // Symlink inside memory/ pointing at config.toml or data_dir is rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            std::fs::create_dir_all(paths.data_dir.clone()).unwrap();
+            let link = paths.memory_dir().join("evil-link");
+            symlink(&paths.config_path(), &link).unwrap();
+            assert!(
+                prepare_local_asset_path(&paths, shared_ref, &link.display().to_string()).is_err()
+            );
+        }
     }
 
     fn ts_at(offset_secs: i64) -> DateTime<Utc> {

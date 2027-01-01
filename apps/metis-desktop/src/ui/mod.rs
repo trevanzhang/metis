@@ -15,6 +15,7 @@ pub mod input;
 pub mod markdown_view;
 mod mcp_settings;
 mod mcp_tools;
+pub(crate) mod memory_pages;
 pub mod memory_skills;
 pub mod message_actions;
 mod model_settings;

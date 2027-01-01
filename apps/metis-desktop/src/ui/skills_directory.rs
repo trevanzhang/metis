@@ -17,7 +17,7 @@ use super::theme::{
 };
 use crate::state::SkillSourceKind;
 
-const DESCRIPTION_PREVIEW_CHARS: usize = 48;
+const DESCRIPTION_PREVIEW_WIDTH: usize = 52;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillViewItem {
@@ -213,10 +213,16 @@ pub fn build_skill_directory<'a>(
 
 pub fn skill_description_preview(description: &str) -> String {
     let normalized = description.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = normalized.chars();
-    let mut preview: String = chars.by_ref().take(DESCRIPTION_PREVIEW_CHARS).collect();
-    if chars.next().is_some() {
-        preview.push('…');
+    let mut width = 0;
+    let mut preview = String::new();
+    for ch in normalized.chars() {
+        let char_width = if ch.is_ascii() { 1 } else { 2 };
+        if width + char_width > DESCRIPTION_PREVIEW_WIDTH {
+            preview.push('…');
+            return preview;
+        }
+        width += char_width;
+        preview.push(ch);
     }
     preview
 }
@@ -512,15 +518,10 @@ fn render_skill_row(
                 .gap(px(2.))
                 .flex_1()
                 .min_w(px(0.))
-                .overflow_hidden()
                 .child(title_line)
                 .child(
                     div()
-                        .w_full()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
+                        .truncate()
                         .text_size(px(12.))
                         .font_family(UI_FONT)
                         .text_color(desc_color)
@@ -1284,16 +1285,32 @@ mod tests {
     }
 
     #[test]
-    fn description_preview_collapses_whitespace_and_truncates() {
+    fn description_preview_collapses_whitespace_and_truncates_by_display_width() {
         assert_eq!(skill_description_preview("  多行\n\t描述  "), "多行 描述");
         assert_eq!(skill_description_preview(""), "");
-        let long = "字".repeat(80);
+        let long = "字".repeat(40);
         let preview = skill_description_preview(&long);
-        assert_eq!(preview.chars().count(), DESCRIPTION_PREVIEW_CHARS + 1);
+        assert_eq!(preview.chars().count(), DESCRIPTION_PREVIEW_WIDTH / 2 + 1);
         assert!(preview.ends_with('…'));
         assert_eq!(
-            skill_description_preview(&"a".repeat(DESCRIPTION_PREVIEW_CHARS)),
-            "a".repeat(DESCRIPTION_PREVIEW_CHARS)
+            skill_description_preview(&"a".repeat(DESCRIPTION_PREVIEW_WIDTH)),
+            "a".repeat(DESCRIPTION_PREVIEW_WIDTH)
+        );
+        assert_eq!(
+            skill_description_preview(&"a".repeat(DESCRIPTION_PREVIEW_WIDTH + 1)),
+            format!("{}…", "a".repeat(DESCRIPTION_PREVIEW_WIDTH))
+        );
+        // Mixed ASCII + CJK never exceeds the width budget before `…`.
+        let mixed = skill_description_preview("ab整理每日工作要点与待办清单输出结构化简报");
+        let mixed_width: usize = mixed
+            .chars()
+            .filter(|ch| *ch != '…')
+            .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+            .sum();
+        assert!(mixed_width <= DESCRIPTION_PREVIEW_WIDTH);
+        assert_eq!(
+            skill_description_preview("整理每日工作要点与待办清单，输出结构化简报"),
+            "整理每日工作要点与待办清单，输出结构化简报"
         );
     }
 }

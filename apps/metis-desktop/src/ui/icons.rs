@@ -20,7 +20,7 @@ pub enum UiIcon {
     Lock,
     Unlock,
     Shield,
-    ShieldCheck,
+    ShieldAlert,
     Folder,
     ChevronDown,
     ChevronRight,
@@ -138,11 +138,13 @@ pub fn build_ui_icon_path(
         UiIcon::Shield => {
             trace_shield(&mut b, &at);
         }
-        UiIcon::ShieldCheck => {
+        UiIcon::ShieldAlert => {
             trace_shield(&mut b, &at);
-            b.move_to(at(5.6, 8.1));
-            b.line_to(at(7.3, 9.8));
-            b.line_to(at(10.6, 6.2));
+            // Exclamation mark: stem + dot, distinct from a check at 15px.
+            b.move_to(at(8.0, 5.0));
+            b.line_to(at(8.0, 8.6));
+            b.move_to(at(8.0, 10.55));
+            b.line_to(at(8.0, 10.95));
         }
         UiIcon::Folder => {
             b.move_to(at(2.2, 5.1));
@@ -209,7 +211,7 @@ pub fn build_ui_icon_path(
 
 /// Trace the closed diagonal pushpin body in a 16×16 viewbox: rounded head,
 /// narrow neck and flared flange. Shared by the outline and filled variants.
-/// Trace the outline shield silhouette shared by `Shield` and `ShieldCheck`.
+/// Trace the outline shield silhouette shared by `Shield` and `ShieldAlert`.
 fn trace_shield(builder: &mut PathBuilder, at: &impl Fn(f32, f32) -> Point<Pixels>) {
     builder.move_to(at(8.0, 2.2));
     builder.line_to(at(12.8, 4.1));
@@ -339,7 +341,7 @@ mod tests {
         UiIcon::Lock,
         UiIcon::Unlock,
         UiIcon::Shield,
-        UiIcon::ShieldCheck,
+        UiIcon::ShieldAlert,
         UiIcon::Folder,
         UiIcon::ChevronDown,
         UiIcon::ChevronRight,
@@ -374,7 +376,7 @@ mod tests {
                 UiIcon::Lock,
                 UiIcon::Unlock,
                 UiIcon::Shield,
-                UiIcon::ShieldCheck,
+                UiIcon::ShieldAlert,
                 UiIcon::Folder,
             ] {
                 let path = build_ui_icon_path(kind, bounds, icon_size);

@@ -6697,7 +6697,7 @@ impl MetisView {
                     access_full_border(),
                     access_full_text(),
                     "完全访问：本机文件与命令直接放行，免确认弹窗（点击切换）",
-                    icons::UiIcon::ShieldCheck,
+                    icons::UiIcon::ShieldAlert,
                 )
             } else {
                 (

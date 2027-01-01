@@ -19,6 +19,9 @@ pub enum UiIcon {
     ArrowDown,
     Lock,
     Unlock,
+    Shield,
+    ShieldCheck,
+    Folder,
     ChevronDown,
     ChevronRight,
     Check,
@@ -132,6 +135,25 @@ pub fn build_ui_icon_path(
                 at(10.3, 4.0),
             );
         }
+        UiIcon::Shield => {
+            trace_shield(&mut b, &at);
+        }
+        UiIcon::ShieldCheck => {
+            trace_shield(&mut b, &at);
+            b.move_to(at(5.6, 8.1));
+            b.line_to(at(7.3, 9.8));
+            b.line_to(at(10.6, 6.2));
+        }
+        UiIcon::Folder => {
+            b.move_to(at(2.2, 5.1));
+            b.line_to(at(2.2, 3.8));
+            b.line_to(at(6.2, 3.8));
+            b.line_to(at(7.4, 5.2));
+            b.line_to(at(13.8, 5.2));
+            b.line_to(at(13.8, 12.2));
+            b.line_to(at(2.2, 12.2));
+            b.close();
+        }
         UiIcon::ChevronDown => {
             b.move_to(at(4.5, 6.2));
             b.line_to(at(8.0, 9.8));
@@ -187,6 +209,21 @@ pub fn build_ui_icon_path(
 
 /// Trace the closed diagonal pushpin body in a 16×16 viewbox: rounded head,
 /// narrow neck and flared flange. Shared by the outline and filled variants.
+/// Trace the outline shield silhouette shared by `Shield` and `ShieldCheck`.
+fn trace_shield(builder: &mut PathBuilder, at: &impl Fn(f32, f32) -> Point<Pixels>) {
+    builder.move_to(at(8.0, 2.2));
+    builder.line_to(at(12.8, 4.1));
+    builder.line_to(at(12.8, 7.6));
+    builder.line_to(at(11.9, 9.7));
+    builder.line_to(at(10.3, 11.4));
+    builder.line_to(at(8.0, 13.4));
+    builder.line_to(at(5.7, 11.4));
+    builder.line_to(at(4.1, 9.7));
+    builder.line_to(at(3.2, 7.6));
+    builder.line_to(at(3.2, 4.1));
+    builder.close();
+}
+
 fn trace_pin_body(builder: &mut PathBuilder, at: &impl Fn(f32, f32) -> Point<Pixels>) {
     builder.move_to(at(9.8, 2.5));
     builder.line_to(at(13.5, 6.2));
@@ -290,7 +327,7 @@ mod tests {
     use super::*;
     use gpui::{Bounds, point, px, size};
 
-    const ALL_ICONS: [UiIcon; 17] = [
+    const ALL_ICONS: [UiIcon; 20] = [
         UiIcon::Plus,
         UiIcon::Pin,
         UiIcon::PinFilled,
@@ -301,6 +338,9 @@ mod tests {
         UiIcon::ArrowDown,
         UiIcon::Lock,
         UiIcon::Unlock,
+        UiIcon::Shield,
+        UiIcon::ShieldCheck,
+        UiIcon::Folder,
         UiIcon::ChevronDown,
         UiIcon::ChevronRight,
         UiIcon::Check,
@@ -328,7 +368,15 @@ mod tests {
     fn pin_and_access_icons_build_in_compact_pill_sizes() {
         for icon_size in [11.5_f32, 12.0, 13.5, 14.0] {
             let bounds = Bounds::new(point(px(4.0), px(6.0)), size(px(20.0), px(20.0)));
-            for kind in [UiIcon::Pin, UiIcon::PinFilled, UiIcon::Lock, UiIcon::Unlock] {
+            for kind in [
+                UiIcon::Pin,
+                UiIcon::PinFilled,
+                UiIcon::Lock,
+                UiIcon::Unlock,
+                UiIcon::Shield,
+                UiIcon::ShieldCheck,
+                UiIcon::Folder,
+            ] {
                 let path = build_ui_icon_path(kind, bounds, icon_size);
                 assert!(
                     path.is_some(),

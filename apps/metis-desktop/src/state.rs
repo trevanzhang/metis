@@ -94,6 +94,197 @@ pub fn model_tooltip(base_url: &str, model_name: &str) -> String {
     }
 }
 
+/// Keyboard-focusable controls on the composer toolbar, in visual order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerToolbarControl {
+    Plus,
+    AccessMode,
+    Workspace,
+}
+
+impl ComposerToolbarControl {
+    pub const ORDER: [Self; 3] = [Self::Plus, Self::AccessMode, Self::Workspace];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Plus => 0,
+            Self::AccessMode => 1,
+            Self::Workspace => 2,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::ORDER[(self.index() + 1) % Self::ORDER.len()]
+    }
+
+    pub fn previous(self) -> Self {
+        Self::ORDER[(self.index() + Self::ORDER.len() - 1) % Self::ORDER.len()]
+    }
+}
+
+/// Toolbar roving focus state. `None` means keyboard focus is in the composer
+/// text input rather than on a toolbar control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ToolbarFocusState {
+    focused: Option<ComposerToolbarControl>,
+}
+
+impl ToolbarFocusState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn focused(&self) -> Option<ComposerToolbarControl> {
+        self.focused
+    }
+
+    pub fn is_focused(&self, control: ComposerToolbarControl) -> bool {
+        self.focused == Some(control)
+    }
+
+    pub fn focus(&mut self, control: ComposerToolbarControl) {
+        self.focused = Some(control);
+    }
+
+    pub fn clear(&mut self) {
+        self.focused = None;
+    }
+
+    /// Tab / forward navigation. Enters the toolbar at Plus from the input and
+    /// wraps between controls.
+    pub fn focus_next(&mut self) {
+        self.focused = Some(match self.focused {
+            None => ComposerToolbarControl::Plus,
+            Some(control) => control.next(),
+        });
+    }
+
+    /// Shift+Tab / backward navigation. Enters the toolbar at Workspace from
+    /// the input and wraps between controls.
+    pub fn focus_previous(&mut self) {
+        self.focused = Some(match self.focused {
+            None => ComposerToolbarControl::Workspace,
+            Some(control) => control.previous(),
+        });
+    }
+}
+
+/// Actions in the composer workspace menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMenuAction {
+    PickFolder,
+    RestoreDefault,
+}
+
+impl WorkspaceMenuAction {
+    pub const PICK_FOLDER_INDEX: usize = 0;
+    pub const RESTORE_DEFAULT_INDEX: usize = 1;
+
+    pub fn next(self, restore_enabled: bool) -> Self {
+        match self {
+            Self::PickFolder if restore_enabled => Self::RestoreDefault,
+            other => other,
+        }
+    }
+
+    pub fn previous(self, restore_enabled: bool) -> Self {
+        match self {
+            Self::RestoreDefault => Self::PickFolder,
+            Self::PickFolder if restore_enabled => Self::RestoreDefault,
+            other => other,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        if index == Self::RESTORE_DEFAULT_INDEX {
+            Self::RestoreDefault
+        } else {
+            Self::PickFolder
+        }
+    }
+}
+
+/// Compact toolbar label for the active workspace.
+pub fn workspace_display_label(
+    root: &std::path::Path,
+    is_default: bool,
+    available: bool,
+) -> String {
+    if !available {
+        return "工作区不可用".to_string();
+    }
+    if is_default {
+        return "默认工作区".to_string();
+    }
+    root.file_name()
+        .map(|name| name.to_string_lossy().trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| root.display().to_string())
+}
+
+/// Full-path tooltip for the workspace button, including unavailable hints.
+pub fn workspace_tooltip(root: &std::path::Path, is_default: bool, available: bool) -> String {
+    let path = root.display().to_string();
+    if path.trim().is_empty() {
+        return "选择会话工作区文件夹".to_string();
+    }
+    if !available {
+        return format!("{path}\n工作区不可用：文件夹不存在或无法访问，点击重新选择文件夹");
+    }
+    if is_default {
+        format!("当前工作区（默认）：{path}\n点击切换或选择文件夹")
+    } else {
+        format!("当前工作区：{path}\n点击切换或选择文件夹")
+    }
+}
+
+/// Wrap a workspace path for the popup menu without dropping any characters.
+/// Separators are preferred break points; extra-long segments break hard.
+pub fn wrap_workspace_path(path: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.max(1);
+    if path.chars().count() <= max_chars {
+        return path.to_string();
+    }
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in path.chars() {
+        current.push(ch);
+        if ch == '\\' || ch == '/' {
+            segments.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut line_len = 0usize;
+    for segment in segments {
+        let segment_len = segment.chars().count();
+        if line_len > 0 && line_len + segment_len > max_chars {
+            lines.push(std::mem::take(&mut line));
+            line_len = 0;
+        }
+        if segment_len > max_chars {
+            for ch in segment.chars() {
+                if line_len == max_chars {
+                    lines.push(std::mem::take(&mut line));
+                    line_len = 0;
+                }
+                line.push(ch);
+                line_len += 1;
+            }
+        } else {
+            line.push_str(&segment);
+            line_len += segment_len;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
 /// Pure state machine for the composer access-mode capsule and its menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessModeToggle {
@@ -1293,6 +1484,112 @@ pub const FICTIONAL_LONG_DRAFT: &str = "请帮我核对下面这份周报草稿�
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbar_focus_cycles_in_visual_order_and_wraps() {
+        let mut focus = ToolbarFocusState::new();
+        assert_eq!(focus.focused(), None);
+        focus.focus_next();
+        assert!(focus.is_focused(ComposerToolbarControl::Plus));
+        focus.focus_next();
+        assert!(focus.is_focused(ComposerToolbarControl::AccessMode));
+        focus.focus_next();
+        assert!(focus.is_focused(ComposerToolbarControl::Workspace));
+        focus.focus_next();
+        assert!(focus.is_focused(ComposerToolbarControl::Plus));
+
+        focus.focus_previous();
+        assert!(focus.is_focused(ComposerToolbarControl::Workspace));
+        focus.focus_previous();
+        assert!(focus.is_focused(ComposerToolbarControl::AccessMode));
+        focus.focus_previous();
+        assert!(focus.is_focused(ComposerToolbarControl::Plus));
+        assert_eq!(
+            ComposerToolbarControl::Plus.previous(),
+            ComposerToolbarControl::Workspace
+        );
+        focus.clear();
+        assert_eq!(focus.focused(), None);
+        focus.focus_previous();
+        assert!(focus.is_focused(ComposerToolbarControl::Workspace));
+    }
+
+    #[test]
+    fn workspace_menu_navigation_skips_disabled_restore_default() {
+        assert_eq!(
+            WorkspaceMenuAction::PickFolder.next(true),
+            WorkspaceMenuAction::RestoreDefault
+        );
+        assert_eq!(
+            WorkspaceMenuAction::RestoreDefault.next(true),
+            WorkspaceMenuAction::RestoreDefault
+        );
+        assert_eq!(
+            WorkspaceMenuAction::PickFolder.next(false),
+            WorkspaceMenuAction::PickFolder
+        );
+        assert_eq!(
+            WorkspaceMenuAction::RestoreDefault.previous(true),
+            WorkspaceMenuAction::PickFolder
+        );
+        assert_eq!(
+            WorkspaceMenuAction::PickFolder.previous(false),
+            WorkspaceMenuAction::PickFolder
+        );
+        assert_eq!(
+            WorkspaceMenuAction::from_index(WorkspaceMenuAction::RESTORE_DEFAULT_INDEX),
+            WorkspaceMenuAction::RestoreDefault
+        );
+        assert_eq!(
+            WorkspaceMenuAction::from_index(WorkspaceMenuAction::PICK_FOLDER_INDEX),
+            WorkspaceMenuAction::PickFolder
+        );
+    }
+
+    #[test]
+    fn workspace_labels_and_tooltips_cover_default_custom_and_unavailable() {
+        let default_root = std::path::Path::new(r"C:\Users\demo\.metis\workspace");
+        assert_eq!(
+            workspace_display_label(default_root, true, true),
+            "默认工作区"
+        );
+        let custom_root = std::path::Path::new(r"C:\Projects\alpha");
+        assert_eq!(workspace_display_label(custom_root, false, true), "alpha");
+        assert_eq!(
+            workspace_display_label(custom_root, false, false),
+            "工作区不可用"
+        );
+        let default_tip = workspace_tooltip(default_root, true, true);
+        assert!(default_tip.contains(&default_root.display().to_string()));
+        assert!(default_tip.contains("默认"));
+        let custom_tip = workspace_tooltip(custom_root, false, true);
+        assert!(custom_tip.contains(&custom_root.display().to_string()));
+        let missing_tip = workspace_tooltip(custom_root, false, false);
+        assert!(missing_tip.contains(&custom_root.display().to_string()));
+        assert!(missing_tip.contains("工作区不可用"));
+        assert!(!missing_tip.contains("默认"));
+        assert_eq!(
+            workspace_tooltip(std::path::Path::new(""), false, false),
+            "选择会话工作区文件夹"
+        );
+    }
+
+    #[test]
+    fn wrap_workspace_path_prefers_separators_and_hard_breaks_long_segments() {
+        assert_eq!(wrap_workspace_path(r"C:\a\b", 20), r"C:\a\b");
+        let wrapped = wrap_workspace_path(r"C:\Projects\metis-desktop", 20);
+        assert_eq!(wrapped, "C:\\Projects\\\nmetis-desktop");
+        // Every original character is preserved in order.
+        let path = r"C:\Users\demo\very-long-segment-without-breaks\workspace";
+        let wrapped = wrap_workspace_path(path, 14);
+        for line in wrapped.lines() {
+            assert!(line.chars().count() <= 14, "line too long: {line}");
+        }
+        let joined = wrapped.replace('\n', "");
+        assert_eq!(joined, path);
+        let hard = wrap_workspace_path("abcdefghijkl", 5);
+        assert_eq!(hard, "abcde\nfghij\nkl");
+    }
 
     #[test]
     fn esc_priority_prefers_ime_then_menu_then_card_then_hide() {

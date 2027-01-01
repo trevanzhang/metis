@@ -19,6 +19,7 @@
 //! `PlatformEvent::Ui`; backend-originated events keep their original path.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -31,7 +32,7 @@ use tokio::sync::{Notify, oneshot, watch};
 use crate::backend::{
     Backend, BackendEvent, FetchModelsInput, McpSettingsInput, ModelProviderInput,
     ModelSettingsInput, Notice, NoticeLevel, SessionSummary, StateSnapshot, SubmitError,
-    SubmitOutcomeView, TestProviderModelInput,
+    SubmitOutcomeView, TestProviderModelInput, WorkspaceChangeView,
 };
 use crate::credentials::{CredentialStore, default_credential_store};
 use crate::platform::PlatformEvent;
@@ -77,6 +78,15 @@ pub enum UiCommand {
     },
     SetAccessMode {
         mode: AccessMode,
+    },
+    SetWorkspace {
+        session_id: Option<String>,
+        folder: Option<PathBuf>,
+    },
+    PickWorkspaceFolder {
+        request_id: u64,
+        session_id: Option<String>,
+        owner_hwnd: isize,
     },
     EditQueued {
         session_id: String,
@@ -257,6 +267,13 @@ pub enum UiEvent {
         request_id: u64,
         query: String,
         result: Result<Vec<SessionSummary>, String>,
+    },
+    WorkspaceChanged {
+        result: Result<WorkspaceChangeView, String>,
+    },
+    WorkspacePick {
+        request_id: u64,
+        result: Result<Option<WorkspaceChangeView>, String>,
     },
 }
 
@@ -824,6 +841,31 @@ impl RuntimeBridge {
         self.enqueue(UiCommand::SetAccessMode { mode })
     }
 
+    /// Change the active session workspace root (`folder = None` restores the
+    /// built-in default workspace).
+    pub fn set_workspace(
+        &self,
+        session_id: Option<String>,
+        folder: Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.enqueue(UiCommand::SetWorkspace { session_id, folder })
+    }
+
+    /// Open the native folder picker on a background STA thread, then apply
+    /// the chosen folder as the session workspace root.
+    pub fn pick_workspace_folder(
+        &self,
+        request_id: u64,
+        session_id: Option<String>,
+        owner_hwnd: isize,
+    ) -> Result<(), String> {
+        self.enqueue(UiCommand::PickWorkspaceFolder {
+            request_id,
+            session_id,
+            owner_hwnd,
+        })
+    }
+
     pub fn edit_queued(
         &self,
         session_id: String,
@@ -1269,6 +1311,39 @@ async fn handle_command(
                 },
             );
         }
+        UiCommand::SetWorkspace { session_id, folder } => {
+            flush_pending_through(shared, backend, watermark).await;
+            let backend = backend.clone();
+            let result = flatten(
+                blocking(move || {
+                    backend.set_session_workspace(session_id.as_deref(), folder.as_deref())
+                })
+                .await,
+            );
+            send_ui(event_tx, UiEvent::WorkspaceChanged { result });
+        }
+        UiCommand::PickWorkspaceFolder {
+            request_id,
+            session_id,
+            owner_hwnd,
+        } => {
+            flush_pending_through(shared, backend, watermark).await;
+            let backend = backend.clone();
+            let result = flatten(
+                blocking(move || {
+                    let selected =
+                        crate::platform::windows::folder_picker::pick_folder(owner_hwnd)?;
+                    let Some(path) = selected else {
+                        return Ok(None);
+                    };
+                    backend
+                        .set_session_workspace(session_id.as_deref(), Some(path.as_path()))
+                        .map(Some)
+                })
+                .await,
+            );
+            send_ui(event_tx, UiEvent::WorkspacePick { request_id, result });
+        }
         UiCommand::EditQueued {
             session_id,
             item_id,
@@ -1638,7 +1713,11 @@ async fn handle_submit(
     let resolved_session_id = match outcome_session_id {
         Some(session_id) => Some(session_id),
         None if session_hint.is_none()
-            && (stale_hint || matches!(&result, Err(SubmitError::Internal(_)))) =>
+            && (stale_hint
+                || matches!(
+                    &result,
+                    Err(SubmitError::Internal(_) | SubmitError::WorkspaceUnavailable(_))
+                )) =>
         {
             backend.active_session_id()
         }

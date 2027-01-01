@@ -7,6 +7,7 @@
 //! - `window`: Win32 focus capture/restore, show/hide, auto-hide predicate.
 
 pub mod display;
+pub mod folder_picker;
 pub mod hotkey;
 pub mod single_instance;
 pub mod tray;

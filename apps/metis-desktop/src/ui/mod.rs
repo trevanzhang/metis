@@ -43,7 +43,7 @@ use crate::backend::{
     BackendEvent, FetchModelsInput, McpSettingsInput, McpStateView, McpTestReport,
     ModelProviderInput, Notice, NoticeAction, NoticeLevel, SessionSummary, SessionView,
     StateSnapshot, SubmitError, SubmitOutcomeView, TestProviderModelInput, TranslationEvent,
-    parse_model_id_input,
+    WorkspaceChangeView, parse_model_id_input,
 };
 use crate::platform::PlatformEvent;
 use crate::platform::clipboard::{clipboard_sequence_number, read_clipboard_payload_if_sequence};
@@ -63,14 +63,16 @@ use crate::platform::windows::window::{
 use crate::runtime::{MemoryActionKind, OperationKind, RuntimeBridge, SettingsApply, UiEvent};
 use crate::settings::{DesktopSettings, ThemePreference};
 use crate::state::{
-    AccessModeToggle, COPY_FEEDBACK_DURATION, CopyTarget, DemoState, DisplayMessage, EnterAction,
-    EscContext, EscOutcome, FICTIONAL_LONG_DRAFT, MODEL_LABEL_MAX_CHARS, MODEL_SETTINGS_COMMAND,
-    MessageActionState, QueueModel, ReadingState, ResumeSession, SKILLS_SETTINGS_COMMAND,
-    SlashMenuEntry, TextSelection, apply_stream_delta, command_menu_open,
-    fictional_resume_messages, fictional_resume_sessions, fictional_running_messages,
-    filter_model_menu_items, is_model_command_input, model_short_name, model_tooltip,
-    parse_command_input, resolve_enter, resolve_esc, scroll_offset_for_message_top,
-    should_show_welcome, slash_menu_entries_with_models, truncate_single_line,
+    AccessModeToggle, COPY_FEEDBACK_DURATION, ComposerToolbarControl, CopyTarget, DemoState,
+    DisplayMessage, EnterAction, EscContext, EscOutcome, FICTIONAL_LONG_DRAFT,
+    MODEL_LABEL_MAX_CHARS, MODEL_SETTINGS_COMMAND, MessageActionState, QueueModel, ReadingState,
+    ResumeSession, SKILLS_SETTINGS_COMMAND, SlashMenuEntry, TextSelection, ToolbarFocusState,
+    WorkspaceMenuAction, apply_stream_delta, command_menu_open, fictional_resume_messages,
+    fictional_resume_sessions, fictional_running_messages, filter_model_menu_items,
+    is_model_command_input, model_short_name, model_tooltip, parse_command_input, resolve_enter,
+    resolve_esc, scroll_offset_for_message_top, should_show_welcome,
+    slash_menu_entries_with_models, truncate_single_line, workspace_display_label,
+    workspace_tooltip, wrap_workspace_path,
 };
 use composer_images::{
     ComposerState, DecodedImage, PreparedClipboard, THUMB_SIZE, decode_attachment_preview,
@@ -103,6 +105,7 @@ use theme::{
 const INPUT_PLACEHOLDER: &str = "随心输入";
 const MODEL_CHIP_MAX_WIDTH: f32 = 176.0;
 const ACCESS_MENU_WIDTH: f32 = 240.0;
+const WORKSPACE_MENU_WIDTH: f32 = 300.0;
 const MODEL_MENU_WIDTH: f32 = 276.0;
 const REMOTE_MODELS_VISIBLE_LIMIT: usize = 60;
 
@@ -418,6 +421,15 @@ pub struct MetisView {
     plus_menu_open: bool,
     model_menu_open: bool,
     access_mode_toggle: AccessModeToggle,
+    workspace_menu_open: bool,
+    workspace_menu_selection: WorkspaceMenuAction,
+    toolbar_focus: ToolbarFocusState,
+    workspace_pick_pending: Option<u64>,
+    workspace_default_pending: bool,
+    pending_workspace_draft_bind: bool,
+    plus_menu_selection: usize,
+    access_menu_selected: AccessMode,
+    model_menu_selection: usize,
     temporary_card: Option<TemporaryCard>,
     hotkey_capture: bool,
     hotkey_capture_error: Option<String>,
@@ -533,6 +545,15 @@ impl MetisView {
             plus_menu_open: false,
             model_menu_open: false,
             access_mode_toggle: AccessModeToggle::new(AccessMode::Restricted),
+            workspace_menu_open: false,
+            workspace_menu_selection: WorkspaceMenuAction::PickFolder,
+            toolbar_focus: ToolbarFocusState::new(),
+            workspace_pick_pending: None,
+            workspace_default_pending: false,
+            pending_workspace_draft_bind: false,
+            plus_menu_selection: 0,
+            access_menu_selected: AccessMode::Restricted,
+            model_menu_selection: 0,
             temporary_card: None,
             hotkey_capture: false,
             hotkey_capture_error: None,
@@ -848,8 +869,7 @@ impl MetisView {
                 }
                 TrayAction::OpenHotkeySettings => {
                     self.more_menu_open = false;
-                    self.plus_menu_open = false;
-                    self.access_mode_toggle.close_menu();
+                    self.close_composer_menus();
                     self.open_settings_tab(SettingsTab::General);
                     self.show_window("tray", window, cx);
                     cx.notify();
@@ -902,9 +922,8 @@ impl MetisView {
         self.settings_dirty = false;
         self.temporary_card = Some(TemporaryCard::Settings);
         self.more_menu_open = false;
-        self.plus_menu_open = false;
-        self.model_menu_open = false;
-        self.access_mode_toggle.close_menu();
+        self.close_composer_menus();
+        self.toolbar_focus.clear();
         self.remote_models_result = None;
         self.remote_models_fetching = false;
         self.model_test_result = None;
@@ -961,11 +980,219 @@ impl MetisView {
         cx.notify();
     }
 
-    fn open_translate_card(&mut self) {
+    fn close_composer_menus(&mut self) {
+        self.plus_menu_open = false;
+        self.model_menu_open = false;
+        self.access_mode_toggle.close_menu();
+        self.workspace_menu_open = false;
+    }
+
+    fn composer_menu_open(&self) -> bool {
+        self.plus_menu_open
+            || self.model_menu_open
+            || self.access_mode_toggle.menu_open()
+            || self.workspace_menu_open
+    }
+
+    fn workspace_change_pending(&self) -> bool {
+        self.workspace_pick_pending.is_some() || self.workspace_default_pending
+    }
+
+    fn session_has_conversation(&self) -> bool {
+        self.snapshot.current.as_ref().is_some_and(|session| {
+            !session.messages.is_empty()
+                || session.active_run.is_some()
+                || !session.queue.is_empty()
+        })
+    }
+
+    fn open_workspace_menu(&mut self) {
+        if self.workspace_change_pending() {
+            return;
+        }
         self.more_menu_open = false;
         self.plus_menu_open = false;
         self.model_menu_open = false;
         self.access_mode_toggle.close_menu();
+        self.workspace_menu_open = true;
+        self.workspace_menu_selection = WorkspaceMenuAction::PickFolder;
+        self.toolbar_focus.focus(ComposerToolbarControl::Workspace);
+    }
+
+    fn toggle_workspace_menu(&mut self) {
+        if self.workspace_change_pending() {
+            return;
+        }
+        if self.workspace_menu_open {
+            self.workspace_menu_open = false;
+        } else {
+            self.open_workspace_menu();
+        }
+    }
+
+    fn activate_toolbar_control(
+        &mut self,
+        control: ComposerToolbarControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toolbar_focus.focus(control);
+        match control {
+            ComposerToolbarControl::Plus => {
+                self.more_menu_open = false;
+                self.model_menu_open = false;
+                self.access_mode_toggle.close_menu();
+                self.workspace_menu_open = false;
+                self.plus_menu_open = !self.plus_menu_open;
+                self.plus_menu_selection = 0;
+            }
+            ComposerToolbarControl::AccessMode => {
+                self.more_menu_open = false;
+                self.plus_menu_open = false;
+                self.model_menu_open = false;
+                self.workspace_menu_open = false;
+                self.access_mode_toggle.toggle_menu();
+                if self.access_mode_toggle.menu_open() {
+                    self.access_menu_selected = self.access_mode_toggle.mode();
+                }
+            }
+            ComposerToolbarControl::Workspace => self.toggle_workspace_menu(),
+        }
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn activate_plus_menu_action(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.plus_menu_open = false;
+        self.plus_menu_selection = 0;
+        match index {
+            1 => {
+                self.active_field = FieldId::Composer;
+                self.paste_clipboard(window, cx);
+            }
+            _ => self.open_translate_card(),
+        }
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn activate_workspace_action(
+        &mut self,
+        action: WorkspaceMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace_change_pending() {
+            return;
+        }
+        match action {
+            WorkspaceMenuAction::PickFolder => self.dispatch_workspace_pick(window, cx),
+            WorkspaceMenuAction::RestoreDefault => {
+                if !self.snapshot.workspace.is_default {
+                    self.dispatch_workspace_restore_default(cx);
+                }
+            }
+        }
+    }
+
+    fn dispatch_workspace_pick(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_change_pending() {
+            return;
+        }
+        self.workspace_menu_open = false;
+        if self.demo_mode {
+            self.set_notice(
+                NoticeLevel::Info,
+                "演示模式不会打开系统文件夹选择对话框",
+                None,
+            );
+            cx.notify();
+            return;
+        }
+        self.save_composer_draft();
+        let request_id = self.next_request_id();
+        let session_id = self.snapshot.active_session_id.clone();
+        self.pending_workspace_draft_bind =
+            session_id.is_none() && self.loaded_session_id.is_none();
+        self.workspace_pick_pending = Some(request_id);
+        let hwnd = self.hwnd;
+        if let Err(error) = self
+            .runtime
+            .pick_workspace_folder(request_id, session_id, hwnd)
+        {
+            self.workspace_pick_pending = None;
+            self.pending_workspace_draft_bind = false;
+            self.set_notice(NoticeLevel::Error, error, None);
+        }
+        cx.notify();
+    }
+
+    fn dispatch_workspace_restore_default(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_change_pending() {
+            return;
+        }
+        self.workspace_menu_open = false;
+        if self.demo_mode {
+            self.snapshot.workspace.is_default = true;
+            self.snapshot.workspace.available = true;
+            cx.notify();
+            return;
+        }
+        self.save_composer_draft();
+        let session_id = self.snapshot.active_session_id.clone();
+        self.pending_workspace_draft_bind =
+            session_id.is_none() && self.loaded_session_id.is_none();
+        self.workspace_default_pending = true;
+        if let Err(error) = self.runtime.set_workspace(session_id, None) {
+            self.workspace_default_pending = false;
+            self.pending_workspace_draft_bind = false;
+            self.set_notice(NoticeLevel::Error, error, None);
+        }
+        cx.notify();
+    }
+
+    fn apply_workspace_change(
+        &mut self,
+        result: Result<WorkspaceChangeView, String>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(change) => {
+                self.workspace_menu_open = false;
+                self.toolbar_focus.focus(ComposerToolbarControl::Workspace);
+                let label = workspace_display_label(
+                    &change.workspace.root,
+                    change.workspace.is_default,
+                    change.workspace.available,
+                );
+                let message = if change.created_new {
+                    format!("已新建会话，当前工作区：{label}")
+                } else {
+                    format!("当前会话工作区：{label}")
+                };
+                self.set_notice(NoticeLevel::Info, message, None);
+                self.active_field = FieldId::Composer;
+                window.focus(&self.focus_handle);
+            }
+            Err(error) => {
+                self.pending_workspace_draft_bind = false;
+                self.set_notice(NoticeLevel::Error, error, None);
+                self.active_field = FieldId::Composer;
+                window.focus(&self.focus_handle);
+            }
+        }
+    }
+
+    fn open_translate_card(&mut self) {
+        self.more_menu_open = false;
+        self.close_composer_menus();
+        self.toolbar_focus.clear();
         self.temporary_card = Some(TemporaryCard::Translate);
         self.active_field = FieldId::TranslateInput;
         if let Some(state) = self.fields.get_mut(&FieldId::TranslateInput)
@@ -1237,17 +1464,26 @@ impl MetisView {
         // A first-turn submit creates the backend session behind the user's
         // back. Its snapshot belongs to the pending submit and must not reset
         // the composer or drop text typed after pressing Enter.
-        let linked_first_turn = session_changed
+        let workspace_draft_bind = session_changed
             && previous.is_none()
             && active.is_some()
-            && snapshot.current.as_ref().is_some_and(|current| {
-                self.pending_submits.values().any(|pending| {
-                    pending.session_hint.is_none()
-                        && current.messages.iter().any(|message| {
-                            message.role == MessageRole::User && message.content == pending.content
-                        })
-                })
-            });
+            && self.pending_workspace_draft_bind;
+        if workspace_draft_bind {
+            self.pending_workspace_draft_bind = false;
+        }
+        let linked_first_turn = workspace_draft_bind
+            || (session_changed
+                && previous.is_none()
+                && active.is_some()
+                && snapshot.current.as_ref().is_some_and(|current| {
+                    self.pending_submits.values().any(|pending| {
+                        pending.session_hint.is_none()
+                            && current.messages.iter().any(|message| {
+                                message.role == MessageRole::User
+                                    && message.content == pending.content
+                            })
+                    })
+                }));
         if let Some(current) = snapshot.current.as_ref() {
             self.session_id = current.id.clone();
             self.session_title = if current.messages.is_empty() && current.title == "新会话" {
@@ -1296,7 +1532,8 @@ impl MetisView {
                 self.command_dismissed = false;
                 self.command_selected = 0;
                 self.tool_steps_expanded = false;
-                self.access_mode_toggle.close_menu();
+                self.close_composer_menus();
+                self.toolbar_focus.clear();
                 if linked_first_turn {
                     // Keep the locally owned composer contents and the current
                     // epoch so the pending submit result still belongs here.
@@ -1704,6 +1941,13 @@ impl MetisView {
                                     Some(NoticeAction::OpenModelSettings),
                                 );
                             }
+                            SubmitError::WorkspaceUnavailable(message) => {
+                                self.set_notice(
+                                    NoticeLevel::Error,
+                                    message,
+                                    Some(NoticeAction::ChooseWorkspace),
+                                );
+                            }
                             SubmitError::Internal(message) => {
                                 self.set_notice(NoticeLevel::Error, message, None);
                             }
@@ -1766,7 +2010,14 @@ impl MetisView {
                 | OperationKind::RetryLast
                 | OperationKind::ResolveApproval => match result {
                     Ok(()) => self.notice = None,
-                    Err(error) => self.set_notice(NoticeLevel::Error, error, None),
+                    Err(error) => {
+                        let action = if error.contains("工作区不可用") {
+                            Some(NoticeAction::ChooseWorkspace)
+                        } else {
+                            None
+                        };
+                        self.set_notice(NoticeLevel::Error, error, action);
+                    }
                 },
                 OperationKind::CancelActive => {
                     if let Err(error) = result {
@@ -1947,6 +2198,30 @@ impl MetisView {
                     self.translation.error = Some(error);
                 }
             },
+            UiEvent::WorkspaceChanged { result } => {
+                self.workspace_default_pending = false;
+                self.apply_workspace_change(result, window, cx);
+            }
+            UiEvent::WorkspacePick { request_id, result } => {
+                if self.workspace_pick_pending == Some(request_id) {
+                    self.workspace_pick_pending = None;
+                    match result {
+                        Ok(Some(change)) => {
+                            self.apply_workspace_change(Ok(change), window, cx);
+                        }
+                        Ok(None) => {
+                            self.pending_workspace_draft_bind = false;
+                            self.workspace_menu_open = false;
+                            self.active_field = FieldId::Composer;
+                            window.focus(&self.focus_handle);
+                        }
+                        Err(error) => {
+                            self.pending_workspace_draft_bind = false;
+                            self.apply_workspace_change(Err(error), window, cx);
+                        }
+                    }
+                }
+            }
             UiEvent::SessionSearch {
                 request_id,
                 query,
@@ -2489,9 +2764,8 @@ impl MetisView {
         }
         if field == FieldId::Composer {
             self.more_menu_open = false;
-            self.plus_menu_open = false;
-            self.model_menu_open = false;
-            self.access_mode_toggle.close_menu();
+            self.close_composer_menus();
+            self.toolbar_focus.clear();
         }
         self.active_field = field;
         window.focus(&self.focus_handle);
@@ -2690,9 +2964,11 @@ impl MetisView {
         self.command_dismissed = false;
         self.command_selected = 0;
         self.more_menu_open = false;
-        self.plus_menu_open = false;
-        self.model_menu_open = false;
-        self.access_mode_toggle.close_menu();
+        self.close_composer_menus();
+        self.toolbar_focus.clear();
+        self.workspace_pick_pending = None;
+        self.workspace_default_pending = false;
+        self.pending_workspace_draft_bind = false;
         self.temporary_card = None;
         self.hotkey_capture = false;
         self.hotkey_capture_error = None;
@@ -2700,6 +2976,14 @@ impl MetisView {
         self.composer_images.reset();
         self.history_preview = None;
         self.sent_image_drafts.clear();
+        let demo_home = std::env::var_os("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("C:/Users/demo"));
+        self.snapshot.workspace = crate::backend::WorkspaceView {
+            root: demo_home.join(".metis").join("workspace"),
+            is_default: true,
+            available: true,
+        };
         self.snapshot.model = crate::backend::ModelView {
             configured: true,
             active_provider_id: Some("local".into()),
@@ -2967,6 +3251,9 @@ impl MetisView {
     }
 
     fn new_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.close_composer_menus();
+        self.toolbar_focus.clear();
+        self.pending_workspace_draft_bind = false;
         if self.demo_mode {
             self.sim_generation += 1;
             self.simulate_task = None;
@@ -3017,6 +3304,9 @@ impl MetisView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_composer_menus();
+        self.toolbar_focus.clear();
+        self.pending_workspace_draft_bind = false;
         if self.demo_mode {
             self.sim_generation += 1;
             self.simulate_task = None;
@@ -3629,6 +3919,7 @@ impl MetisView {
             || self.plus_menu_open
             || self.model_menu_open
             || self.access_mode_toggle.menu_open()
+            || self.workspace_menu_open
             || self.temporary_card.is_some()
         {
             return;
@@ -4176,6 +4467,16 @@ impl MetisView {
                 cx.notify();
                 return;
             }
+            // IME owns Escape while composing or right after a commit; menus
+            // and the hide shortcut must not steal it.
+            if composing || guard || self.state(self.active_field).is_composing() {
+                return;
+            }
+            if self.workspace_menu_open {
+                self.workspace_menu_open = false;
+                cx.notify();
+                return;
+            }
             if self.access_mode_toggle.menu_open() {
                 self.access_mode_toggle.close_menu();
                 cx.notify();
@@ -4186,14 +4487,19 @@ impl MetisView {
                 cx.notify();
                 return;
             }
+            if self.plus_menu_open {
+                self.plus_menu_open = false;
+                cx.notify();
+                return;
+            }
             let outcome = resolve_esc(EscContext {
-                ime_composing: self.state(self.active_field).is_composing(),
+                ime_composing: false,
                 command_menu_open: self.command_menu_visible(),
                 image_preview_open: self.composer_images.preview_open.is_some()
                     || self.history_preview.is_some(),
                 temporary_card_open: self.temporary_card.is_some()
                     || self.editing_queue_id.is_some(),
-                ime_commit_guard: editable && guard,
+                ime_commit_guard: false,
             });
             match outcome {
                 EscOutcome::ImeConsumed => {}
@@ -4255,6 +4561,146 @@ impl MetisView {
                 }
                 _ => {}
             }
+        }
+
+        if field == FieldId::Composer && !composing && !guard && self.temporary_card.is_none() {
+            if self.workspace_menu_open {
+                match key {
+                    "up" | "down" => {
+                        cx.stop_propagation();
+                        let restore_enabled = !self.snapshot.workspace.is_default;
+                        self.workspace_menu_selection = if key == "down" {
+                            self.workspace_menu_selection.next(restore_enabled)
+                        } else {
+                            self.workspace_menu_selection.previous(restore_enabled)
+                        };
+                        cx.notify();
+                        return;
+                    }
+                    "enter" | "space" => {
+                        cx.stop_propagation();
+                        if !event.is_held {
+                            let action = self.workspace_menu_selection;
+                            self.activate_workspace_action(action, window, cx);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            } else if self.access_mode_toggle.menu_open() {
+                match key {
+                    "up" | "down" | "left" | "right" => {
+                        cx.stop_propagation();
+                        self.access_menu_selected = if self.access_menu_selected.is_full_access() {
+                            AccessMode::Restricted
+                        } else {
+                            AccessMode::FullAccess
+                        };
+                        cx.notify();
+                        return;
+                    }
+                    "enter" | "space" => {
+                        cx.stop_propagation();
+                        if !event.is_held {
+                            let mode = self.access_menu_selected;
+                            self.access_mode_toggle.select(mode);
+                            self.set_access_mode(mode, cx);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            } else if self.plus_menu_open {
+                match key {
+                    "up" | "down" | "left" | "right" => {
+                        cx.stop_propagation();
+                        self.plus_menu_selection =
+                            if self.plus_menu_selection == 0 { 1 } else { 0 };
+                        cx.notify();
+                        return;
+                    }
+                    "enter" | "space" => {
+                        cx.stop_propagation();
+                        if !event.is_held {
+                            let index = self.plus_menu_selection.min(1);
+                            self.activate_plus_menu_action(index, window, cx);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            } else if self.model_menu_open {
+                let len = self.snapshot.model.selectable.len();
+                match key {
+                    "up" | "down" if len > 0 => {
+                        cx.stop_propagation();
+                        self.model_menu_selection = if key == "down" {
+                            (self.model_menu_selection + 1) % len
+                        } else {
+                            (self.model_menu_selection + len - 1) % len
+                        };
+                        cx.notify();
+                        return;
+                    }
+                    "enter" | "space" if len > 0 => {
+                        cx.stop_propagation();
+                        if !event.is_held {
+                            let index = self.model_menu_selection.min(len - 1);
+                            if let Some(item) = self.snapshot.model.selectable.get(index).cloned() {
+                                self.select_model(item.provider_id, item.model_name, window, cx);
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+
+            if key == "tab" && !self.command_menu_visible() {
+                cx.stop_propagation();
+                self.close_composer_menus();
+                if shift {
+                    self.toolbar_focus.focus_previous();
+                } else {
+                    self.toolbar_focus.focus_next();
+                }
+                cx.notify();
+                return;
+            }
+
+            if self.toolbar_focus.focused().is_some()
+                && !self.composer_menu_open()
+                && !self.command_menu_visible()
+            {
+                let control = self.toolbar_focus.focused().expect("checked toolbar focus");
+                match key {
+                    "left" => {
+                        cx.stop_propagation();
+                        self.toolbar_focus.focus(control.previous());
+                        cx.notify();
+                        return;
+                    }
+                    "right" => {
+                        cx.stop_propagation();
+                        self.toolbar_focus.focus(control.next());
+                        cx.notify();
+                        return;
+                    }
+                    "enter" | "space" => {
+                        cx.stop_propagation();
+                        if !event.is_held {
+                            self.activate_toolbar_control(control, window, cx);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if field == FieldId::Composer && self.toolbar_focus.focused().is_some() {
+            self.toolbar_focus.clear();
+            cx.notify();
         }
 
         if key == "enter" {
@@ -4485,9 +4931,7 @@ impl MetisView {
             },
             cx,
             |this, _window, cx| {
-                this.plus_menu_open = false;
-                this.model_menu_open = false;
-                this.access_mode_toggle.close_menu();
+                this.close_composer_menus();
                 this.more_menu_open = !this.more_menu_open;
                 cx.notify();
             },
@@ -6199,14 +6643,28 @@ impl MetisView {
             ))
             .child(input_element);
 
+        let viewport_width = f32::from(window.viewport_size().width);
+        let controls_available = (viewport_width - OUTER_PADDING * 2.0 - 28.0 - 2.0).max(220.0);
+        let controls_gap = if viewport_width < 400.0 { 5.0 } else { 8.0 };
+        let controls_fixed = 28.0 + 28.0 + 30.0 + 5.0 * controls_gap;
+        let controls_flexible = (controls_available - controls_fixed).max(120.0);
+        let workspace_chip_max = (controls_flexible * 0.52).clamp(92.0, 168.0);
+        let model_chip_max =
+            (controls_flexible - workspace_chip_max).clamp(64.0, MODEL_CHIP_MAX_WIDTH);
+
+        let plus_focused = self.toolbar_focus.is_focused(ComposerToolbarControl::Plus);
         let plus_button = div()
             .id("composer-plus")
             .flex_none()
             .size(px(28.0))
             .rounded_full()
-            .bg(surface_subtle())
+            .bg(if plus_focused {
+                accent_soft()
+            } else {
+                surface_subtle()
+            })
             .border_1()
-            .border_color(border())
+            .border_color(if plus_focused { accent() } else { border() })
             .flex()
             .items_center()
             .justify_center()
@@ -6214,77 +6672,158 @@ impl MetisView {
             .active(|style| style.opacity(0.8))
             .cursor_pointer()
             .tooltip(tooltip("更多输入方式（独立翻译 / 粘贴）"))
-            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                this.more_menu_open = false;
-                this.model_menu_open = false;
-                this.access_mode_toggle.close_menu();
-                this.plus_menu_open = !this.plus_menu_open;
-                cx.notify();
-            }))
+            .on_click(cx.listener(
+                |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                    this.activate_toolbar_control(ComposerToolbarControl::Plus, window, cx);
+                },
+            ))
             .child(icons::render_hover_ui_icon(
                 icons::UiIcon::Plus,
                 28.0,
                 13.5,
-                text_secondary(),
+                if plus_focused {
+                    text_primary()
+                } else {
+                    text_secondary()
+                },
                 text_primary(),
             ));
 
         let mode = self.access_mode_toggle.mode();
-        let (access_bg, access_border, access_text, access_label, access_icon) =
+        let (access_bg, access_border, access_text, access_tip, access_icon) =
             if mode.is_full_access() {
                 (
                     access_full_bg(),
                     access_full_border(),
                     access_full_text(),
-                    "完全访问",
-                    icons::UiIcon::Unlock,
+                    "完全访问：本机文件与命令直接放行，免确认弹窗（点击切换）",
+                    icons::UiIcon::ShieldCheck,
                 )
             } else {
                 (
                     access_restricted_bg(),
                     access_restricted_border(),
                     access_restricted_text(),
-                    "限制访问",
-                    icons::UiIcon::Lock,
+                    "限制访问：工作区内直接执行，越界操作再询问（点击切换）",
+                    icons::UiIcon::Shield,
                 )
             };
+        let access_focused = self
+            .toolbar_focus
+            .is_focused(ComposerToolbarControl::AccessMode);
         let access_button = div()
             .id("composer-access-mode")
             .flex_none()
-            .h(px(28.0))
-            .px(px(10.0))
+            .size(px(28.0))
             .rounded_full()
             .bg(access_bg)
             .border_1()
-            .border_color(access_border)
+            .border_color(if access_focused {
+                accent()
+            } else {
+                access_border
+            })
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(5.0))
-            .text_size(px(12.0))
-            .font_family(UI_FONT)
-            .text_color(access_text)
             .hover(|style| style.opacity(0.9))
             .active(|style| style.opacity(0.8))
             .cursor_pointer()
-            .tooltip(tooltip("切换内置工具的访问权限模式"))
+            .tooltip(tooltip(access_tip))
             .on_click(cx.listener(
-                |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                    this.activate_toolbar_control(ComposerToolbarControl::AccessMode, window, cx);
+                },
+            ))
+            .child(icons::render_ui_icon(access_icon, 15.0, 15.0, access_text));
+
+        let workspace = self.snapshot.workspace.clone();
+        let workspace_focused = self
+            .toolbar_focus
+            .is_focused(ComposerToolbarControl::Workspace);
+        let workspace_pending = self.workspace_change_pending();
+        let workspace_pick_active = self.workspace_pick_pending.is_some();
+        let workspace_label =
+            workspace_display_label(&workspace.root, workspace.is_default, workspace.available);
+        let workspace_label: String = if workspace_pick_active {
+            "选择文件夹…".to_string()
+        } else {
+            workspace_label
+        };
+        let workspace_tip = if workspace_pick_active {
+            "正在文件夹选择对话框中…".to_string()
+        } else if workspace_pending {
+            "正在切换工作区…".to_string()
+        } else {
+            workspace_tooltip(&workspace.root, workspace.is_default, workspace.available)
+        };
+        let workspace_text = if !workspace.available {
+            warning()
+        } else if self.workspace_menu_open || workspace_focused {
+            text_primary()
+        } else {
+            text_secondary()
+        };
+        let workspace_bg = if !workspace.available {
+            warning_bg()
+        } else if self.workspace_menu_open {
+            surface_hover()
+        } else if workspace_focused {
+            accent_soft()
+        } else {
+            canvas_transparent()
+        };
+        let workspace_border = if workspace_focused {
+            accent()
+        } else if !workspace.available {
+            warning().opacity(0.55)
+        } else {
+            canvas_transparent()
+        };
+        let workspace_button = div()
+            .id("composer-workspace")
+            .flex_none()
+            .max_w(px(workspace_chip_max))
+            .h(px(28.0))
+            .px(px(7.0))
+            .rounded(px(8.0))
+            .bg(workspace_bg)
+            .border_1()
+            .border_color(workspace_border)
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(12.0))
+            .font_family(UI_FONT)
+            .text_color(workspace_text)
+            .when(!workspace_pending, |el| el.cursor_pointer())
+            .when(workspace_pending, |el| el.opacity(0.72))
+            .hover(|style| style.bg(surface_hover()))
+            .when(!self.workspace_menu_open, |el| {
+                el.tooltip(tooltip_string(workspace_tip))
+            })
+            .on_click(cx.listener(
+                |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                    if this.workspace_change_pending() {
+                        return;
+                    }
                     this.more_menu_open = false;
-                    this.plus_menu_open = false;
                     this.model_menu_open = false;
-                    this.access_mode_toggle.toggle_menu();
+                    this.access_mode_toggle.close_menu();
+                    this.plus_menu_open = false;
+                    this.toolbar_focus.focus(ComposerToolbarControl::Workspace);
+                    this.toggle_workspace_menu();
+                    window.focus(&this.focus_handle);
                     cx.notify();
                 },
             ))
-            .child(icons::render_ui_icon(access_icon, 11.5, 11.5, access_text))
-            .child(access_label)
             .child(icons::render_ui_icon(
-                icons::UiIcon::ChevronDown,
-                10.5,
-                10.5,
-                access_text,
-            ));
+                icons::UiIcon::Folder,
+                12.5,
+                12.5,
+                workspace_text,
+            ))
+            .child(div().min_w(px(0.0)).truncate().child(workspace_label));
 
         let model = self.snapshot.model.clone();
         let model_ready = self.model_ready();
@@ -6309,7 +6848,7 @@ impl MetisView {
         let model_button = div()
             .id("composer-model")
             .flex_none()
-            .max_w(px(MODEL_CHIP_MAX_WIDTH))
+            .max_w(px(model_chip_max))
             .h(px(28.0))
             .px(px(8.0))
             .rounded(px(8.0))
@@ -6343,13 +6882,20 @@ impl MetisView {
                 |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
                     if !this.snapshot.model.selectable.is_empty() {
                         this.more_menu_open = false;
-                        this.plus_menu_open = false;
-                        this.access_mode_toggle.close_menu();
-                        this.model_menu_open = !this.model_menu_open;
+                        this.close_composer_menus();
+                        this.toolbar_focus.clear();
+                        this.model_menu_open = true;
+                        this.model_menu_selection = this
+                            .snapshot
+                            .model
+                            .selectable
+                            .iter()
+                            .position(|item| item.active)
+                            .unwrap_or(0);
                     } else {
                         this.open_settings_tab(SettingsTab::Model);
-                        window.focus(&this.focus_handle);
                     }
+                    window.focus(&this.focus_handle);
                     cx.notify();
                 },
             ))
@@ -6451,10 +6997,11 @@ impl MetisView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(controls_gap))
             .w_full()
             .child(plus_button)
             .child(access_button)
+            .child(workspace_button)
             .child(div().flex_1().min_w(px(0.0)))
             .child(model_button)
             .child(send_stop_button);
@@ -6839,20 +7386,16 @@ impl MetisView {
     }
 
     fn render_plus_menu(&self, composer_height: f32, cx: &mut Context<Self>) -> AnyElement {
+        let translate_selected = self.plus_menu_selection == 0;
+        let paste_selected = self.plus_menu_selection == 1;
         let translate_listener = cx.listener(
             |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
-                this.open_translate_card();
-                window.focus(&this.focus_handle);
-                cx.notify();
+                this.activate_plus_menu_action(0, window, cx);
             },
         );
         let paste_listener = cx.listener(
             |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
-                this.plus_menu_open = false;
-                this.active_field = FieldId::Composer;
-                this.paste_clipboard(window, cx);
-                window.focus(&this.focus_handle);
-                cx.notify();
+                this.activate_plus_menu_action(1, window, cx);
             },
         );
         div()
@@ -6878,6 +7421,12 @@ impl MetisView {
                     .px(px(10.0))
                     .py(px(7.0))
                     .rounded(px(7.0))
+                    .when(translate_selected, |el| {
+                        el.bg(surface_hover()).border_1().border_color(accent())
+                    })
+                    .when(!translate_selected, |el| {
+                        el.border_1().border_color(canvas_transparent())
+                    })
                     .hover(|style| style.bg(surface_hover()))
                     .cursor_pointer()
                     .on_click(translate_listener)
@@ -6906,6 +7455,12 @@ impl MetisView {
                     .px(px(10.0))
                     .py(px(7.0))
                     .rounded(px(7.0))
+                    .when(paste_selected, |el| {
+                        el.bg(surface_hover()).border_1().border_color(accent())
+                    })
+                    .when(!paste_selected, |el| {
+                        el.border_1().border_color(canvas_transparent())
+                    })
                     .hover(|style| style.bg(surface_hover()))
                     .cursor_pointer()
                     .on_click(paste_listener)
@@ -6934,6 +7489,7 @@ impl MetisView {
                     description: &'static str,
                     cx: &mut Context<Self>| {
             let selected = current == mode;
+            let highlighted = self.access_menu_selected == mode;
             let listener = cx.listener(
                 move |this: &mut MetisView,
                       _event: &ClickEvent,
@@ -6958,7 +7514,13 @@ impl MetisView {
                 .px(px(8.0))
                 .py(px(7.0))
                 .rounded(px(8.0))
-                .when(selected, |el| el.bg(surface_hover()))
+                .border_1()
+                .border_color(if highlighted {
+                    accent()
+                } else {
+                    canvas_transparent()
+                })
+                .when(selected || highlighted, |el| el.bg(surface_hover()))
                 .hover(|style| style.bg(surface_hover()))
                 .cursor_pointer()
                 .on_click(listener)
@@ -7029,10 +7591,285 @@ impl MetisView {
             .into_any_element()
     }
 
+    fn render_workspace_menu(
+        &self,
+        composer_height: f32,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let workspace = &self.snapshot.workspace;
+        let pending = self.workspace_change_pending();
+        let has_conversation = self.session_has_conversation();
+        let width = (viewport_width - OUTER_PADDING * 2.0).clamp(220.0, WORKSPACE_MENU_WIDTH);
+        let desired_left = OUTER_PADDING + 14.0 + 28.0 + 8.0 + 28.0 + 8.0;
+        let left = desired_left
+            .min(viewport_width - OUTER_PADDING - width)
+            .max(OUTER_PADDING);
+        let path_text = workspace.root.display().to_string();
+        let path_text = if path_text.trim().is_empty() {
+            "默认工作区".to_string()
+        } else {
+            path_text
+        };
+        let path_chars = (((width - 24.0) / 7.2).floor() as usize).max(12);
+        let wrapped_path = wrap_workspace_path(&path_text, path_chars);
+        let pick_selected = self.workspace_menu_selection == WorkspaceMenuAction::PickFolder;
+        let restore_selected = self.workspace_menu_selection == WorkspaceMenuAction::RestoreDefault;
+        let restore_enabled = !workspace.is_default && !pending;
+        let pick_listener = cx.listener(
+            |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                this.activate_workspace_action(WorkspaceMenuAction::PickFolder, window, cx);
+            },
+        );
+        let restore_listener = cx.listener(
+            |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                this.activate_workspace_action(WorkspaceMenuAction::RestoreDefault, window, cx);
+            },
+        );
+        let mut path_box = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .rounded(px(8.0))
+            .bg(surface_subtle())
+            .border_1()
+            .border_color(divider())
+            .px(px(9.0))
+            .py(px(7.0))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_family(UI_FONT)
+                    .text_color(text_muted())
+                    .child(if workspace.is_default {
+                        "当前工作区 · 默认"
+                    } else if workspace.available {
+                        "当前工作区"
+                    } else {
+                        "当前工作区 · 不可用"
+                    }),
+            );
+        for line in wrapped_path.lines() {
+            path_box = path_box.child(
+                div()
+                    .text_size(px(11.5))
+                    .font_family(MONO_FONT)
+                    .text_color(if workspace.available {
+                        text_primary()
+                    } else {
+                        warning()
+                    })
+                    .child(line.to_string()),
+            );
+        }
+        let mut menu = div()
+            .id("workspace-menu")
+            .absolute()
+            .left(px(left))
+            .bottom(px(composer_height + 14.0 + 8.0))
+            .w(px(width))
+            .rounded(px(12.0))
+            .bg(popup_bg())
+            .border_1()
+            .border_color(popup_border())
+            .p(px(5.0))
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .occlude()
+            .shadow(shadow_popup())
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(4.0))
+                    .pb(px(2.0))
+                    .text_size(px(11.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_muted())
+                    .child("会话工作区"),
+            )
+            .child(div().px(px(4.0)).child(path_box));
+        if !workspace.available {
+            menu = menu.child(
+                div()
+                    .mx(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .rounded(px(8.0))
+                    .bg(warning_bg())
+                    .border_1()
+                    .border_color(warning().opacity(0.35))
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_family(UI_FONT)
+                            .text_color(warning())
+                            .child("工作区不可用"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_secondary())
+                            .child("原文件夹不存在或无法访问。请重新选择文件夹；不会自动回退到默认工作区。"),
+                    ),
+            );
+        }
+        let pick_title = if workspace.available {
+            "选择文件夹…"
+        } else {
+            "重新选择文件夹…"
+        };
+        let pick_description = if has_conversation {
+            "将新建会话并使用所选文件夹，原草稿与历史保留"
+        } else {
+            "更改当前会话的工作区，草稿保留"
+        };
+        let pick_row = div()
+            .id("workspace-menu-pick")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .px(px(8.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(if pick_selected {
+                surface_hover()
+            } else {
+                canvas_transparent()
+            })
+            .border_1()
+            .border_color(if pick_selected {
+                accent()
+            } else {
+                canvas_transparent()
+            })
+            .when(!pending, |el| {
+                el.hover(|style| style.bg(surface_hover()))
+                    .cursor_pointer()
+                    .on_click(pick_listener)
+            })
+            .child(icons::render_ui_icon(
+                icons::UiIcon::Folder,
+                15.0,
+                14.0,
+                text_primary(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_primary())
+                            .child(pick_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_muted())
+                            .child(pick_description),
+                    ),
+            );
+        let restore_title_color = if restore_enabled {
+            text_primary()
+        } else {
+            text_muted()
+        };
+        let restore_description = if workspace.is_default {
+            "当前已使用默认工作区"
+        } else if has_conversation {
+            "新建会话并使用内置默认工作区，原草稿与历史保留"
+        } else {
+            "恢复为内置默认工作区，当前草稿保留"
+        };
+        let restore_highlighted = restore_selected && restore_enabled;
+        let restore_row = div()
+            .id("workspace-menu-restore")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .px(px(8.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(if restore_highlighted {
+                surface_hover()
+            } else {
+                canvas_transparent()
+            })
+            .border_1()
+            .border_color(if restore_highlighted {
+                accent()
+            } else {
+                canvas_transparent()
+            })
+            .when(restore_enabled, |el| {
+                el.hover(|style| style.bg(surface_hover()))
+                    .cursor_pointer()
+                    .on_click(restore_listener)
+            })
+            .child(icons::render_ui_icon(
+                icons::UiIcon::Folder,
+                15.0,
+                14.0,
+                restore_title_color,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_family(UI_FONT)
+                            .text_color(restore_title_color)
+                            .child("恢复默认工作区"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_muted())
+                            .child(restore_description),
+                    ),
+            );
+        menu.child(pick_row)
+            .child(restore_row)
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(1.0))
+                    .pb(px(3.0))
+                    .text_size(px(10.5))
+                    .font_family(UI_FONT)
+                    .text_color(text_muted())
+                    .child("↑/↓ 选择 · Enter 确认 · Esc 关闭"),
+            )
+            .into_any_element()
+    }
+
     fn render_model_menu(&self, composer_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let items = self.snapshot.model.selectable.clone();
         let mut rows: Vec<AnyElement> = Vec::new();
         for (index, item) in items.into_iter().enumerate() {
+            let highlighted = self.model_menu_selection == index;
             let provider_id = item.provider_id.clone();
             let model_name = item.model_name.clone();
             let short = model_short_name(&item.model_name, 28);
@@ -7060,7 +7897,13 @@ impl MetisView {
                     .px(px(8.0))
                     .py(px(6.5))
                     .rounded(px(8.0))
-                    .when(item.active, |el| el.bg(surface_hover()))
+                    .border_1()
+                    .border_color(if highlighted {
+                        accent()
+                    } else {
+                        canvas_transparent()
+                    })
+                    .when(item.active || highlighted, |el| el.bg(surface_hover()))
                     .hover(|style| style.bg(surface_hover()))
                     .cursor_pointer()
                     .on_click(listener)
@@ -9694,6 +10537,7 @@ impl MetisView {
                 NoticeAction::OpenMcpSettings => "配置 MCP",
                 NoticeAction::RetryLast => "重试",
                 NoticeAction::ContinueQueue => "继续队列",
+                NoticeAction::ChooseWorkspace => "选择工作区",
             };
             let listener = cx.listener(
                 move |this,
@@ -9720,6 +10564,11 @@ impl MetisView {
                             if let Err(error) = this.runtime.resume_queue(session_id) {
                                 this.set_notice(NoticeLevel::Error, error, None);
                             }
+                        }
+                        NoticeAction::ChooseWorkspace => {
+                            this.more_menu_open = false;
+                            this.open_workspace_menu();
+                            window.focus(&this.focus_handle);
                         }
                     }
                     cx.notify();
@@ -10227,6 +11076,7 @@ impl MetisView {
             || self.plus_menu_open
             || self.model_menu_open
             || self.access_mode_toggle.menu_open()
+            || self.workspace_menu_open
             || self.temporary_card.is_some();
         if any_overlay {
             let backdrop = div()
@@ -10241,15 +11091,20 @@ impl MetisView {
                     MouseButton::Left,
                     cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
                         this.more_menu_open = false;
-                        this.plus_menu_open = false;
-                        this.model_menu_open = false;
-                        this.access_mode_toggle.close_menu();
+                        this.close_composer_menus();
                         this.close_temporary_card();
                         cx.notify();
                     }),
                 )
                 .into_any_element();
             overlays.push(backdrop);
+        }
+        if self.workspace_menu_open {
+            overlays.push(self.render_workspace_menu(
+                composer_height,
+                f32::from(window.viewport_size().width),
+                cx,
+            ));
         }
         if self.access_mode_toggle.menu_open() {
             overlays.push(self.render_access_menu(composer_height, cx));

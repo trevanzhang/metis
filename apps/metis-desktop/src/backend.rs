@@ -75,17 +75,20 @@ fn build_chat_system_prompt(
         ),
         None => format!("当前运行：Metis v{}。", env!("CARGO_PKG_VERSION")),
     };
+    let workspace = paths.workspace_dir.display();
     let env_line = if cfg!(windows) {
-        "环境：Windows，Shell 为 PowerShell，工作区：~/.metis/workspace/。"
+        format!("环境：Windows，Shell 为 PowerShell，工作区：{workspace}。")
     } else if cfg!(target_os = "macos") {
-        "环境：macOS，Shell 为 bash/sh，工作区：~/.metis/workspace/。"
+        format!("环境：macOS，Shell 为 bash/sh，工作区：{workspace}。")
     } else {
-        "环境：Unix，Shell 为 bash/sh，工作区：~/.metis/workspace/。"
+        format!("环境：Unix，Shell 为 bash/sh，工作区：{workspace}。")
     };
     let access_line = if access_mode.is_full_access() {
-        "当前访问模式：完全访问（FullAccess）——本机文件与命令操作默认放行；~/.metis/config.toml 仅允许只读禁止修改，%LOCALAPPDATA%\\metis\\ 及毁灭性命令仍受硬保护。"
+        "当前访问模式：完全访问（FullAccess）——本机文件与命令操作默认放行；~/.metis/config.toml 仅允许只读禁止修改，%LOCALAPPDATA%\\metis\\ 及毁灭性命令仍受硬保护。".to_string()
     } else {
-        "当前访问模式：限制访问（Restricted）——工作区 ~/.metis/workspace/ 读写、常规只读查询（含只读 ~/.metis/config.toml）、记忆写入与技能读取默认放行；越界写入、修改 SOUL.md 或技能文件、系统变更命令会暂停等待用户审批；禁止修改 ~/.metis/config.toml 或访问 %LOCALAPPDATA%\\metis\\。"
+        format!(
+            "当前访问模式：限制访问（Restricted）——工作区 {workspace} 读写、常规只读查询（含只读 ~/.metis/config.toml）、记忆写入与技能读取默认放行；越界写入、修改 SOUL.md 或技能文件、系统变更命令会暂停等待用户审批；禁止修改 ~/.metis/config.toml 或访问 %LOCALAPPDATA%\\metis\\。"
+        )
     };
     let search_hint = if mcp_connected {
         "MCP 联网搜索工具已连接，联网查询优先使用 MCP 工具，也可按需通过 builtin__shell 访问网络。"
@@ -95,7 +98,7 @@ fn build_chat_system_prompt(
         "未连接专用 MCP 联网搜索工具，但仍可通过 builtin__shell（如 curl）或已安装的联网技能访问网络（限制访问模式下发起网络命令会先请求用户确认）。"
     };
     let mut prompt = format!(
-        "你是 Metis（墨提斯），独立运行在本机的原生桌面端 Agent，拥有自己的主目录 ~/.metis/、工作区 ~/.metis/workspace/、长期记忆与技能体系；你不是 Orca、Claude Code、Codex 或其他任何工具的子会话或附庸。\n\
+        "你是 Metis（墨提斯），独立运行在本机的原生桌面端 Agent，拥有自己的主目录 ~/.metis/、工作区 {workspace}、长期记忆与技能体系；你不是 Orca、Claude Code、Codex 或其他任何工具的子会话或附庸。\n\
 用用户的语言简洁回答；不要啰嗦、不要提前预告步骤。\n\
 {runtime_line}\n\
 {env_line}\n\
@@ -114,6 +117,13 @@ fn build_chat_system_prompt(
         prompt.push_str(&skills);
     }
     prompt
+}
+
+fn workspace_unavailable_message(root: &Path) -> String {
+    format!(
+        "工作区不可用：{}（文件夹不存在或无法访问）。请点击输入框下方的工具栏重新选择文件夹。",
+        root.display()
+    )
 }
 
 fn skill_item_from_entry(skill: &SkillEntry) -> SkillMenuItem {
@@ -399,6 +409,24 @@ pub struct HotkeyView {
     pub alternatives: Vec<String>,
 }
 
+/// Resolved workspace root for the active session. `available` is computed
+/// from the filesystem on background lanes; the UI only reads this snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceView {
+    pub root: PathBuf,
+    pub is_default: bool,
+    pub available: bool,
+}
+
+/// Result of changing a session's workspace root (in place before the first
+/// message, or by creating a new session once history exists).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceChangeView {
+    pub session_id: String,
+    pub created_new: bool,
+    pub workspace: WorkspaceView,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     pub id: String,
@@ -462,6 +490,7 @@ pub struct SessionView {
     pub retryable: bool,
     pub pending_approval: Option<PendingApprovalView>,
     pub meter: ContextMeter,
+    pub workspace: WorkspaceView,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -473,6 +502,7 @@ pub struct StateSnapshot {
     pub mcp: McpView,
     pub hotkey: HotkeyView,
     pub access_mode: AccessMode,
+    pub workspace: WorkspaceView,
     pub recovery: RecoveryReport,
     pub memory_skills: MemorySkillsSnapshot,
 }
@@ -513,6 +543,11 @@ impl StateSnapshot {
                 alternatives: Vec::new(),
             },
             access_mode: AccessMode::Restricted,
+            workspace: WorkspaceView {
+                root: PathBuf::new(),
+                is_default: true,
+                available: false,
+            },
             recovery: RecoveryReport::default(),
             memory_skills: MemorySkillsSnapshot::default(),
         }
@@ -532,6 +567,7 @@ pub enum NoticeAction {
     OpenMcpSettings,
     RetryLast,
     ContinueQueue,
+    ChooseWorkspace,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -650,6 +686,9 @@ pub enum SubmitError {
     /// The active model is known to reject image input; rejected before any
     /// request or session mutation so the caller keeps its draft.
     VisionUnsupported(String),
+    /// The session workspace folder is missing or inaccessible; rejected
+    /// without falling back to the default workspace.
+    WorkspaceUnavailable(String),
     Internal(String),
 }
 
@@ -659,6 +698,7 @@ impl std::fmt::Display for SubmitError {
             SubmitError::Empty => write!(f, "消息内容不能为空"),
             SubmitError::ModelNotConfigured(message)
             | SubmitError::VisionUnsupported(message)
+            | SubmitError::WorkspaceUnavailable(message)
             | SubmitError::Internal(message) => {
                 write!(f, "{message}")
             }
@@ -1130,6 +1170,118 @@ impl Backend {
             .map_err(|error| format!("切换活跃会话失败：{error}"))?;
         self.inner.emit_snapshot();
         Ok(())
+    }
+
+    /// Change the workspace root for a session.
+    ///
+    /// - Before the first message (including a draft-only session), the
+    ///   session is updated in place and its draft/history are untouched.
+    /// - Once the session has any message, active run, or queued message, a
+    ///   new session is created with the selected root and becomes active; the
+    ///   original session keeps its workspace, draft, history and runs.
+    /// - `folder = None` restores the built-in default workspace.
+    /// - Invalid, missing, or protected directories are rejected before any
+    ///   state mutation. A stored root that later disappears is never silently
+    ///   replaced by the default.
+    pub fn set_session_workspace(
+        &self,
+        session_id: Option<&str>,
+        folder: Option<&Path>,
+    ) -> Result<WorkspaceChangeView, String> {
+        let _lifecycle = lock(&self.inner.lifecycle_lock);
+        let selected = match folder {
+            Some(path) => self
+                .inner
+                .paths
+                .validate_workspace_root(path, self.inner.shared_skills_dir.as_deref())
+                .map_err(|error| error.to_string())?,
+            None => {
+                let default_root = self.inner.paths.default_workspace_root();
+                std::fs::create_dir_all(&default_root)
+                    .map_err(|error| format!("创建默认工作区失败：{error}"))?;
+                self.inner
+                    .paths
+                    .validate_workspace_root(&default_root, self.inner.shared_skills_dir.as_deref())
+                    .map_err(|error| error.to_string())?
+            }
+        };
+        let stored = if selected.is_default {
+            None
+        } else {
+            Some(selected.path.clone())
+        };
+        let target_id = match session_id.filter(|id| !id.is_empty()) {
+            Some(id) => {
+                if self.inner.coordinator.session(id).is_none() {
+                    match self.inner.store.get_session(id) {
+                        Ok(Some(session)) => self.inner.coordinator.register_session(session),
+                        Ok(None) => return Err(format!("会话不存在：{id}")),
+                        Err(error) => return Err(format!("读取会话失败：{error}")),
+                    }
+                }
+                id.to_string()
+            }
+            None => match self.inner.coordinator.active_session_id() {
+                Some(id) if self.inner.coordinator.session(&id).is_some() => id,
+                _ => self.inner.create_default_session()?,
+            },
+        };
+        let messages = self
+            .inner
+            .store
+            .list_messages(&target_id)
+            .map_err(|error| format!("读取历史失败：{error}"))?;
+        let active_run = self
+            .inner
+            .coordinator
+            .active_run(&target_id)
+            .map_err(|error| format!("读取运行状态失败：{error}"))?;
+        let queued = self
+            .inner
+            .coordinator
+            .queued_messages(&target_id)
+            .unwrap_or_default();
+        let has_conversation = !messages.is_empty() || active_run.is_some() || !queued.is_empty();
+        let (result_session_id, created_new) = if has_conversation {
+            let mut session = SessionInfo::new(DEFAULT_SESSION_TITLE, Utc::now());
+            session.workspace_root = stored.clone();
+            self.inner
+                .store
+                .insert_session(&session)
+                .map_err(|error| format!("创建会话失败：{error}"))?;
+            self.inner.coordinator.register_session(session.clone());
+            self.inner
+                .store
+                .switch_active_session(&session.id, None)
+                .map_err(|error| format!("切换活跃会话失败：{error}"))?;
+            self.inner
+                .coordinator
+                .switch_session(&session.id)
+                .map_err(|error| format!("切换活跃会话失败：{error}"))?;
+            (session.id, true)
+        } else {
+            self.inner
+                .store
+                .update_session_workspace(&target_id, stored.as_deref())
+                .map_err(|error| format!("保存工作区失败：{error}"))?;
+            self.inner
+                .coordinator
+                .set_session_workspace(&target_id, stored.clone())
+                .map_err(|error| format!("保存工作区失败：{error}"))?;
+            (target_id, false)
+        };
+        let workspace = self
+            .inner
+            .coordinator
+            .session(&result_session_id)
+            .map(|session| self.inner.workspace_view(session.workspace_root.as_deref()))
+            .unwrap_or_else(|| self.inner.workspace_view(stored.as_deref()));
+        self.inner.emit_snapshot();
+        Ok(WorkspaceChangeView {
+            session_id: result_session_id,
+            created_new,
+            workspace,
+        })
     }
 
     /// Search real SQLite history. Empty query lists all sessions.
@@ -1771,6 +1923,9 @@ impl Backend {
             .ensure_active_session(&trimmed)
             .map_err(SubmitError::Internal)?;
         let session_id = session.id.clone();
+        self.inner
+            .workspace_paths_for_session(&session_id)
+            .map_err(SubmitError::WorkspaceUnavailable)?;
         let history = self
             .inner
             .store
@@ -2028,6 +2183,7 @@ impl Backend {
 
     /// Resume the session queue and automatically dispatch the head item.
     pub fn resume_queue(&self, session_id: &str) -> Result<(), String> {
+        self.inner.workspace_paths_for_session(session_id)?;
         self.inner
             .coordinator
             .resume_queue(session_id)
@@ -2083,6 +2239,7 @@ impl Backend {
             return Err(message);
         }
         let history = messages[..index].to_vec();
+        self.inner.workspace_paths_for_session(session_id)?;
         let run = self
             .inner
             .coordinator
@@ -2149,6 +2306,7 @@ impl Backend {
         if coordinator_active {
             return Err("当前会话正在生成，请先停止后再重做".to_string());
         }
+        self.inner.workspace_paths_for_session(session_id)?;
 
         let existing_messages = self
             .inner
@@ -2536,6 +2694,70 @@ impl BackendInner {
         fresh
     }
 
+    fn workspace_view(&self, stored: Option<&Path>) -> WorkspaceView {
+        let status = self.paths.workspace_status(stored);
+        let available = status.available
+            && self
+                .paths
+                .validate_workspace_root(&status.root, self.shared_skills_dir.as_deref())
+                .is_ok();
+        WorkspaceView {
+            root: status.root,
+            is_default: status.is_default,
+            available,
+        }
+    }
+
+    fn session_info(&self, session_id: &str) -> Result<SessionInfo, String> {
+        if let Some(session) = self.coordinator.session(session_id) {
+            return Ok(session);
+        }
+        self.store
+            .get_session(session_id)
+            .map_err(|error| format!("读取会话失败：{error}"))?
+            .ok_or_else(|| format!("会话不存在：{session_id}"))
+    }
+
+    /// Workspace-scoped paths for a session whose root is currently usable.
+    /// Revalidates the persisted root (including symlink resolution) on every
+    /// run start/dispatch so a folder swapped for a protected path later is
+    /// reported as unavailable instead of widening workspace privileges.
+    fn workspace_paths_for_session(&self, session_id: &str) -> Result<AppPaths, String> {
+        let session = self.session_info(session_id)?;
+        let stored = session.workspace_root.as_deref();
+        let status = self.paths.workspace_status(stored);
+        if !status.available {
+            return Err(workspace_unavailable_message(&status.root));
+        }
+        let validated = self
+            .paths
+            .validate_workspace_root(&status.root, self.shared_skills_dir.as_deref())
+            .map_err(|error| {
+                format!(
+                    "工作区不可用：{}（{error}）。请点击输入框下方的工具栏重新选择文件夹。",
+                    status.root.display()
+                )
+            })?;
+        let mut paths = self.paths.with_workspace_root(stored);
+        paths.workspace_dir = validated.path;
+        Ok(paths)
+    }
+
+    fn create_default_session(&self) -> Result<String, String> {
+        let session = self
+            .store
+            .create_session(DEFAULT_SESSION_TITLE)
+            .map_err(|error| format!("创建会话失败：{error}"))?;
+        self.coordinator.register_session(session.clone());
+        self.store
+            .switch_active_session(&session.id, None)
+            .map_err(|error| format!("切换活跃会话失败：{error}"))?;
+        self.coordinator
+            .switch_session(&session.id)
+            .map_err(|error| format!("切换活跃会话失败：{error}"))?;
+        Ok(session.id)
+    }
+
     fn emit(&self, event: BackendEvent) {
         let _ = self.event_tx.send(event);
     }
@@ -2582,6 +2804,10 @@ impl BackendInner {
         let current = active_session_id
             .as_deref()
             .and_then(|session_id| self.build_session_view(session_id, messages, runs));
+        let workspace = current
+            .as_ref()
+            .map(|view| view.workspace.clone())
+            .unwrap_or_else(|| self.workspace_view(None));
         let memory_skills = self.memory_skills(false).view.clone();
         StateSnapshot {
             active_session_id,
@@ -2594,6 +2820,7 @@ impl BackendInner {
                 alternatives: config.hotkey.alternatives,
             },
             access_mode: self.access_mode(),
+            workspace,
             recovery,
             memory_skills,
         }
@@ -2865,12 +3092,14 @@ impl BackendInner {
             estimated_tokens,
             last_turn_ms,
         };
+        let workspace = self.workspace_view(session.workspace_root.as_deref());
         Some(SessionView {
             id: session.id,
             title: session.title,
             created_at: session.created_at,
             updated_at: session.updated_at,
             scroll_anchor: session.scroll_anchor,
+            workspace,
             draft,
             draft_attachments,
             draft_next_number,
@@ -3342,6 +3571,10 @@ impl BackendInner {
         attachments: Vec<ImageAttachment>,
         history: Vec<ChatMessage>,
     ) -> Result<(), String> {
+        // Bind this run to the session workspace root at start time. Active
+        // and queued runs keep using the original root even if the UI later
+        // switches the active session to a different folder.
+        let workspace_paths = self.workspace_paths_for_session(session_id)?;
         // Expand a leading `/skill-name [request]` only for the model request;
         // the persisted user message keeps the raw text.
         let assets = self.memory_skills(true);
@@ -3368,7 +3601,13 @@ impl BackendInner {
             .upsert_run(&run)
             .map_err(|error| format!("保存运行状态失败：{error}"))?;
 
-        let adapter = match self.build_chat_adapter(config, api_key, session_id, &assets.catalog) {
+        let adapter = match self.build_chat_adapter(
+            config,
+            api_key,
+            session_id,
+            &assets.catalog,
+            &workspace_paths,
+        ) {
             Ok(adapter) => adapter,
             Err(error) => {
                 let message = format!("无法启动模型请求：{error}");
@@ -3485,6 +3724,27 @@ impl BackendInner {
             self.emit_snapshot();
             return Ok(false);
         };
+        let queue_ready = self
+            .coordinator
+            .queue_state(session_id)
+            .map(|state| state == QueueState::Active)
+            .unwrap_or(false)
+            && !self
+                .coordinator
+                .queued_messages(session_id)
+                .unwrap_or_default()
+                .is_empty();
+        if queue_ready && let Err(error) = self.workspace_paths_for_session(session_id) {
+            let _ = self.coordinator.pause_queue(session_id);
+            let _ = self.store.set_queue_paused(session_id, true);
+            self.emit(BackendEvent::Notice(Notice {
+                level: NoticeLevel::Warning,
+                message: format!("队列已暂停：{error}"),
+                action: Some(NoticeAction::ChooseWorkspace),
+            }));
+            self.emit_snapshot();
+            return Ok(false);
+        }
         let Some(dispatch) = self
             .coordinator
             .dispatch_next(session_id)
@@ -3540,6 +3800,7 @@ impl BackendInner {
         api_key: &str,
         session_id: &str,
         catalog: &SkillCatalog,
+        workspace_paths: &AppPaths,
     ) -> Result<Arc<AgentAdapter>, String> {
         let (mcp_policy, service, mcp_connected) = {
             let runtime = lock(&self.runtime);
@@ -3561,14 +3822,14 @@ impl BackendInner {
         .with_timeout(MODEL_PROVIDER_TIMEOUT)
         .with_image_input(self.provider_supports_images(&active_model))
         .with_system_prompt(build_chat_system_prompt(
-            &self.paths,
+            workspace_paths,
             catalog,
             self.access_mode(),
             mcp_connected,
             Some(&active_model),
         ));
         let policy: Arc<dyn ToolPolicy> = Arc::new(
-            MetisToolPolicy::new(self.paths.clone())
+            MetisToolPolicy::new(workspace_paths.clone())
                 .with_shared_skills_dir(self.shared_skills_dir.clone())
                 .with_access_mode(Arc::clone(&self.access_mode))
                 .with_mcp_policy(mcp_policy),
@@ -3598,7 +3859,7 @@ impl BackendInner {
             .with_mcp_service(service)
             .with_approval_handler(Arc::new(DesktopApprovalHandler::new(self, session_id)));
         for registration in builtin_tool_registrations_with_secrets(
-            &self.paths,
+            workspace_paths,
             Arc::new(RwLock::new(active_secrets)),
         ) {
             adapter_config = adapter_config.with_registration(registration);

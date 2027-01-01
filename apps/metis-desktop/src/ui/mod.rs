@@ -69,12 +69,12 @@ use crate::state::{
     DisplayMessage, EditingUserMessage, EnterAction, EscContext, EscOutcome, FICTIONAL_LONG_DRAFT,
     MODEL_LABEL_MAX_CHARS, MODEL_SETTINGS_COMMAND, MessageActionState, QueueModel, ReadingState,
     ResumeSession, SKILLS_SETTINGS_COMMAND, SlashMenuEntry, TextSelection, ToolbarFocusState,
-    WorkspaceMenuAction, apply_stream_delta, command_menu_open, fictional_resume_messages,
-    fictional_resume_sessions, fictional_running_messages, filter_model_menu_items,
-    is_model_command_input, model_short_name, model_tooltip, parse_command_input, resolve_enter,
-    resolve_esc, scroll_offset_for_message_top, should_show_welcome,
-    slash_menu_entries_with_models, truncate_single_line, workspace_display_label,
-    workspace_tooltip, wrap_workspace_path,
+    WorkspaceMenuAction, apply_stream_delta, command_menu_open, edit_can_submit, edit_footer_hint,
+    edit_has_non_workspace_attachments, fictional_resume_messages, fictional_resume_sessions,
+    fictional_running_messages, filter_model_menu_items, is_model_command_input, model_short_name,
+    model_tooltip, parse_command_input, resolve_enter, resolve_esc, scroll_offset_for_message_top,
+    should_cancel_edit_on_esc, should_show_welcome, slash_menu_entries_with_models,
+    truncate_single_line, workspace_display_label, workspace_tooltip, wrap_workspace_path,
 };
 use composer_images::{
     ComposerState, DecodedImage, PreparedClipboard, THUMB_SIZE, decode_attachment_preview,
@@ -3927,6 +3927,11 @@ impl MetisView {
         };
         let content = message.content.clone();
         let original_attachments = message.attachments.clone();
+        // Queue editing is tracked in `EscContext.temporary_card_open`; leaving
+        // it active would make Esc close the queue edit before this edit card.
+        if self.editing_queue_id.is_some() {
+            self.cancel_queue_edit(cx);
+        }
 
         let field_state = self.state_mut(FieldId::MessageEdit);
         field_state.set_content(&content);
@@ -4183,6 +4188,15 @@ impl MetisView {
             .editing_message
             .as_ref()
             .is_some_and(|editing| editing.submitting);
+        let has_non_workspace_attachments = self
+            .editing_message
+            .as_ref()
+            .is_some_and(|editing| edit_has_non_workspace_attachments(&editing.attachments));
+        let can_submit = edit_can_submit(
+            &self.state(FieldId::MessageEdit).content,
+            has_non_workspace_attachments,
+            submitting,
+        );
         let focused =
             self.active_field == FieldId::MessageEdit && self.focus_handle.is_focused(window);
 
@@ -4217,10 +4231,11 @@ impl MetisView {
 
         let hint = div()
             .flex_none()
+            .min_w(px(0.0))
             .text_size(px(11.5))
             .font_family(UI_FONT)
             .text_color(text_muted())
-            .child("Enter 重发 · Esc 取消");
+            .child(edit_footer_hint(bubble_width));
 
         let cancel_button = Self::action_button(
             "message-edit-cancel",
@@ -4239,7 +4254,7 @@ impl MetisView {
             } else {
                 "重新发送"
             },
-            !submitting,
+            can_submit,
             true,
             cx,
             |this, window, cx| {
@@ -4252,7 +4267,7 @@ impl MetisView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(8.0))
             .child(hint)
             .child(
                 div()
@@ -5096,6 +5111,9 @@ impl MetisView {
             match outcome {
                 EscOutcome::ImeConsumed => {}
                 EscOutcome::CancelEditMessage => {
+                    if !should_cancel_edit_on_esc(self.editing_message.as_ref()) {
+                        return;
+                    }
                     self.cancel_edit_user_message(window, cx);
                 }
                 EscOutcome::CloseCommandMenu => {
@@ -11615,5 +11633,17 @@ mod tests {
             let conv_width = (window_width - OUTER_PADDING * 2.0).max(80.0);
             assert!((bubble - (conv_width * 0.88).min(conv_width).max(160.0)).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn message_edit_hint_switches_before_footer_overcrowds_at_min_width() {
+        let min_bubble = message_edit_bubble_width(360.0);
+        assert!((min_bubble - 281.6).abs() < 0.05, "min_bubble={min_bubble}");
+        // 255.6px is the inner content width after 26px of border + padding.
+        assert!((min_bubble - 26.0 - 255.6).abs() < 0.05);
+        assert_eq!(edit_footer_hint(min_bubble), "Enter 重发");
+        let default_bubble = message_edit_bubble_width(480.0);
+        assert!(default_bubble >= 320.0);
+        assert_eq!(edit_footer_hint(default_bubble), "Enter 重发 · Esc 取消");
     }
 }

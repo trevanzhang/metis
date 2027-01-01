@@ -72,6 +72,47 @@ pub struct EditingUserMessage {
     pub request_id: u64,
 }
 
+/// Whether `Esc` should discard the inline user prompt edit right now.
+/// While a revision is submitting the card must stay open so the backend
+/// result (success or error) is never swallowed, matching the disabled
+/// cancel button.
+pub fn should_cancel_edit_on_esc(editing: Option<&EditingUserMessage>) -> bool {
+    editing.is_some_and(|edit| !edit.submitting)
+}
+
+/// Whether any retained attachment is not an inline workspace reference
+/// (i.e. pasted image or external file snapshot that survives text-only edits).
+pub fn edit_has_non_workspace_attachments(attachments: &[ImageAttachment]) -> bool {
+    attachments.iter().any(|attachment| {
+        !matches!(
+            attachment.source,
+            Some(metis_core::FileSource::Workspace { .. })
+        )
+    })
+}
+
+/// Whether the edit card's primary resend button is enabled. Empty or
+/// whitespace-only text is only submittable when non-workspace attachments
+/// (images, external files) remain attached.
+pub fn edit_can_submit(
+    content: &str,
+    has_non_workspace_attachments: bool,
+    submitting: bool,
+) -> bool {
+    !submitting && (!content.trim().is_empty() || has_non_workspace_attachments)
+}
+
+/// Footer hint label for the inline edit card. At the 360px minimum window
+/// width the full hint plus two buttons would crowd the footer, so bubbles
+/// narrower than 320px use the short label.
+pub fn edit_footer_hint(bubble_width: f32) -> &'static str {
+    if bubble_width < 320.0 {
+        "Enter 重发"
+    } else {
+        "Enter 重发 · Esc 取消"
+    }
+}
+
 /// Maximum character width of the composer model short-name label.
 pub const MODEL_LABEL_MAX_CHARS: usize = 22;
 
@@ -1736,6 +1777,107 @@ mod tests {
             }),
             EscOutcome::ImeConsumed
         );
+    }
+
+    #[test]
+    fn edit_esc_submit_gate_and_footer_hint_rules() {
+        use metis_core::FileSource;
+
+        let mut editing = EditingUserMessage {
+            session_id: "s1".into(),
+            message_id: "u1".into(),
+            original_content: "原提问".into(),
+            attachments: Vec::new(),
+            submitting: false,
+            request_id: 1,
+        };
+        // Idle edit card: Esc cancels the edit (and never reaches HideWindow
+        // because `edit_message_open` resolves to `CancelEditMessage`).
+        assert!(should_cancel_edit_on_esc(Some(&editing)));
+        assert_eq!(
+            resolve_esc(EscContext {
+                edit_message_open: true,
+                ..Default::default()
+            }),
+            EscOutcome::CancelEditMessage
+        );
+        // Submitting edit card: Esc is swallowed so backend errors/success
+        // for this request are not discarded; the card must not resolve to
+        // `HideWindow` either (`edit_message_open` stays true).
+        editing.submitting = true;
+        assert!(!should_cancel_edit_on_esc(Some(&editing)));
+        assert_eq!(
+            resolve_esc(EscContext {
+                edit_message_open: true,
+                ..Default::default()
+            }),
+            EscOutcome::CancelEditMessage
+        );
+        assert!(!should_cancel_edit_on_esc(None));
+
+        // Attachment classification: workspace refs are stripped when their
+        // token disappears; pasted images and external files remain.
+        let workspace_att = ImageAttachment {
+            source: Some(FileSource::Workspace {
+                root: std::path::PathBuf::from("C:/ws"),
+                relative: "src/main.rs".into(),
+            }),
+            id: "ws-1".into(),
+            number: 1,
+            mime_type: "application/x-metis-reference".into(),
+            width: 0,
+            height: 0,
+            bytes: Vec::new(),
+            reference: None,
+        };
+        let image_att = ImageAttachment {
+            source: None,
+            id: "img-1".into(),
+            number: 1,
+            mime_type: "image/png".into(),
+            width: 10,
+            height: 10,
+            bytes: vec![1],
+            reference: None,
+        };
+        let external_att = ImageAttachment {
+            source: Some(FileSource::External("notes.txt".into())),
+            id: "ext-1".into(),
+            number: 2,
+            mime_type: "text/plain".into(),
+            width: 0,
+            height: 0,
+            bytes: b"hello".to_vec(),
+            reference: None,
+        };
+        assert!(!edit_has_non_workspace_attachments(&[]));
+        assert!(!edit_has_non_workspace_attachments(std::slice::from_ref(
+            &workspace_att
+        )));
+        assert!(edit_has_non_workspace_attachments(&[
+            workspace_att.clone(),
+            image_att.clone()
+        ]));
+        assert!(edit_has_non_workspace_attachments(std::slice::from_ref(
+            &external_att
+        )));
+
+        // Resend button enabled state.
+        assert!(edit_can_submit("修订内容", false, false));
+        assert!(!edit_can_submit("", false, false));
+        assert!(!edit_can_submit("   \n ", false, false));
+        assert!(edit_can_submit("", true, false));
+        assert!(edit_can_submit("   ", true, false));
+        assert!(!edit_can_submit("修订内容", true, true));
+        assert!(!edit_can_submit("", true, true));
+
+        // Footer hint label across minimum, threshold and default widths.
+        // 360px window: bubble is (360 - 40) * 0.88 = 281.6px (< 320px), and its
+        // inner text width is 281.6 - 26 = 255.6px.
+        assert_eq!(edit_footer_hint(255.6), "Enter 重发");
+        assert_eq!(edit_footer_hint(319.99), "Enter 重发");
+        assert_eq!(edit_footer_hint(320.0), "Enter 重发 · Esc 取消");
+        assert_eq!(edit_footer_hint(387.2), "Enter 重发 · Esc 取消");
     }
 
     #[test]

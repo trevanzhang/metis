@@ -4,14 +4,15 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{MockMcpServer, MockModelResponse, MockModelServer, MockToolCall, ToolBehavior};
 use metis_agent::ConnectionErrorKind;
 use metis_core::{
-    AppPaths, ChatMessage, MessageRole, QueuedMessage, RunState, RunStatus, Store, ToolCallRecord,
-    ToolPhase,
+    AppPaths, ChatMessage, ConfigStore, MessageRole, QueuedMessage, RunState, RunStatus, Store,
+    ToolCallRecord, ToolPhase,
 };
 use metis_desktop::backend::{
     Backend, BackendEvent, McpSettingsInput, McpStateView, ModelSettingsInput, StateSnapshot,
@@ -19,6 +20,11 @@ use metis_desktop::backend::{
 };
 use metis_desktop::credentials::{
     CredentialStore, MODEL_CREDENTIAL_REF, MemoryCredentialStore, mcp_credential_ref,
+};
+use metis_desktop::platform::PlatformEvent;
+use metis_desktop::runtime::{RuntimeBridge, UiEvent};
+use metis_desktop::state::{
+    SkillMenuItem, SkillSourceKind, SlashMenuEntry, parse_skill_invocation, slash_menu_entries,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -2946,4 +2952,461 @@ enabled = true
     assert!(!tools.contains(&"builtin__echo".to_string()));
     assert!(!tools.contains(&"ALPHA__echo".to_string()));
     assert!(tools.contains(&"builtin__read_file".to_string()));
+}
+
+// ---------------------------------------------------------------------------
+// Memory & skills settings: blacklist lifecycle, snapshot metadata, cache stamps
+// ---------------------------------------------------------------------------
+
+fn open_isolated_skills_backend() -> (
+    TempDir,
+    AppPaths,
+    PathBuf,
+    Backend,
+    UnboundedReceiver<BackendEvent>,
+) {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let home = dir.path().join("metis-home");
+    let shared_dir = dir.path().join("agents-skills");
+    std::fs::create_dir_all(&home).expect("create metis home");
+    std::fs::create_dir_all(&shared_dir).expect("create shared skills dir");
+    let paths = AppPaths::from_home(&home);
+    let creds = Arc::new(MemoryCredentialStore::new());
+    let (tx, rx) = unbounded_channel();
+    let backend = Backend::open_with_shared_skills_dir(
+        paths.clone(),
+        Some(shared_dir.clone()),
+        creds as Arc<dyn CredentialStore>,
+        tx,
+    )
+    .expect("open backend with isolated shared skills dir");
+    (dir, paths, shared_dir, backend, rx)
+}
+
+fn write_phase2_skill(root: &Path, dir_name: &str, frontmatter_extra: &str) -> PathBuf {
+    let skill_dir = root.join(dir_name);
+    std::fs::create_dir_all(&skill_dir).expect("create skill dir");
+    let skill_file = skill_dir.join("SKILL.md");
+    std::fs::write(
+        &skill_file,
+        format!(
+            "---\nname: {dir_name}\ndescription: Phase2 skill {dir_name}\n{frontmatter_extra}---\n# {dir_name} body\n"
+        ),
+    )
+    .expect("write SKILL.md");
+    skill_file
+}
+
+fn slash_skill_names(input: &str, skills: &[SkillMenuItem]) -> Vec<String> {
+    slash_menu_entries(input, &[], skills)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            SlashMenuEntry::Skill(item) => Some(item.name),
+            _ => None,
+        })
+        .collect()
+}
+
+fn skill_item<'a>(skills: &'a [SkillMenuItem], name: &str) -> &'a SkillMenuItem {
+    skills
+        .iter()
+        .find(|skill| skill.name == name)
+        .unwrap_or_else(|| panic!("skill {name} missing from snapshot: {skills:?}"))
+}
+
+fn collect_content_strings(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::String(text) => {
+            out.push_str(text);
+            out.push('\n');
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_content_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for value in map.values() {
+                collect_content_strings(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn available_skills_section(mock: &MockModelServer, index: usize) -> String {
+    let body = mock.request_body(index);
+    let mut system_text = String::new();
+    if let Some(messages) = body.get("messages").and_then(|value| value.as_array()) {
+        for msg in messages
+            .iter()
+            .filter(|msg| msg.get("role").and_then(|role| role.as_str()) == Some("system"))
+        {
+            if let Some(content) = msg.get("content") {
+                collect_content_strings(content, &mut system_text);
+            }
+        }
+    }
+    let start = system_text
+        .find("<available_skills>")
+        .unwrap_or_else(|| panic!("missing <available_skills> in system prompt: {system_text}"));
+    let end = system_text[start..]
+        .find("</available_skills>")
+        .map(|offset| start + offset + "</available_skills>".len())
+        .unwrap_or_else(|| panic!("missing </available_skills> in system prompt: {system_text}"));
+    system_text[start..end].to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skill_blacklist_lifecycle_persists_and_filters_menu_and_prompt() {
+    let mock = MockModelServer::start(vec![
+        MockModelResponse::text("禁用期回答"),
+        MockModelResponse::text("恢复后回答"),
+    ])
+    .await;
+    let (_dir, paths, shared_dir, backend, rx) = open_isolated_skills_backend();
+
+    let home_skill_file = write_phase2_skill(&paths.skills_dir(), "home-toggle", "");
+    let shared_skill_file = write_phase2_skill(&shared_dir, "shared-toggle", "");
+
+    let initial = backend.snapshot().memory_skills;
+    let home_item = skill_item(&initial.skills, "home-toggle");
+    assert_eq!(home_item.source, SkillSourceKind::MetisHome);
+    assert_eq!(home_item.skill_file, home_skill_file.display().to_string());
+    assert!(home_item.enabled);
+    let shared_item = skill_item(&initial.skills, "shared-toggle");
+    assert_eq!(shared_item.source, SkillSourceKind::SharedAgents);
+    assert_eq!(
+        shared_item.skill_file,
+        shared_skill_file.display().to_string()
+    );
+    assert!(shared_item.enabled);
+    assert!(slash_skill_names("/", &initial.skills).contains(&"home-toggle".to_string()));
+    assert!(slash_skill_names("/skills ", &initial.skills).contains(&"shared-toggle".to_string()));
+
+    // Disable both skills through the backend API.
+    backend
+        .set_skill_enabled("home-toggle".to_string(), false)
+        .expect("disable home-toggle");
+    backend
+        .set_skill_enabled("shared-toggle".to_string(), false)
+        .expect("disable shared-toggle");
+
+    let persisted = ConfigStore::from_paths(&paths).load().expect("load config");
+    assert_eq!(persisted.disabled_skills.len(), 2);
+    assert!(persisted.is_skill_disabled("home-toggle"));
+    assert!(persisted.is_skill_disabled("shared-toggle"));
+    let raw_config = config_file(&paths);
+    assert!(raw_config.contains("disabled_skills"), "{raw_config}");
+    assert!(raw_config.contains("home-toggle") && raw_config.contains("shared-toggle"));
+
+    let disabled_view = backend.snapshot().memory_skills;
+    assert!(!skill_item(&disabled_view.skills, "home-toggle").enabled);
+    assert!(!skill_item(&disabled_view.skills, "shared-toggle").enabled);
+    assert!(
+        skill_item(&disabled_view.skills, "create-skill").enabled,
+        "unrelated skills must stay enabled"
+    );
+    let root_menu = slash_skill_names("/", &disabled_view.skills);
+    assert!(
+        !root_menu.contains(&"home-toggle".to_string()),
+        "{root_menu:?}"
+    );
+    let public_menu = slash_skill_names("/skills ", &disabled_view.skills);
+    assert!(
+        !public_menu.contains(&"shared-toggle".to_string()),
+        "{public_menu:?}"
+    );
+    assert!(
+        parse_skill_invocation("/home-toggle 执行", &disabled_view.skills).is_none(),
+        "disabled home skill must not parse as invocation"
+    );
+    assert!(
+        parse_skill_invocation("/shared-toggle 执行", &disabled_view.skills).is_none(),
+        "disabled shared skill must not parse as invocation"
+    );
+
+    // Fresh Backend on the same AppPaths must reload disabled_skills from config.toml.
+    drop(rx);
+    drop(backend);
+    let creds = Arc::new(MemoryCredentialStore::new());
+    let (tx2, _rx2) = unbounded_channel();
+    let backend2 = Backend::open_with_shared_skills_dir(
+        paths.clone(),
+        Some(shared_dir.clone()),
+        creds as Arc<dyn CredentialStore>,
+        tx2,
+    )
+    .expect("reopen backend on same AppPaths");
+
+    let reopened_skills = backend2.snapshot().memory_skills.skills;
+    assert!(!skill_item(&reopened_skills, "home-toggle").enabled);
+    assert!(!skill_item(&reopened_skills, "shared-toggle").enabled);
+
+    configure_model(&backend2, &mock.base_url());
+    backend2
+        .submit_message("禁用期提问".to_string())
+        .expect("submit while disabled");
+    wait_run_succeeded(&backend2, "禁用期回答").await;
+    assert_eq!(mock.request_count(), 1);
+    let disabled_section = available_skills_section(&mock, 0);
+    assert!(
+        !disabled_section.contains("- home-toggle (metis):"),
+        "disabled home skill leaked into prompt: {disabled_section}"
+    );
+    assert!(
+        !disabled_section.contains("- shared-toggle (shared):"),
+        "disabled shared skill leaked into prompt: {disabled_section}"
+    );
+    assert!(
+        disabled_section.contains("- create-skill (metis):"),
+        "enabled skill missing from prompt: {disabled_section}"
+    );
+
+    // Re-enable and verify config cleanup plus full restoration.
+    backend2
+        .set_skill_enabled("home-toggle".to_string(), true)
+        .expect("re-enable home-toggle");
+    backend2
+        .set_skill_enabled("shared-toggle".to_string(), true)
+        .expect("re-enable shared-toggle");
+    let reloaded = ConfigStore::from_paths(&paths)
+        .load()
+        .expect("reload config");
+    assert!(reloaded.disabled_skills.is_empty());
+    assert!(!config_file(&paths).contains("home-toggle"));
+
+    let restored_skills = backend2.snapshot().memory_skills.skills;
+    assert!(skill_item(&restored_skills, "home-toggle").enabled);
+    assert!(skill_item(&restored_skills, "shared-toggle").enabled);
+    assert!(slash_skill_names("/", &restored_skills).contains(&"home-toggle".to_string()));
+    assert!(slash_skill_names("/skills ", &restored_skills).contains(&"shared-toggle".to_string()));
+    assert!(parse_skill_invocation("/home-toggle 执行", &restored_skills).is_some());
+    assert!(parse_skill_invocation("/shared-toggle 执行", &restored_skills).is_some());
+
+    backend2
+        .submit_message("恢复后提问".to_string())
+        .expect("submit after re-enable");
+    wait_run_succeeded(&backend2, "恢复后回答").await;
+    assert_eq!(mock.request_count(), 2);
+    let restored_section = available_skills_section(&mock, 1);
+    assert!(
+        restored_section.contains("- home-toggle (metis):"),
+        "re-enabled home skill missing from prompt: {restored_section}"
+    );
+    assert!(
+        restored_section.contains("- shared-toggle (shared):"),
+        "re-enabled shared skill missing from prompt: {restored_section}"
+    );
+}
+
+static SHARED_SKILLS_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct SharedSkillsEnvScope {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl SharedSkillsEnvScope {
+    fn set(value: &Path) -> Self {
+        let previous = std::env::var_os("METIS_SHARED_SKILLS_DIR");
+        unsafe { std::env::set_var("METIS_SHARED_SKILLS_DIR", value) };
+        Self { previous }
+    }
+}
+
+impl Drop for SharedSkillsEnvScope {
+    fn drop(&mut self) {
+        unsafe {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("METIS_SHARED_SKILLS_DIR", value),
+                None => std::env::remove_var("METIS_SHARED_SKILLS_DIR"),
+            }
+        }
+    }
+}
+
+fn wait_for_bridge_toggle(
+    rx: &mut UnboundedReceiver<PlatformEvent>,
+    expected_name: &str,
+    expected_enabled: bool,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(PlatformEvent::Ui(UiEvent::SkillToggle {
+                name,
+                enabled,
+                result,
+            })) if name == expected_name && enabled == expected_enabled => {
+                result.expect("RuntimeBridge::set_skill_enabled reported error");
+                return;
+            }
+            Ok(_) => {}
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                panic!("platform event channel closed before SkillToggle event");
+            }
+        }
+    }
+    panic!("timed out waiting for SkillToggle({expected_name}, {expected_enabled})");
+}
+
+#[test]
+fn runtime_bridge_set_skill_enabled_persists_with_isolated_shared_dir() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let home = dir.path().join("metis-home");
+    let shared_dir = dir.path().join("agents-skills");
+    std::fs::create_dir_all(&home).expect("create metis home");
+    std::fs::create_dir_all(&shared_dir).expect("create shared dir");
+    let paths = AppPaths::from_home(&home);
+
+    write_phase2_skill(&paths.skills_dir(), "bridge-home", "");
+    write_phase2_skill(&shared_dir, "bridge-shared", "");
+
+    // RuntimeBridge::start_at opens Backend via AppPaths::resolve_shared_skills_dir();
+    // scope METIS_SHARED_SKILLS_DIR to that synchronous open and restore it right away.
+    let (mut bridge, mut platform_rx) = {
+        let _lock = SHARED_SKILLS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _env = SharedSkillsEnvScope::set(&shared_dir);
+        let (tx, rx) = unbounded_channel::<PlatformEvent>();
+        let bridge =
+            RuntimeBridge::start_at(tx, paths.clone(), Arc::new(MemoryCredentialStore::new()));
+        (bridge, rx)
+    };
+    assert!(
+        bridge.is_running(),
+        "bridge failed: {:?}",
+        bridge.startup_error()
+    );
+    let backend = bridge.backend().expect("bridge backend").clone();
+
+    let initial = backend.snapshot().memory_skills;
+    assert_eq!(
+        initial.shared_skills_dir.as_deref(),
+        Some(shared_dir.display().to_string().as_str()),
+        "RuntimeBridge backend must use isolated METIS_SHARED_SKILLS_DIR"
+    );
+    let shared_item = skill_item(&initial.skills, "bridge-shared");
+    assert_eq!(shared_item.source, SkillSourceKind::SharedAgents);
+    assert!(shared_item.enabled);
+
+    bridge
+        .set_skill_enabled("bridge-shared".to_string(), false)
+        .expect("enqueue bridge disable");
+    wait_for_bridge_toggle(&mut platform_rx, "bridge-shared", false);
+
+    assert!(
+        ConfigStore::from_paths(&paths)
+            .load()
+            .expect("load config")
+            .is_skill_disabled("bridge-shared")
+    );
+    assert!(config_file(&paths).contains("bridge-shared"));
+    let disabled = backend.snapshot().memory_skills;
+    assert!(!skill_item(&disabled.skills, "bridge-shared").enabled);
+    assert!(skill_item(&disabled.skills, "bridge-home").enabled);
+    assert!(
+        !slash_skill_names("/skills ", &disabled.skills).contains(&"bridge-shared".to_string())
+    );
+    assert!(parse_skill_invocation("/bridge-shared run", &disabled.skills).is_none());
+
+    bridge
+        .set_skill_enabled("bridge-shared".to_string(), true)
+        .expect("enqueue bridge re-enable");
+    wait_for_bridge_toggle(&mut platform_rx, "bridge-shared", true);
+
+    assert!(
+        ConfigStore::from_paths(&paths)
+            .load()
+            .expect("load config")
+            .disabled_skills
+            .is_empty()
+    );
+    let restored = backend.snapshot().memory_skills;
+    assert!(skill_item(&restored.skills, "bridge-shared").enabled);
+    assert!(slash_skill_names("/skills ", &restored.skills).contains(&"bridge-shared".to_string()));
+    assert!(parse_skill_invocation("/bridge-shared run", &restored.skills).is_some());
+
+    bridge.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_skills_snapshot_metadata_and_journal_cache_invalidation() {
+    let (_dir, paths, _shared_dir, backend, _rx) = open_isolated_skills_backend();
+
+    let soul_body = "# Soul\n\n- 直接回答\n- 术语保留英文";
+    std::fs::write(paths.soul_path(), format!("{soul_body}\n")).expect("write SOUL.md");
+    std::fs::create_dir_all(paths.memory_dir()).expect("create memory dir");
+    std::fs::write(paths.memory_dir().join("beta-topic.md"), "# Beta\n").expect("write topic");
+    std::fs::write(paths.memory_dir().join("alpha-topic.md"), "# Alpha\n").expect("write topic");
+    std::fs::write(paths.memory_dir().join("ignored.txt"), "not markdown\n").expect("write txt");
+
+    write_phase2_skill(
+        &paths.skills_dir(),
+        "rich-skill",
+        "version: \"3.1.4\"\nallowed-tools: \"read_file, shell\"\n",
+    );
+    let rich_dir = paths.skills_dir().join("rich-skill");
+    for sub in ["references", "templates", "scripts"] {
+        std::fs::create_dir_all(rich_dir.join(sub)).expect("create skill asset subdir");
+    }
+    write_phase2_skill(&paths.skills_dir(), "plain-skill", "");
+
+    // Populate the memory/skills cache before adding journal files.
+    let before = backend.snapshot().memory_skills;
+    assert_eq!(before.soul_content.as_deref(), Some(soul_body));
+    assert_eq!(before.soul_line_count, soul_body.lines().count());
+    assert!(before.has_soul);
+    assert_eq!(before.soul_path, paths.soul_path().display().to_string());
+    assert_eq!(before.topic_files, vec!["alpha-topic.md", "beta-topic.md"]);
+    assert_eq!(
+        before.memory_journal_dir,
+        paths.memory_journal_dir().display().to_string()
+    );
+    assert!(
+        before.journal_files.is_empty(),
+        "{:?}",
+        before.journal_files
+    );
+
+    let rich = skill_item(&before.skills, "rich-skill");
+    assert_eq!(rich.version.as_deref(), Some("3.1.4"));
+    assert_eq!(rich.allowed_tools.as_deref(), Some("read_file, shell"));
+    assert!(rich.has_references && rich.has_templates && rich.has_scripts);
+    assert_eq!(rich.skill_dir, rich_dir.display().to_string());
+    assert_eq!(
+        rich.skill_file,
+        rich_dir.join("SKILL.md").display().to_string()
+    );
+
+    let plain = skill_item(&before.skills, "plain-skill");
+    assert_eq!(plain.version, None);
+    assert_eq!(plain.allowed_tools, None);
+    assert!(!plain.has_references && !plain.has_templates && !plain.has_scripts);
+
+    // Creating a monthly journal must invalidate the cached view without an
+    // explicit refresh call (journal dir mtime stamp changes).
+    std::thread::sleep(Duration::from_millis(30));
+    std::fs::create_dir_all(paths.memory_journal_dir()).expect("create journal dir");
+    std::fs::write(paths.memory_journal_dir().join("2027-01.md"), "# 2027-01\n")
+        .expect("write journal");
+    let with_journal = backend.snapshot().memory_skills;
+    assert_eq!(with_journal.journal_files, vec!["2027-01.md".to_string()]);
+    assert_eq!(
+        with_journal.memory_journal_dir,
+        paths.memory_journal_dir().display().to_string()
+    );
+
+    std::thread::sleep(Duration::from_millis(30));
+    std::fs::write(paths.memory_journal_dir().join("2026-12.md"), "# 2026-12\n")
+        .expect("write older journal");
+    let with_two_journals = backend.snapshot().memory_skills;
+    assert_eq!(
+        with_two_journals.journal_files,
+        vec!["2027-01.md".to_string(), "2026-12.md".to_string()]
+    );
 }

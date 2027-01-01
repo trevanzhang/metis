@@ -308,6 +308,54 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     normalized
 }
 
+#[cfg(windows)]
+fn platform_component_key(component: std::path::Component<'_>) -> String {
+    use std::path::Component;
+    match component {
+        Component::Prefix(prefix) => {
+            format!("0:{}", prefix.as_os_str().to_string_lossy().to_lowercase())
+        }
+        Component::RootDir => "1:".to_string(),
+        Component::CurDir => "2:.".to_string(),
+        Component::ParentDir => "3:..".to_string(),
+        Component::Normal(name) => format!("4:{}", name.to_string_lossy().to_lowercase()),
+    }
+}
+
+/// Compare paths for equality using platform filesystem semantics (`Path::eq`
+/// stays case-sensitive on Windows, where NTFS paths are not).
+fn path_eq_platform(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.components()
+            .map(platform_component_key)
+            .eq(b.components().map(platform_component_key))
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Component-boundary `starts_with` with the same case rules as
+/// [`path_eq_platform`].
+fn path_starts_with_platform(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut path_keys = path.components().map(platform_component_key);
+        for root_key in root.components().map(platform_component_key) {
+            if path_keys.next().as_deref() != Some(root_key.as_str()) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
+
 /// Canonicalize an existing target (or its nearest existing ancestor plus the
 /// remaining suffix) without `\\?\` prefixes so boundary comparisons resolve
 /// symlinks and `..` segments consistently on Windows.
@@ -340,8 +388,10 @@ fn canonicalize_asset_path(path: &Path) -> PathBuf {
 /// Prepare a known local memory/skill asset before handing it to the OS
 /// shell: ensure directories and seed MEMORY.md / SOUL.md when missing.
 ///
-/// Only `SOUL.md`, `MEMORY.md`, `memory/`, `skills/` and the shared skills root
-/// are allowed; config, runtime data, and symlink/`..` escapes are rejected.
+/// Only `SOUL.md`, `MEMORY.md`, `memory/`, `skills/`, the shared skills root,
+/// and discovered skill entries (including symlinked / junction-linked skill
+/// directories) are allowed; config, runtime data, and symlink/`..` escapes
+/// from memory or persona files are rejected.
 fn prepare_local_asset_path(
     paths: &AppPaths,
     shared_skills_dir: Option<&Path>,
@@ -357,11 +407,15 @@ fn prepare_local_asset_path(
 
     let canon_data = canonicalize_asset_path(&paths.data_dir);
     let canon_config = canonicalize_asset_path(&paths.config_path());
-    if resolved.starts_with(&canon_data)
-        || lexical.starts_with(normalize_lexical_path(&paths.data_dir))
-        || resolved == canon_config
-        || lexical == normalize_lexical_path(&paths.config_path())
-    {
+    let lexical_data = normalize_lexical_path(&paths.data_dir);
+    let lexical_config = normalize_lexical_path(&paths.config_path());
+    let is_hard_denied = |candidate: &Path| {
+        path_starts_with_platform(candidate, &canon_data)
+            || path_starts_with_platform(candidate, &lexical_data)
+            || path_eq_platform(candidate, &canon_config)
+            || path_eq_platform(candidate, &lexical_config)
+    };
+    if is_hard_denied(&resolved) || is_hard_denied(&lexical) {
         return Err(format!(
             "禁止打开配置文件或运行数据目录：{}",
             target.display()
@@ -375,8 +429,8 @@ fn prepare_local_asset_path(
     let canon_skills = canonicalize_asset_path(&paths.skills_dir());
     let canon_shared = shared_skills_dir.map(canonicalize_asset_path);
 
-    let is_soul = resolved == canon_soul;
-    let is_memory_index = resolved == canon_memory_index;
+    let is_soul = path_eq_platform(&resolved, &canon_soul);
+    let is_memory_index = path_eq_platform(&resolved, &canon_memory_index);
     let allowed_dirs = [
         Some(canon_memory.as_path()),
         Some(canon_journal.as_path()),
@@ -386,8 +440,36 @@ fn prepare_local_asset_path(
     let in_allowed_dir = allowed_dirs
         .into_iter()
         .flatten()
-        .any(|root| resolved.starts_with(root));
-    if !is_soul && !is_memory_index && !in_allowed_dir {
+        .any(|root| path_starts_with_platform(&resolved, root));
+
+    // `SkillCatalog::discover` follows symlinks and Windows directory junctions
+    // under skill roots (e.g. `npx skills` / Magpie store links). Allow opening
+    // the exact lexical `skill_dir` / `skill_file` of a discovered entry even
+    // when `resolved` lives outside the skill roots, provided it is not
+    // protected data/config (already checked on both forms above) and does not
+    // resolve to `home_dir` or an ancestor of protected paths.
+    let is_discovered_skill_asset = if is_soul || is_memory_index || in_allowed_dir {
+        false
+    } else {
+        let canon_home = canonicalize_asset_path(&paths.home_dir);
+        let resolves_to_broad_root = |dir: &Path| {
+            path_eq_platform(dir, &canon_home)
+                || path_starts_with_platform(&canon_data, dir)
+                || path_starts_with_platform(&canon_config, dir)
+        };
+        if resolves_to_broad_root(&resolved) || resolves_to_broad_root(&lexical) {
+            false
+        } else {
+            let catalog = SkillCatalog::discover_for_paths(paths, shared_skills_dir);
+            catalog.skills.iter().any(|skill| {
+                let skill_dir = normalize_lexical_path(&skill.skill_dir);
+                let skill_file = normalize_lexical_path(&skill.skill_file);
+                path_eq_platform(&lexical, &skill_dir) || path_eq_platform(&lexical, &skill_file)
+            })
+        }
+    };
+
+    if !is_soul && !is_memory_index && !in_allowed_dir && !is_discovered_skill_asset {
         return Err(format!(
             "路径不在允许打开的记忆或技能范围内：{}",
             target.display()
@@ -395,10 +477,12 @@ fn prepare_local_asset_path(
     }
 
     let store = MemoryStore::new(paths.clone());
-    if resolved == canon_skills
-        || resolved == canon_memory
-        || resolved == canon_journal
-        || canon_shared.as_deref().is_some_and(|dir| dir == resolved)
+    if path_eq_platform(&resolved, &canon_skills)
+        || path_eq_platform(&resolved, &canon_memory)
+        || path_eq_platform(&resolved, &canon_journal)
+        || canon_shared
+            .as_deref()
+            .is_some_and(|dir| path_eq_platform(dir, &resolved))
     {
         std::fs::create_dir_all(&target)
             .map_err(|error| format!("创建目录失败 {}：{error}", target.display()))?;
@@ -6530,6 +6614,266 @@ mod tests {
             symlink(&paths.config_path(), &link).unwrap();
             assert!(
                 prepare_local_asset_path(&paths, shared_ref, &link.display().to_string()).is_err()
+            );
+        }
+    }
+
+    fn link_dir_platform(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return true;
+            }
+            // Directory junctions work without SeCreateSymbolicLinkPrivilege.
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    fn link_file_platform(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    #[test]
+    fn asset_path_platform_helpers_and_case_variant_rejection() {
+        assert!(path_eq_platform(
+            Path::new("alpha/beta/c.txt"),
+            Path::new("alpha/beta/./c.txt")
+        ));
+        assert!(path_starts_with_platform(
+            Path::new("alpha/beta/c.txt"),
+            Path::new("alpha")
+        ));
+        assert!(!path_starts_with_platform(
+            Path::new("alpha-beta/c.txt"),
+            Path::new("alpha")
+        ));
+
+        #[cfg(windows)]
+        {
+            assert!(path_eq_platform(
+                Path::new(r"C:\Users\Metis\CONFIG.TOML"),
+                Path::new(r"c:\users\metis\config.toml")
+            ));
+            assert!(path_starts_with_platform(
+                Path::new(r"C:\Users\Metis\DATA\metis.db"),
+                Path::new(r"c:\users\metis\data")
+            ));
+            assert!(!path_starts_with_platform(
+                Path::new(r"C:\Users\Metis\data2\metis.db"),
+                Path::new(r"C:\Users\Metis\data")
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!path_eq_platform(
+                Path::new("/tmp/METIS"),
+                Path::new("/tmp/metis")
+            ));
+            assert!(!path_starts_with_platform(
+                Path::new("/tmp/METIS/db"),
+                Path::new("/tmp/metis")
+            ));
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = AppPaths::from_home(dir.path());
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::write(paths.config_path(), "# config\n").unwrap();
+
+        for denied in [
+            paths.home_dir.join("CONFIG.TOML"),
+            paths.home_dir.join("Config.Toml"),
+            paths.home_dir.join("DaTa"),
+            paths.data_dir.join("METIS.DB"),
+            paths.home_dir.join("DATA").join("memory-history.json"),
+        ] {
+            let result = prepare_local_asset_path(&paths, None, &denied.display().to_string());
+            assert!(result.is_err(), "expected rejection: {}", denied.display());
+            #[cfg(windows)]
+            assert!(
+                result
+                    .unwrap_err()
+                    .contains("禁止打开配置文件或运行数据目录"),
+                "expected hard-deny rejection on Windows"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_local_asset_path_allows_linked_skills_but_rejects_escapes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let paths = AppPaths::from_home(dir.path());
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::write(paths.config_path(), "theme = 'obsidian'\n").unwrap();
+        let shared_dir = dir.path().join("shared-skills");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        let external_store = dir.path().join("external-store");
+
+        let good_store = external_store.join("linked-skill");
+        std::fs::create_dir_all(&good_store).unwrap();
+        std::fs::write(
+            good_store.join("SKILL.md"),
+            "---\nname: linked-skill\ndescription: Linked via store\n---\n",
+        )
+        .unwrap();
+        let good_link = shared_dir.join("linked-skill");
+        if !link_dir_platform(&good_store, &good_link) {
+            eprintln!("skipping linked-skill assertions: directory linking unavailable");
+        } else {
+            let catalog = SkillCatalog::discover_for_paths(&paths, Some(&shared_dir));
+            let entry = catalog
+                .skills
+                .iter()
+                .find(|skill| skill.name == "linked-skill")
+                .expect("linked skill must be discovered");
+            assert_eq!(entry.skill_dir, good_link);
+            assert!(
+                !canonicalize_asset_path(&entry.skill_dir)
+                    .starts_with(canonicalize_asset_path(&shared_dir)),
+                "skill symlink must resolve outside shared_skills_dir"
+            );
+
+            for allowed in [
+                good_link.clone(),
+                good_link.join("SKILL.md"),
+                entry.skill_dir.clone(),
+                entry.skill_file.clone(),
+            ] {
+                assert!(
+                    prepare_local_asset_path(
+                        &paths,
+                        Some(&shared_dir),
+                        &allowed.display().to_string()
+                    )
+                    .is_ok(),
+                    "expected linked skill asset allowed: {}",
+                    allowed.display()
+                );
+            }
+        }
+
+        // A discovered skill directory symlinked/junctioned directly to `data_dir`
+        // (with a SKILL.md so discovery sees it) must still hit the hard deny.
+        std::fs::write(
+            paths.data_dir.join("SKILL.md"),
+            "---\nname: evil-data\ndescription: Should never open\n---\n",
+        )
+        .unwrap();
+        let evil_data_link = shared_dir.join("evil-data");
+        if link_dir_platform(&paths.data_dir, &evil_data_link) {
+            let catalog = SkillCatalog::discover_for_paths(&paths, Some(&shared_dir));
+            assert!(catalog.skills.iter().any(|s| s.name == "evil-data"));
+            for denied in [
+                evil_data_link.clone(),
+                evil_data_link.join("SKILL.md"),
+                evil_data_link.join("metis.db"),
+            ] {
+                let result = prepare_local_asset_path(
+                    &paths,
+                    Some(&shared_dir),
+                    &denied.display().to_string(),
+                );
+                assert!(
+                    result.is_err(),
+                    "skill link to data_dir must be rejected: {}",
+                    denied.display()
+                );
+            }
+        }
+
+        // A skill whose SKILL.md is a symlink to `config.toml` must be rejected.
+        let evil_cfg_skill = shared_dir.join("evil-cfg");
+        std::fs::create_dir_all(&evil_cfg_skill).unwrap();
+        let evil_cfg_md = evil_cfg_skill.join("SKILL.md");
+        if link_file_platform(&paths.config_path(), &evil_cfg_md) {
+            let catalog = SkillCatalog::discover_for_paths(&paths, Some(&shared_dir));
+            assert!(catalog.skills.iter().any(|s| s.name == "evil-cfg"));
+            assert!(
+                prepare_local_asset_path(
+                    &paths,
+                    Some(&shared_dir),
+                    &evil_cfg_md.display().to_string()
+                )
+                .is_err(),
+                "SKILL.md symlink to config.toml must be rejected"
+            );
+        }
+
+        // A junction/symlink pointing to `home_dir` itself (broad ancestor of
+        // protected paths) must not be allowed through even with a SKILL.md.
+        std::fs::write(
+            paths.home_dir.join("SKILL.md"),
+            "---\nname: evil-home\ndescription: Home root\n---\n",
+        )
+        .unwrap();
+        let home_link = shared_dir.join("home-root");
+        if link_dir_platform(&paths.home_dir, &home_link) {
+            assert!(
+                prepare_local_asset_path(
+                    &paths,
+                    Some(&shared_dir),
+                    &home_link.display().to_string()
+                )
+                .is_err(),
+                "link resolving to home_dir must be rejected"
+            );
+        }
+
+        // Symlinks inside memory/ escaping to external files (or SOUL.md) stay rejected.
+        let outside_file = dir.path().join("outside-memory.md");
+        std::fs::write(&outside_file, "outside secret\n").unwrap();
+        std::fs::create_dir_all(paths.memory_dir()).unwrap();
+        let mem_link = paths.memory_dir().join("escape.md");
+        if link_file_platform(&outside_file, &mem_link) {
+            assert!(
+                prepare_local_asset_path(
+                    &paths,
+                    Some(&shared_dir),
+                    &mem_link.display().to_string()
+                )
+                .is_err(),
+                "memory symlink escaping outside memory/ must be rejected"
+            );
+        }
+        let soul_link = paths.memory_dir().join("soul-link.md");
+        std::fs::write(paths.soul_path(), "# Soul\n").unwrap();
+        if link_file_platform(&paths.soul_path(), &soul_link) {
+            assert!(
+                prepare_local_asset_path(
+                    &paths,
+                    Some(&shared_dir),
+                    &soul_link.display().to_string()
+                )
+                .is_err(),
+                "memory symlink pointing to SOUL.md must be rejected"
             );
         }
     }

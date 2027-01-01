@@ -87,6 +87,19 @@ pub struct TruncateForRegenerate {
     pub deleted_count: u64,
 }
 
+/// Result of atomically editing a user prompt and truncating later turns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditUserMessageResult {
+    /// The updated user message (same id, revised content and attachments).
+    pub target_user_message: ChatMessage,
+    /// Messages up to and including the revised user prompt.
+    pub remaining_messages: Vec<ChatMessage>,
+    /// Number of deleted messages after `user_seq`.
+    pub deleted_count: u64,
+    /// Original user prompt text before the edit.
+    pub previous_content: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ClearSummary {
     pub sessions: u64,
@@ -849,6 +862,153 @@ impl Store {
             target_user_message,
             remaining_messages,
             deleted_count,
+        })
+    }
+
+    /// Atomically revise a user message in place, replace its attachments and
+    /// delete every later message and its associated runs in the same
+    /// transaction.
+    ///
+    /// Validation errors (`SessionNotFound`, `InvalidData` for a missing or
+    /// non-user target) leave the database completely untouched.
+    pub fn edit_user_message_and_truncate(
+        &self,
+        session_id: &str,
+        user_message_id: &str,
+        new_content: &str,
+        updated_attachments: &[ImageAttachment],
+    ) -> Result<EditUserMessageResult, StoreError> {
+        let mut conn = self.lock_conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| db_err("begin edit user message transaction", source))?;
+        ensure_session_exists(&tx, session_id)?;
+
+        let rows: Vec<(i64, MessageRaw)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT seq, id, session_id, role, content, sources_json,
+                            format_version, provider_metadata_json, created_at
+                     FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
+                )
+                .map_err(|source| db_err("prepare edit messages", source))?;
+            let mapped = stmt
+                .query_map([session_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        MessageRaw {
+                            id: row.get(1)?,
+                            session_id: row.get(2)?,
+                            role: row.get(3)?,
+                            content: row.get(4)?,
+                            sources_json: row.get(5)?,
+                            format_version: row.get(6)?,
+                            provider_metadata_json: row.get(7)?,
+                            created_at: row.get(8)?,
+                        },
+                    ))
+                })
+                .map_err(|source| db_err("query edit messages", source))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|source| db_err("collect edit messages", source))?
+        };
+
+        let attachments = load_message_attachments(&tx, session_id)?;
+        let mut messages: Vec<(i64, ChatMessage)> = Vec::with_capacity(rows.len());
+        for (seq, raw) in rows {
+            let mut message = parse_message_raw(raw)?;
+            message.attachments = attachments.get(&message.id).cloned().unwrap_or_default();
+            messages.push((seq, message));
+        }
+
+        let (user_index, user_seq) = messages
+            .iter()
+            .enumerate()
+            .find(|(_, (_, message))| message.id == user_message_id)
+            .map(|(index, (seq, _))| (index, *seq))
+            .ok_or_else(|| {
+                StoreError::InvalidData(format!(
+                    "message {user_message_id} not found in session {session_id}"
+                ))
+            })?;
+        if messages[user_index].1.role != MessageRole::User {
+            return Err(StoreError::InvalidData(format!(
+                "message {user_message_id} is not a user message"
+            )));
+        }
+
+        let previous_content = messages[user_index].1.content.clone();
+
+        let mut run_ids = BTreeSet::new();
+        for (_, message) in &messages[user_index + 1..] {
+            if let Some(run_id) = message
+                .provider_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("run_id"))
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.trim().is_empty())
+            {
+                run_ids.insert(run_id.to_string());
+            } else if message.role == MessageRole::Assistant
+                && let Some(run_id) = message.id.strip_prefix("assistant-")
+                && !run_id.is_empty()
+            {
+                run_ids.insert(run_id.to_string());
+            }
+        }
+
+        tx.execute(
+            "UPDATE messages SET content = ?1 WHERE session_id = ?2 AND id = ?3",
+            params![new_content, session_id, user_message_id],
+        )
+        .map_err(|source| db_err("update user message content", source))?;
+        tx.execute(
+            "DELETE FROM message_attachments WHERE message_id = ?1",
+            [user_message_id],
+        )
+        .map_err(|source| db_err("clear user message attachments", source))?;
+        insert_message_attachments(&tx, user_message_id, updated_attachments)?;
+
+        let deleted = tx
+            .execute(
+                "DELETE FROM messages WHERE session_id = ?1 AND seq > ?2",
+                params![session_id, user_seq],
+            )
+            .map_err(|source| db_err("delete trailing messages after user edit", source))?;
+        let deleted_count = u64::try_from(deleted).map_err(|_| StoreError::CorruptRow {
+            table: "messages",
+            detail: format!("negative deleted message count {deleted}"),
+        })?;
+
+        for run_id in &run_ids {
+            tx.execute(
+                "DELETE FROM runs WHERE session_id = ?1 AND id = ?2",
+                params![session_id, run_id],
+            )
+            .map_err(|source| db_err("delete edited trailing run", source))?;
+        }
+
+        touch_session(&tx, session_id, Utc::now())?;
+        tx.commit()
+            .map_err(|source| db_err("commit edit user message", source))?;
+        self.mark_history(session_id, true, true);
+
+        let mut target_user_message = messages[user_index].1.clone();
+        target_user_message.content = new_content.to_string();
+        target_user_message.attachments = updated_attachments.to_vec();
+        let mut remaining_messages: Vec<ChatMessage> = messages[..user_index]
+            .iter()
+            .map(|(_, message)| message)
+            .cloned()
+            .collect();
+        remaining_messages.push(target_user_message.clone());
+
+        Ok(EditUserMessageResult {
+            target_user_message,
+            remaining_messages,
+            deleted_count,
+            previous_content,
         })
     }
 
@@ -2624,6 +2784,101 @@ mod tests {
         // A message id from another session is treated as missing.
         let error = store.truncate_for_regenerate(&orphan.id, "a1").unwrap_err();
         assert!(matches!(error, StoreError::InvalidData(_)));
+
+        assert_eq!(store.list_messages(&session.id).unwrap(), messages_before);
+        assert_eq!(
+            store.get_session(&session.id).unwrap().unwrap(),
+            session_before
+        );
+    }
+
+    #[test]
+    fn edit_user_message_updates_content_attachments_and_truncates_tail_and_runs() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session("edit-multi").unwrap();
+        let t0 = ts("2026-12-30T10:00:00Z");
+        let make_att = |id: &str, number: u32, reference: Option<(usize, usize)>| ImageAttachment {
+            source: None,
+            id: id.to_string(),
+            number,
+            mime_type: "image/png".to_string(),
+            width: 64,
+            height: 48,
+            bytes: vec![0x89, b'P', b'N', b'G'],
+            reference: reference.map(|(start, end)| ImageReference { start, end }),
+        };
+
+        let mut first_user = user_message(&session.id, "u1", "原始提问", t0);
+        let old_att = make_att("att-old", 1, Some((0, 4)));
+        first_user.content = "看图提问".to_string();
+        first_user.attachments = vec![old_att];
+        store.commit_message(&first_user).unwrap();
+        let mut a1 = assistant_message(&session.id, "assistant-r1", "回答一", t0);
+        a1.provider_metadata = Some(json!({"run_id": "r1"}));
+        store.append_message(&a1).unwrap();
+
+        let mut second_user = user_message(&session.id, "u2", "第二轮提问", t0);
+        second_user.attachments = vec![make_att("att-trailing", 2, None)];
+        store.commit_message(&second_user).unwrap();
+        let mut a2 = assistant_message(&session.id, "assistant-r2", "回答二", t0);
+        a2.provider_metadata = Some(json!({"run_id": "r2"}));
+        store.append_message(&a2).unwrap();
+
+        let run1 = RunState::with_id("r1", &session.id, t0);
+        let run2 = RunState::with_id("r2", &session.id, t0);
+        store.upsert_run(&run1).unwrap();
+        store.upsert_run(&run2).unwrap();
+
+        let new_att = make_att("att-new", 3, Some((7, 15)));
+        let result = store
+            .edit_user_message_and_truncate(
+                &session.id,
+                "u1",
+                "看图 #图片3 修订后",
+                std::slice::from_ref(&new_att),
+            )
+            .unwrap();
+
+        assert_eq!(result.previous_content, "看图提问");
+        assert_eq!(result.deleted_count, 3);
+        assert_eq!(result.target_user_message.id, "u1");
+        assert_eq!(result.target_user_message.content, "看图 #图片3 修订后");
+        assert_eq!(
+            result.target_user_message.attachments,
+            vec![new_att.clone()]
+        );
+        assert_eq!(result.remaining_messages.len(), 1);
+        assert_eq!(result.remaining_messages[0].id, "u1");
+
+        let persisted = store.list_messages(&session.id).unwrap();
+        assert_eq!(persisted, result.remaining_messages);
+        assert_eq!(persisted[0].attachments, vec![new_att]);
+        assert!(store.get_run("r1").unwrap().is_none());
+        assert!(store.get_run("r2").unwrap().is_none());
+        assert!(store.list_runs(&session.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn edit_user_message_rejects_invalid_targets_without_modifying_database() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session("edit-errors").unwrap();
+        let user = user_message(&session.id, "u1", "question", ts("2026-12-30T10:00:00Z"));
+        let assistant = assistant_message(&session.id, "a1", "answer", ts("2026-12-30T10:01:00Z"));
+        store.commit_message(&user).unwrap();
+        store.append_message(&assistant).unwrap();
+        let messages_before = store.list_messages(&session.id).unwrap();
+        let session_before = store.get_session(&session.id).unwrap().unwrap();
+
+        for target in ["a1", "missing"] {
+            let error = store
+                .edit_user_message_and_truncate(&session.id, target, "changed", &[])
+                .unwrap_err();
+            assert!(matches!(error, StoreError::InvalidData(_)));
+        }
+        let error = store
+            .edit_user_message_and_truncate("missing-session", "u1", "changed", &[])
+            .unwrap_err();
+        assert!(matches!(error, StoreError::SessionNotFound(_)));
 
         assert_eq!(store.list_messages(&session.id).unwrap(), messages_before);
         assert_eq!(

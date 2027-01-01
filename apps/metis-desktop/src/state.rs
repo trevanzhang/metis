@@ -26,6 +26,8 @@ pub enum EscOutcome {
     CloseImagePreview,
     /// Close the temporary card (translation or settings).
     CloseTemporaryCard,
+    /// Discard the inline user prompt edit without hiding the window.
+    CancelEditMessage,
     /// Hide the floating window.
     HideWindow,
 }
@@ -37,11 +39,12 @@ pub struct EscContext {
     pub command_menu_open: bool,
     pub image_preview_open: bool,
     pub temporary_card_open: bool,
+    pub edit_message_open: bool,
     pub ime_commit_guard: bool,
 }
 
 /// Esc consumption order:
-/// IME composition -> command menu -> image preview -> temporary card -> hide window.
+/// IME composition -> command menu -> image preview -> temporary card -> edit card -> hide window.
 pub fn resolve_esc(ctx: EscContext) -> EscOutcome {
     if ctx.ime_composing || ctx.ime_commit_guard {
         EscOutcome::ImeConsumed
@@ -51,9 +54,22 @@ pub fn resolve_esc(ctx: EscContext) -> EscOutcome {
         EscOutcome::CloseImagePreview
     } else if ctx.temporary_card_open {
         EscOutcome::CloseTemporaryCard
+    } else if ctx.edit_message_open {
+        EscOutcome::CancelEditMessage
     } else {
         EscOutcome::HideWindow
     }
+}
+
+/// State of the inline user prompt editor for one message bubble.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditingUserMessage {
+    pub session_id: String,
+    pub message_id: String,
+    pub original_content: String,
+    pub attachments: Vec<ImageAttachment>,
+    pub submitting: bool,
+    pub request_id: u64,
 }
 
 /// Maximum character width of the composer model short-name label.
@@ -1661,6 +1677,7 @@ mod tests {
                 command_menu_open: true,
                 image_preview_open: false,
                 temporary_card_open: true,
+                edit_message_open: true,
                 ime_commit_guard: false,
             }),
             EscOutcome::ImeConsumed
@@ -1671,6 +1688,7 @@ mod tests {
                 command_menu_open: true,
                 image_preview_open: true,
                 temporary_card_open: true,
+                edit_message_open: true,
                 ime_commit_guard: false,
             }),
             EscOutcome::CloseCommandMenu
@@ -1681,6 +1699,7 @@ mod tests {
                 command_menu_open: false,
                 image_preview_open: false,
                 temporary_card_open: true,
+                edit_message_open: true,
                 ime_commit_guard: false,
             }),
             EscOutcome::CloseTemporaryCard
@@ -1689,9 +1708,25 @@ mod tests {
             resolve_esc(EscContext {
                 image_preview_open: true,
                 temporary_card_open: true,
+                edit_message_open: true,
                 ..Default::default()
             }),
             EscOutcome::CloseImagePreview
+        );
+        assert_eq!(
+            resolve_esc(EscContext {
+                edit_message_open: true,
+                ..Default::default()
+            }),
+            EscOutcome::CancelEditMessage
+        );
+        assert_eq!(
+            resolve_esc(EscContext {
+                edit_message_open: true,
+                ime_commit_guard: true,
+                ..Default::default()
+            }),
+            EscOutcome::ImeConsumed
         );
         assert_eq!(resolve_esc(EscContext::default()), EscOutcome::HideWindow);
         assert_eq!(

@@ -10,6 +10,7 @@ use super::input::InputState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FieldId {
     Composer,
+    MessageEdit,
     ModelProviderName,
     ModelBaseUrl,
     ModelName,
@@ -37,7 +38,8 @@ impl FieldId {
         FieldId::MemoryFactInput,
     ];
 
-    pub const FORM_FIELDS: [FieldId; 11] = [
+    pub const FORM_FIELDS: [FieldId; 12] = [
+        FieldId::MessageEdit,
         FieldId::ModelProviderName,
         FieldId::ModelBaseUrl,
         FieldId::ModelName,
@@ -58,6 +60,7 @@ impl FieldId {
     pub fn max_lines(self) -> usize {
         match self {
             FieldId::Composer => 6,
+            FieldId::MessageEdit => 8,
             FieldId::TranslateInput => 5,
             FieldId::McpAllowedTools => 2,
             _ => 1,
@@ -75,6 +78,7 @@ impl FieldId {
     pub fn placeholder(self) -> &'static str {
         match self {
             FieldId::Composer => "随心输入",
+            FieldId::MessageEdit => "修改提示词…",
             FieldId::ModelProviderName => "可选名称，例如 本地代理 / OpenRouter",
             FieldId::ModelBaseUrl => "https://api.openai.com/v1",
             FieldId::ModelName => "输入模型 ID，多个用逗号分隔",
@@ -92,6 +96,7 @@ impl FieldId {
     pub fn element_id(self) -> &'static str {
         match self {
             FieldId::Composer => "composer-input",
+            FieldId::MessageEdit => "field-message-edit",
             FieldId::ModelProviderName => "field-model-provider-name",
             FieldId::ModelBaseUrl => "field-model-base-url",
             FieldId::ModelName => "field-model-name",
@@ -180,6 +185,10 @@ mod tests {
         assert!(FieldId::Composer.multiline());
         assert!(FieldId::TranslateInput.multiline());
         assert!(FieldId::McpAllowedTools.multiline());
+        assert!(FieldId::MessageEdit.multiline());
+        assert_eq!(FieldId::MessageEdit.max_lines(), 8);
+        assert_eq!(FieldId::MessageEdit.placeholder(), "修改提示词…");
+        assert_eq!(FieldId::MessageEdit.element_id(), "field-message-edit");
         assert!(FieldId::ModelApiKey.is_masked());
         assert!(FieldId::McpToken.is_masked());
         assert!(FieldId::ModelBaseUrl.is_single_line());

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use metis_core::contracts::ImageAttachment;
+use metis_core::contracts::{ImageAttachment, ImageReference};
 use metis_core::{AccessMode, AppPaths};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot, watch};
@@ -51,6 +51,14 @@ pub enum UiCommand {
     Regenerate {
         session_id: String,
         message_id: String,
+    },
+    /// Edit a user prompt in place, truncate later turns and resend it.
+    EditUserMessage {
+        request_id: u64,
+        session_id: String,
+        message_id: String,
+        content: String,
+        references: HashMap<String, ImageReference>,
     },
     Submit {
         request_id: u64,
@@ -224,6 +232,12 @@ pub enum MemoryActionKind {
 /// channel so the GPUI thread can update view state without blocking.
 #[derive(Debug, Clone)]
 pub enum UiEvent {
+    EditUserMessage {
+        request_id: u64,
+        session_id: String,
+        message_id: String,
+        result: Result<String, String>,
+    },
     Submit {
         request_id: u64,
         session_hint: Option<String>,
@@ -647,6 +661,27 @@ impl RuntimeBridge {
     /// [`BackendEvent::Notice`] with [`NoticeLevel::Error`].
     pub fn regenerate(&self, session_id: impl Into<String>, message_id: impl Into<String>) -> bool {
         self.dispatch(UiCommand::regenerate(session_id, message_id))
+    }
+
+    /// Ask the backend to edit one user message and resend from it.
+    ///
+    /// Both validation failures and started runs are delivered back as
+    /// [`UiEvent::EditUserMessage`] with the matching `request_id`.
+    pub fn edit_user_message(
+        &self,
+        request_id: u64,
+        session_id: impl Into<String>,
+        message_id: impl Into<String>,
+        content: String,
+        references: HashMap<String, ImageReference>,
+    ) -> bool {
+        self.dispatch(UiCommand::EditUserMessage {
+            request_id,
+            session_id: session_id.into(),
+            message_id: message_id.into(),
+            content,
+            references,
+        })
     }
 
     /// Forward a UI command to the background runtime.
@@ -1264,6 +1299,37 @@ async fn handle_command(
             if let Err(error) = result {
                 emit_backend_notice(event_tx, NoticeLevel::Error, error);
             }
+        }
+        UiCommand::EditUserMessage {
+            request_id,
+            session_id,
+            message_id,
+            content,
+            references,
+        } => {
+            let backend = backend.clone();
+            let call_session = session_id.clone();
+            let call_message = message_id.clone();
+            let result = flatten(
+                blocking(move || {
+                    backend.edit_user_message(
+                        &call_session,
+                        &call_message,
+                        content,
+                        Some(references),
+                    )
+                })
+                .await,
+            );
+            send_ui(
+                event_tx,
+                UiEvent::EditUserMessage {
+                    request_id,
+                    session_id,
+                    message_id,
+                    result,
+                },
+            );
         }
         UiCommand::NewSession => {
             let backend = backend.clone();

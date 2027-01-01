@@ -79,6 +79,7 @@ pub fn url_domain(url: &str) -> String {
 pub enum IconKind {
     Regenerate,
     Copy,
+    Edit,
     Check,
     ArrowUp,
 }
@@ -113,6 +114,16 @@ pub fn build_icon_path(kind: IconKind, bounds: Bounds<Pixels>) -> Option<Path<Pi
             builder.line_to(at(8.4, 2.0));
             builder.curve_to(at(9.5, 3.1), at(9.5, 2.0));
             builder.line_to(at(9.5, 3.5));
+        }
+        IconKind::Edit => {
+            builder.move_to(at(11.0, 2.5));
+            builder.line_to(at(13.5, 5.0));
+            builder.line_to(at(6.0, 12.5));
+            builder.line_to(at(2.55, 13.45));
+            builder.line_to(at(3.5, 10.0));
+            builder.close();
+            builder.move_to(at(3.5, 10.0));
+            builder.line_to(at(6.0, 12.5));
         }
         IconKind::Regenerate => {
             // Clockwise circular arrow with a small gap at the upper right.
@@ -319,6 +330,7 @@ mod tests {
         for kind in [
             IconKind::Regenerate,
             IconKind::Copy,
+            IconKind::Edit,
             IconKind::Check,
             IconKind::ArrowUp,
         ] {

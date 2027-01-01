@@ -66,7 +66,7 @@ use crate::runtime::{MemoryActionKind, OperationKind, RuntimeBridge, SettingsApp
 use crate::settings::{DesktopSettings, ThemePreference};
 use crate::state::{
     AccessModeToggle, COPY_FEEDBACK_DURATION, ComposerToolbarControl, CopyTarget, DemoState,
-    DisplayMessage, EnterAction, EscContext, EscOutcome, FICTIONAL_LONG_DRAFT,
+    DisplayMessage, EditingUserMessage, EnterAction, EscContext, EscOutcome, FICTIONAL_LONG_DRAFT,
     MODEL_LABEL_MAX_CHARS, MODEL_SETTINGS_COMMAND, MessageActionState, QueueModel, ReadingState,
     ResumeSession, SKILLS_SETTINGS_COMMAND, SlashMenuEntry, TextSelection, ToolbarFocusState,
     WorkspaceMenuAction, apply_stream_delta, command_menu_open, fictional_resume_messages,
@@ -441,6 +441,7 @@ pub struct MetisView {
     tool_status: Option<String>,
     queue: QueueModel,
     editing_queue_id: Option<String>,
+    editing_message: Option<EditingUserMessage>,
 
     settings_tab: SettingsTab,
     panel: model_settings::Panel,
@@ -570,6 +571,7 @@ impl MetisView {
             tool_status: None,
             queue: QueueModel::new(),
             editing_queue_id: None,
+            editing_message: None,
             settings_tab: SettingsTab::Model,
             panel: Default::default(),
             settings_dirty: false,
@@ -971,6 +973,7 @@ impl MetisView {
     }
 
     fn open_settings_tab(&mut self, tab: SettingsTab) {
+        self.clear_edit_message_state();
         self.panel.detail = false;
         self.panel.reveal = false;
         self.invalidate_model_test();
@@ -1495,6 +1498,9 @@ impl MetisView {
                             })
                     })
                 }));
+        if session_changed && self.editing_message.is_some() {
+            self.clear_edit_message_state();
+        }
         if let Some(current) = snapshot.current.as_ref() {
             self.session_id = current.id.clone();
             self.session_title = if current.messages.is_empty() && current.title == "新会话" {
@@ -1620,6 +1626,15 @@ impl MetisView {
             if self.temporary_card.is_none() {
                 self.active_field = FieldId::Composer;
             }
+        }
+        if let Some(edit) = self.editing_message.as_ref()
+            && (!self
+                .messages
+                .iter()
+                .any(|message| message.id == edit.message_id && message.role == MessageRole::User)
+                || (!self.session_id.is_empty() && edit.session_id != self.session_id))
+        {
+            self.clear_edit_message_state();
         }
         self.access_mode_toggle
             .sync_from_backend(snapshot.access_mode);
@@ -1814,6 +1829,27 @@ impl MetisView {
             return;
         }
         match event {
+            UiEvent::EditUserMessage {
+                request_id,
+                session_id: _,
+                message_id: _,
+                result,
+            } => {
+                if let Some(edit) = self.editing_message.as_mut()
+                    && edit.request_id == request_id
+                {
+                    match result {
+                        Ok(_) => {
+                            self.finish_edit_user_message_success(window, cx);
+                        }
+                        Err(error) => {
+                            edit.submitting = false;
+                            self.set_notice(NoticeLevel::Error, error, None);
+                            cx.notify();
+                        }
+                    }
+                }
+            }
             UiEvent::Submit {
                 request_id,
                 session_hint: _,
@@ -2035,6 +2071,7 @@ impl MetisView {
                 },
                 OperationKind::NewSession | OperationKind::SwitchSession => match result {
                     Ok(()) => {
+                        self.clear_edit_message_state();
                         self.temporary_card = None;
                         self.active_field = FieldId::Composer;
                         window.focus(&self.focus_handle);
@@ -2078,6 +2115,7 @@ impl MetisView {
                 }
                 OperationKind::ClearHistory => match result {
                     Ok(()) => {
+                        self.clear_edit_message_state();
                         self.messages.clear();
                         self.history_start = 0;
                         self.markdown_cache.clear();
@@ -2344,6 +2382,13 @@ impl MetisView {
         }
         match field {
             FieldId::Composer => self.temporary_card.is_none(),
+            FieldId::MessageEdit => {
+                self.temporary_card.is_none()
+                    && self
+                        .editing_message
+                        .as_ref()
+                        .is_some_and(|editing| !editing.submitting)
+            }
             FieldId::ModelProviderName
             | FieldId::ModelBaseUrl
             | FieldId::ModelName
@@ -3054,6 +3099,7 @@ impl MetisView {
     // ----- Demo states (development-only `--demo`) ------------------------
 
     fn apply_demo_state(&mut self, state: DemoState, cx: &mut Context<Self>) {
+        self.clear_edit_message_state();
         self.sim_generation += 1;
         self.simulate_task = None;
         self.demo_state = state;
@@ -3366,6 +3412,7 @@ impl MetisView {
     }
 
     fn new_session(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_edit_message_state();
         self.close_composer_menus();
         self.toolbar_focus.clear();
         self.pending_workspace_draft_bind = false;
@@ -3419,6 +3466,7 @@ impl MetisView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_edit_message_state();
         self.close_composer_menus();
         self.toolbar_focus.clear();
         self.pending_workspace_draft_bind = false;
@@ -3838,6 +3886,403 @@ impl MetisView {
         self.last_loaded_draft = self.input.content.clone();
         self.sync_resume_search();
         cx.notify();
+    }
+
+    // ----- Inline user prompt editing ("修订提问") ----------------------------
+
+    fn start_edit_user_message(
+        &mut self,
+        message_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            self.set_notice(
+                NoticeLevel::Error,
+                "当前会话正在生成，请先停止后再修订",
+                None,
+            );
+            cx.notify();
+            return;
+        }
+        if self
+            .editing_message
+            .as_ref()
+            .is_some_and(|editing| editing.submitting)
+        {
+            return;
+        }
+        let Some((index, message)) = self
+            .messages
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.id == message_id && m.role == MessageRole::User)
+        else {
+            return;
+        };
+        let session_id = if self.session_id.is_empty() {
+            self.snapshot.active_session_id.clone().unwrap_or_default()
+        } else {
+            self.session_id.clone()
+        };
+        let content = message.content.clone();
+        let original_attachments = message.attachments.clone();
+
+        let field_state = self.state_mut(FieldId::MessageEdit);
+        field_state.set_content(&content);
+        let tokens: Vec<input::AtomicToken> = original_attachments
+            .iter()
+            .filter_map(|attachment| {
+                let label = attachment.label();
+                let span = attachment.reference?;
+                (span.start < span.end
+                    && span.end <= content.len()
+                    && content.get(span.start..span.end) == Some(label.as_str()))
+                .then(|| input::AtomicToken {
+                    id: attachment.id.clone(),
+                    label,
+                    range: span.start..span.end,
+                })
+            })
+            .collect();
+        field_state.restore_tokens(tokens);
+
+        self.editing_message = Some(EditingUserMessage {
+            session_id,
+            message_id: message_id.to_string(),
+            original_content: content,
+            attachments: original_attachments,
+            submitting: false,
+            request_id: 0,
+        });
+        self.history_start = self.history_start.min(index);
+        self.selection = None;
+        self.close_composer_menus();
+        self.close_mentions();
+        self.toolbar_focus.clear();
+        self.command_dismissed = true;
+        self.active_field = FieldId::MessageEdit;
+        self.after_field_changed(FieldId::MessageEdit, window, cx);
+        self.message_layout.borrow_mut().clear();
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// Drop edit state without touching focus/window visibility. Used on
+    /// lifecycle events (session switch, `/new`, clear, settings, snapshot
+    /// removing the target message).
+    fn clear_edit_message_state(&mut self) {
+        self.editing_message = None;
+        if let Some(state) = self.fields.get_mut(&FieldId::MessageEdit) {
+            state.set_content("");
+        }
+        self.field_layouts.remove(&FieldId::MessageEdit);
+        self.field_bounds.remove(&FieldId::MessageEdit);
+        if self.active_field == FieldId::MessageEdit {
+            self.active_field = FieldId::Composer;
+        }
+    }
+
+    fn cancel_edit_user_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_edit_message_state();
+        self.active_field = FieldId::Composer;
+        self.selection = None;
+        self.message_layout.borrow_mut().clear();
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn finish_edit_user_message_success(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_edit_message_state();
+        self.active_field = FieldId::Composer;
+        self.selection = None;
+        self.reading = ReadingState::default();
+        self.message_layout.borrow_mut().clear();
+        self.scroll_handle.scroll_to_bottom();
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn confirm_edit_user_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.editing_message.clone() else {
+            return;
+        };
+        if edit.submitting {
+            return;
+        }
+        if self.busy {
+            self.set_notice(
+                NoticeLevel::Error,
+                "当前会话正在生成，请先停止后再修订",
+                None,
+            );
+            cx.notify();
+            return;
+        }
+
+        let raw = self.state(FieldId::MessageEdit).content.clone();
+        let content = raw.trim().to_string();
+        let ranges = shifted_token_ranges(
+            &content,
+            &raw,
+            &self.state(FieldId::MessageEdit).atomic_tokens,
+        );
+        let references: HashMap<String, ImageReference> = ranges
+            .into_iter()
+            .map(|(id, range)| {
+                (
+                    id,
+                    ImageReference {
+                        start: range.start,
+                        end: range.end,
+                    },
+                )
+            })
+            .collect();
+
+        if self.demo_mode {
+            let mut reconciled = Vec::new();
+            for mut attachment in edit.attachments.clone() {
+                let label = attachment.label();
+                let is_valid = |span: &ImageReference| {
+                    span.start < span.end
+                        && span.end <= content.len()
+                        && content.get(span.start..span.end) == Some(label.as_str())
+                };
+                let valid_ref = references
+                    .get(&attachment.id)
+                    .filter(|span| is_valid(span))
+                    .copied()
+                    .or_else(|| attachment.reference.filter(|span| is_valid(span)));
+                if let Some(span) = valid_ref {
+                    attachment.reference = Some(span);
+                    reconciled.push(attachment);
+                    continue;
+                }
+                match &attachment.source {
+                    Some(metis_core::FileSource::Workspace { .. }) => {
+                        if let Some(start) = content.find(&label) {
+                            attachment.reference = Some(ImageReference {
+                                start,
+                                end: start + label.len(),
+                            });
+                            reconciled.push(attachment);
+                        }
+                    }
+                    _ => {
+                        attachment.reference = None;
+                        reconciled.push(attachment);
+                    }
+                }
+            }
+            if content.is_empty() && reconciled.is_empty() {
+                self.set_notice(NoticeLevel::Error, "请输入修订后的提示词", None);
+                cx.notify();
+                return;
+            }
+            if let Some(index) = self
+                .messages
+                .iter()
+                .position(|message| message.id == edit.message_id)
+            {
+                self.messages[index].content = content.clone();
+                self.messages[index].attachments = reconciled;
+                self.messages.truncate(index + 1);
+            }
+            self.markdown_cache.clear();
+            self.message_layout.borrow_mut().clear();
+            let assistant_id = format!("assistant-{}", self.next_message_id());
+            let mut assistant = DisplayMessage::assistant(&assistant_id, "");
+            assistant.streaming = true;
+            self.messages.push(assistant);
+            self.sim_generation += 1;
+            let generation = self.sim_generation;
+            self.finish_edit_user_message_success(window, cx);
+            let chunks = vec![
+                "（--demo 修订重发）收到：".to_string(),
+                content.chars().take(80).collect::<String>(),
+                "\n\n以上为本地演示回复，未发起真实模型请求。".to_string(),
+            ];
+            let target_id = assistant_id.clone();
+            cx.spawn(async move |weak, cx| {
+                for chunk in chunks {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let updated = weak
+                        .update(cx, |view, cx| {
+                            if view.sim_generation != generation {
+                                return false;
+                            }
+                            if let Some(message) = view.demo_message_mut(&target_id) {
+                                message.content.push_str(&chunk);
+                            }
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !updated {
+                        return;
+                    }
+                }
+                let _ = weak.update(cx, |view, cx| {
+                    if view.sim_generation == generation {
+                        if let Some(message) = view.demo_message_mut(&target_id) {
+                            message.streaming = false;
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        if !self.runtime.is_running() {
+            let message = self
+                .runtime
+                .startup_error()
+                .map(str::to_string)
+                .unwrap_or_else(|| "后台运行时未启动".to_string());
+            self.set_notice(NoticeLevel::Error, message, None);
+            cx.notify();
+            return;
+        }
+
+        let request_id = self.next_request_id();
+        if let Some(current) = self.editing_message.as_mut()
+            && current.message_id == edit.message_id
+        {
+            current.submitting = true;
+            current.request_id = request_id;
+        }
+        if !self.runtime.edit_user_message(
+            request_id,
+            edit.session_id,
+            edit.message_id,
+            content,
+            references,
+        ) {
+            if let Some(current) = self.editing_message.as_mut() {
+                current.submitting = false;
+            }
+            self.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
+        }
+        cx.notify();
+    }
+
+    fn render_user_message_edit_card(
+        &mut self,
+        message_id: &str,
+        bubble_width: f32,
+        attachment_strip: Option<AnyElement>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let submitting = self
+            .editing_message
+            .as_ref()
+            .is_some_and(|editing| editing.submitting);
+        let focused =
+            self.active_field == FieldId::MessageEdit && self.focus_handle.is_focused(window);
+
+        let input_box = div()
+            .w_full()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, window, cx| {
+                    this.on_field_mouse_down(FieldId::MessageEdit, event, window, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event, window, cx| {
+                this.on_field_mouse_move(FieldId::MessageEdit, event, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event, window, cx| {
+                    this.on_field_mouse_up(FieldId::MessageEdit, event, window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event, window, cx| {
+                    this.on_field_mouse_up(FieldId::MessageEdit, event, window, cx);
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|this, event, _window, cx| {
+                this.on_field_scroll(FieldId::MessageEdit, event, cx);
+            }))
+            .child(self.input_element_for(FieldId::MessageEdit, window, cx));
+
+        let hint = div()
+            .flex_none()
+            .text_size(px(11.5))
+            .font_family(UI_FONT)
+            .text_color(text_muted())
+            .child("Enter 重发 · Esc 取消");
+
+        let cancel_button = Self::action_button(
+            "message-edit-cancel",
+            "取消",
+            !submitting,
+            false,
+            cx,
+            |this, window, cx| {
+                this.cancel_edit_user_message(window, cx);
+            },
+        );
+        let submit_button = Self::action_button(
+            "message-edit-submit",
+            if submitting {
+                "发送中…"
+            } else {
+                "重新发送"
+            },
+            !submitting,
+            true,
+            cx,
+            |this, window, cx| {
+                this.confirm_edit_user_message(window, cx);
+            },
+        );
+
+        let footer = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(hint)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(cancel_button)
+                    .child(submit_button),
+            );
+
+        let mut card = div()
+            .id(SharedString::from(format!("msg-edit-card-{message_id}")))
+            .w(px(bubble_width))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .bg(composer_bg())
+            .border_1()
+            .border_color(if focused {
+                composer_focus_border()
+            } else {
+                border_strong()
+            })
+            .rounded(px(14.0))
+            .px(px(12.0))
+            .py(px(10.0));
+        if let Some(strip) = attachment_strip {
+            card = card.child(strip);
+        }
+        card.child(input_box).child(footer).into_any_element()
     }
 
     fn begin_queue_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -4645,10 +5090,14 @@ impl MetisView {
                     || self.history_preview.is_some(),
                 temporary_card_open: self.temporary_card.is_some()
                     || self.editing_queue_id.is_some(),
+                edit_message_open: self.editing_message.is_some(),
                 ime_commit_guard: false,
             });
             match outcome {
                 EscOutcome::ImeConsumed => {}
+                EscOutcome::CancelEditMessage => {
+                    self.cancel_edit_user_message(window, cx);
+                }
                 EscOutcome::CloseCommandMenu => {
                     self.command_dismissed = true;
                     cx.notify();
@@ -4841,6 +5290,15 @@ impl MetisView {
             }
             if field != FieldId::Composer {
                 if composing || guard {
+                    return;
+                }
+                if field == FieldId::MessageEdit {
+                    if shift {
+                        self.state_mut(field).replace_selection("\n");
+                        self.after_field_changed(field, window, cx);
+                    } else {
+                        self.confirm_edit_user_message(window, cx);
+                    }
                     return;
                 }
                 if field == FieldId::MemoryFactInput {
@@ -5387,7 +5845,7 @@ impl MetisView {
             } else {
                 height
             },
-            selection.as_ref().is_some_and(|s| s.dragging),
+            selection.as_ref().is_some_and(|s| s.dragging) || self.editing_message.is_some(),
         );
         let indices = (self.history_start..first).chain(plan.indices().map(|i| i + first));
         for index in indices {
@@ -5430,6 +5888,33 @@ impl MetisView {
                     } else {
                         None
                     };
+                    if self
+                        .editing_message
+                        .as_ref()
+                        .is_some_and(|editing| editing.message_id == message.id)
+                    {
+                        let edit_row_id = message.id.clone();
+                        let window_width = f32::from(window.viewport_size().width).max(1.0);
+                        let bubble_width = message_edit_bubble_width(window_width);
+                        let card = self.render_user_message_edit_card(
+                            &edit_row_id,
+                            bubble_width,
+                            attachment_strip,
+                            window,
+                            cx,
+                        );
+                        rendered.push(
+                            div()
+                                .id(SharedString::from(format!("msg-user-{edit_row_id}")))
+                                .group(group_name)
+                                .flex()
+                                .justify_end()
+                                .w_full()
+                                .child(card)
+                                .into_any_element(),
+                        );
+                        continue;
+                    }
                     let has_text = !message.content.trim().is_empty() || attachment_strip.is_none();
                     let content = render_parsed_blocks(
                         &view,
@@ -5461,6 +5946,16 @@ impl MetisView {
                             );
                         },
                     );
+                    let edit_id = SharedString::from(format!("msg-edit-question-{}", message.id));
+                    let edit_message_id = message.id.clone();
+                    let edit_listener = cx.listener(
+                        move |this: &mut MetisView,
+                              _event: &ClickEvent,
+                              window: &mut Window,
+                              cx: &mut Context<MetisView>| {
+                            this.start_edit_user_message(&edit_message_id, window, cx);
+                        },
+                    );
                     let action_row = div()
                         .flex()
                         .items_center()
@@ -5480,6 +5975,13 @@ impl MetisView {
                             message_actions::copy_tooltip(copied, CopyTarget::Question),
                             copied,
                             copy_listener,
+                        ))
+                        .child(message_actions::icon_button(
+                            edit_id,
+                            message_actions::IconKind::Edit,
+                            "修订提问",
+                            false,
+                            edit_listener,
                         ));
                     rendered.push(
                         div()
@@ -9849,6 +10351,7 @@ impl MetisView {
             true,
             cx,
             |this, _window, cx| {
+                this.clear_edit_message_state();
                 if this.demo_mode {
                     this.messages.clear();
                     this.history_start = 0;
@@ -10361,6 +10864,7 @@ impl Render for MetisView {
 
 fn field_width(field: FieldId, window_width: f32) -> Pixels {
     match field {
+        FieldId::MessageEdit => px(message_edit_text_width(window_width)),
         FieldId::MemoryFactInput => px((window_width - 114.).max(120.)),
         FieldId::ModelRemoteFilter | FieldId::ModelName => {
             px(((window_width - 32.).min(364.) - 58.).max(120.))
@@ -10376,6 +10880,20 @@ fn form_field_text_width(window_width: f32) -> Pixels {
     ((window_width - 48.0).clamp(280.0, 420.0) - 52.0)
         .max(120.0)
         .into()
+}
+
+/// Width of the inline user prompt edit bubble, derived from viewport width so
+/// `field_width(FieldId::MessageEdit, window_width)` and the rendered bubble
+/// share the exact same text width.
+fn message_edit_bubble_width(window_width: f32) -> f32 {
+    let conv_width = (window_width - OUTER_PADDING * 2.0).max(80.0);
+    (conv_width * 0.88).min(conv_width).max(160.0)
+}
+
+/// Inner text width inside the edit bubble's 12px horizontal padding and 1px
+/// border on each side (24 + 2 = 26px).
+fn message_edit_text_width(window_width: f32) -> f32 {
+    (message_edit_bubble_width(window_width) - 26.0).max(80.0)
 }
 
 fn connection_kind_label(kind: ConnectionErrorKind) -> &'static str {
@@ -11082,6 +11600,20 @@ mod tests {
                 content.get(reference.start..reference.end),
                 Some(attachment.label().as_str())
             );
+        }
+    }
+
+    #[test]
+    fn message_edit_widths_match_field_width_and_bubble_padding() {
+        for window_width in [360.0_f32, 480.0, 640.0, 960.0, 1440.0] {
+            let bubble = message_edit_bubble_width(window_width);
+            let text = message_edit_text_width(window_width);
+            let field_px = f32::from(field_width(FieldId::MessageEdit, window_width));
+            assert!((field_px - text).abs() < f32::EPSILON);
+            assert!(bubble <= (window_width - OUTER_PADDING * 2.0).max(80.0));
+            assert!((text - (bubble - 26.0).max(80.0)).abs() < f32::EPSILON);
+            let conv_width = (window_width - OUTER_PADDING * 2.0).max(80.0);
+            assert!((bubble - (conv_width * 0.88).min(conv_width).max(160.0)).abs() < 1e-4);
         }
     }
 }

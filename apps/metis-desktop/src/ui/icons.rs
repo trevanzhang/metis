@@ -27,6 +27,7 @@ pub enum UiIcon {
     ChevronRight,
     Check,
     Copy,
+    Edit,
     Regenerate,
     Close,
     StopSquare,
@@ -212,6 +213,17 @@ pub fn build_ui_icon_path(
             b.line_to(at(8.4, 2.0));
             b.curve_to(at(9.5, 3.1), at(9.5, 2.0));
             b.line_to(at(9.5, 3.5));
+        }
+        UiIcon::Edit => {
+            // Diagonal pencil outline + collar line in the 16x16 viewbox.
+            b.move_to(at(11.0, 2.5));
+            b.line_to(at(13.5, 5.0));
+            b.line_to(at(6.0, 12.5));
+            b.line_to(at(2.55, 13.45));
+            b.line_to(at(3.5, 10.0));
+            b.close();
+            b.move_to(at(3.5, 10.0));
+            b.line_to(at(6.0, 12.5));
         }
         UiIcon::Regenerate => {
             b.move_to(at(13.0, 8.0));
@@ -412,7 +424,7 @@ mod tests {
     use super::*;
     use gpui::{Bounds, point, px, size};
 
-    const ALL_ICONS: [UiIcon; 26] = [
+    const ALL_ICONS: [UiIcon; 27] = [
         UiIcon::Plus,
         UiIcon::Pin,
         UiIcon::PinFilled,
@@ -431,6 +443,7 @@ mod tests {
         UiIcon::ChevronRight,
         UiIcon::Check,
         UiIcon::Copy,
+        UiIcon::Edit,
         UiIcon::Regenerate,
         UiIcon::Close,
         UiIcon::StopSquare,

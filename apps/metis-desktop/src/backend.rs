@@ -2523,6 +2523,207 @@ impl Backend {
         }
     }
 
+    /// Revise a user message in place and resend it from the prior history.
+    ///
+    /// All non-destructive checks (model/API key, session, active run,
+    /// workspace, attachment reconciliation, vision and reference validity)
+    /// run before SQLite is mutated. On success the target user message is
+    /// updated atomically, every later message and run is truncated, and a new
+    /// streaming run starts with the revised prompt.
+    pub fn edit_user_message(
+        &self,
+        session_id: &str,
+        user_message_id: &str,
+        new_content: String,
+        updated_references: Option<HashMap<String, ImageReference>>,
+    ) -> Result<String, String> {
+        let _lifecycle = lock(&self.inner.lifecycle_lock);
+        let config = self.config();
+        let active_model = config
+            .resolved_active_model()
+            .ok_or_else(|| "模型尚未配置：请先完成模型设置后再修订提问".to_string())?;
+        let api_key = self
+            .inner
+            .model_api_key(&config)
+            .ok_or_else(|| "尚未保存 API Key：请先在模型设置中填写".to_string())?;
+        if let Err(error) = ProviderConfig::new(
+            active_model.endpoint.trim(),
+            active_model.model_name.trim(),
+            &api_key,
+        ) {
+            return Err(format!("模型配置无效：{error}"));
+        }
+
+        if self.inner.coordinator.session(session_id).is_none() {
+            match self.inner.store.get_session(session_id) {
+                Ok(Some(session)) => self.inner.coordinator.register_session(session),
+                Ok(None) => return Err(format!("会话不存在：{session_id}")),
+                Err(error) => return Err(format!("读取会话失败：{error}")),
+            }
+        }
+
+        let coordinator_active = self
+            .inner
+            .coordinator
+            .active_run(session_id)
+            .map_err(|error| format!("读取运行状态失败：{error}"))?
+            .is_some();
+        if coordinator_active {
+            return Err("当前会话正在生成，请先停止后再修订".to_string());
+        }
+        let workspace = self.inner.workspace_paths_for_session(session_id)?;
+
+        let existing_messages = self
+            .inner
+            .store
+            .list_messages(session_id)
+            .map_err(|error| format!("修订失败：{error}"))?;
+        let target = existing_messages
+            .iter()
+            .find(|message| message.id == user_message_id)
+            .ok_or_else(|| format!("未找到要修订的提问：{user_message_id}"))?;
+        if target.role != MessageRole::User {
+            return Err("只能修订用户提问".to_string());
+        }
+
+        let valid_span =
+            |span: ImageReference, content: &str, label: &str| -> Option<ImageReference> {
+                (span.start < span.end
+                    && span.end <= content.len()
+                    && content.is_char_boundary(span.start)
+                    && content.is_char_boundary(span.end)
+                    && content.get(span.start..span.end) == Some(label))
+                .then_some(span)
+            };
+
+        let mut reconciled_attachments = Vec::new();
+        for mut attachment in target.attachments.clone() {
+            let label = attachment.label();
+            match &attachment.source {
+                Some(metis_core::FileSource::Workspace { .. }) => {
+                    let found = match &updated_references {
+                        Some(refs) => refs
+                            .get(&attachment.id)
+                            .and_then(|span| valid_span(*span, &new_content, &label)),
+                        None => new_content.find(&label).map(|start| ImageReference {
+                            start,
+                            end: start + label.len(),
+                        }),
+                    };
+                    if let Some(span) = found {
+                        attachment.reference = Some(span);
+                        reconciled_attachments.push(attachment);
+                    }
+                }
+                _ => {
+                    let from_map = updated_references
+                        .as_ref()
+                        .and_then(|refs| refs.get(&attachment.id))
+                        .and_then(|span| valid_span(*span, &new_content, &label));
+                    if let Some(span) = from_map {
+                        attachment.reference = Some(span);
+                    } else if let Some(existing) = attachment
+                        .reference
+                        .and_then(|span| valid_span(span, &new_content, &label))
+                    {
+                        attachment.reference = Some(existing);
+                    } else {
+                        attachment.reference = None;
+                    }
+                    reconciled_attachments.push(attachment);
+                }
+            }
+        }
+
+        let (content, attachments) = normalize_submission(new_content, reconciled_attachments)
+            .map_err(|error| error.to_string())?;
+        if content.trim().is_empty() && attachments.is_empty() {
+            return Err("请输入修订后的提示词".to_string());
+        }
+        if let Some(message) = self.inner.vision_unsupported_message(&config, &attachments) {
+            return Err(message);
+        }
+        validate_references(&workspace, &attachments).map_err(|error| error.to_string())?;
+
+        let runs_before: Vec<String> = self
+            .inner
+            .store
+            .list_runs(session_id)
+            .map(|runs| runs.into_iter().map(|run| run.id).collect())
+            .unwrap_or_default();
+        let truncated = self
+            .inner
+            .store
+            .edit_user_message_and_truncate(session_id, user_message_id, &content, &attachments)
+            .map_err(|error| format!("修订失败：{error}"))?;
+        if let Ok(after_runs) = self.inner.store.list_runs(session_id) {
+            let after: BTreeSet<String> = after_runs.into_iter().map(|run| run.id).collect();
+            let removed: Vec<String> = runs_before
+                .into_iter()
+                .filter(|run_id| !after.contains(run_id))
+                .collect();
+            if !removed.is_empty() {
+                let _ = self.inner.coordinator.discard_runs(session_id, &removed);
+            }
+        }
+        self.inner.clear_pending_for_session(session_id);
+
+        let target_user_id = truncated.target_user_message.id.clone();
+        let history_end = truncated
+            .remaining_messages
+            .iter()
+            .rposition(|message| message.id == target_user_id)
+            .ok_or_else(|| "修订失败：无法定位目标用户消息".to_string())?;
+        let history = truncated.remaining_messages[..history_end].to_vec();
+
+        if !truncated.remaining_messages[..history_end]
+            .iter()
+            .any(|message| message.role == MessageRole::User)
+            && let Some(session) = self
+                .inner
+                .store
+                .get_session(session_id)
+                .map_err(|error| format!("读取会话失败：{error}"))?
+        {
+            let previous_derived = derive_title(&truncated.previous_content);
+            if session.title == previous_derived || session.title == DEFAULT_SESSION_TITLE {
+                let new_title = derive_title(&content);
+                self.inner
+                    .store
+                    .update_session_title(session_id, &new_title)
+                    .map_err(|error| format!("更新会话标题失败：{error}"))?;
+                self.inner
+                    .coordinator
+                    .set_session_title(session_id, new_title);
+            }
+        }
+
+        let run = self
+            .inner
+            .coordinator
+            .start_run(session_id)
+            .map_err(|error| format!("启动修订重发失败：{error}"))?;
+        let run_id = run.id.clone();
+        match self.inner.start_agent_run(
+            &config,
+            &api_key,
+            session_id,
+            run,
+            content,
+            attachments,
+            history,
+        ) {
+            Ok(()) => {
+                self.inner.emit_snapshot();
+                Ok(run_id)
+            }
+            Err(error) => {
+                self.inner.emit_snapshot();
+                Err(error)
+            }
+        }
+    }
+
     // ---- translation ------------------------------------------------------
 
     pub fn start_translation(&self, text: String) -> Result<(), String> {

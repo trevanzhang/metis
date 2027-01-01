@@ -133,6 +133,7 @@ fn image_attachment(
     reference: Option<Range<usize>>,
 ) -> ImageAttachment {
     ImageAttachment {
+        source: None,
         id: id.to_string(),
         number,
         mime_type: "image/png".into(),
@@ -825,4 +826,51 @@ async fn generic_400_is_not_remembered_as_vision_rejection() {
         body.contains("image_url"),
         "second attempt should include real image content: {body}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_snapshot_and_reference_use_text_model_and_survive_follow_up() {
+    use metis_core::FileSource;
+    let mock = MockModelServer::start(vec![
+        MockModelResponse::text("first-ok"),
+        MockModelResponse::text("second-ok"),
+    ])
+    .await;
+    let ctx = open_context_with_image_input(&mock.base_url(), Some(false));
+    let root = ctx.paths.workspace_dir.clone();
+    std::fs::write(root.join("demo.rs"), "PRIVATE_WORKSPACE_CONTENT").unwrap();
+    let mut external = image_attachment("external", 0, b"snapshot-original", None);
+    external.source = Some(FileSource::External("spec.md".into()));
+    external.mime_type = "text/plain".into();
+    let prompt = "@demo.rs";
+    let mut reference = image_attachment("ref", 0, &[], Some(0..prompt.len()));
+    reference.mime_type = "application/x-metis-reference".into();
+    reference.source = Some(FileSource::Workspace {
+        root: root.clone(),
+        relative: "demo.rs".into(),
+    });
+    let files = vec![external, reference];
+    ctx.backend
+        .submit_message_with_attachments(prompt.into(), files.clone())
+        .unwrap();
+    let snapshot = wait_run_succeeded(&ctx.backend, "first-ok").await;
+    assert_eq!(snapshot.current.unwrap().messages[0].attachments, files);
+    ctx.backend.submit_message("continue".into()).unwrap();
+    wait_run_succeeded(&ctx.backend, "second-ok").await;
+    for index in 0..2 {
+        let body = mock.request_body(index).to_string();
+        assert!(
+            body.contains("snapshot-original")
+                && body.contains("spec.md")
+                && body.contains("@demo.rs")
+        );
+        assert!(!body.contains("PRIVATE_WORKSPACE_CONTENT") && !body.contains("image_url"));
+    }
+    std::fs::remove_file(root.join("demo.rs")).unwrap();
+    assert!(
+        ctx.backend
+            .submit_message_with_attachments(prompt.into(), files)
+            .is_err()
+    );
+    assert_eq!(mock.request_count(), 2);
 }

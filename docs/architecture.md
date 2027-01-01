@@ -38,6 +38,7 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 - `/resume` 由独立消费者读取最新查询，界面按请求编号、查询词和会话版本接收结果。历史摘要变化时使缓存失效。摘要复用搜索返回的最新运行状态，每批最多查询 500 个会话的草稿标志。
 - 每个 `TextDelta` 照常经过协调器并转发给界面。正文和运行进度约每 90 ms 保存，审批、工具、取消和终态等非文本转换立即尝试保存。硬崩溃时可能丢失尚未写盘的增量，定时周期不构成落盘时限保证。
 - 工作区切换与显式重定位命令（`SetWorkspace` / `PickWorkspaceFolder`，均携带 `relocate` 标记）与草稿写入共用同一有序桥接队列：先冲刷该序号之前的草稿，再在后台执行目录校验、会话切换/原地修复与持久化；文件夹选择器在独立 STA 线程调用 Windows `IFileOpenDialog`（`FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM`），结果通过 `UiEvent::WorkspacePick` 按请求编号回传，`WorkspaceChangeView` 以 `created_new` / `relocated` 区分新建会话与原地修复，不阻塞 GPUI 主线程。
+- SQLite schema v4 在两张附件表新增可空 `file_source`。旧图片来源为空，外部文件保存名称和内容快照，工作区引用保存根目录、相对路径及正文范围。模型请求只包含引用的相对路径，文本快照按用户材料传递，视觉能力检查只针对图片。
 - SQLite schema v3 为 `sessions` 增加可空列 `workspace_root`（旧库升级后为 `NULL`，语义等同内置默认工作区 `<home>/workspace`）；`SessionInfo.workspace_root` 带 serde 默认值以兼容旧数据。`SessionCoordinator::set_session_workspace` 与 `Store::update_session_workspace` 原子更新内存与持久化状态，历史摘要与 FTS 检索结果一并携带工作区根目录。
 - 主编辑框粘贴时 UI 线程只记录 Windows 剪贴板序号（`GetClipboardSequenceNumber`）并写入稳定插入锚点，后台线程按序号二次校验后读取快照；每个剪贴板全局格式在 `GlobalLock`/复制前先按 `GlobalSize` 限量（图片 10 MB、HTML 16 MB、文本 4 MB），避免在主线程无上限复制。连续粘贴按粘贴顺序而非解码完成顺序结算，锚点被编辑删除或会话切换时取消对应待处理项。带图片的提交通过 `SessionCoordinator::submit_message_immediate` 在同一把锁内原子决定立即启动或拒绝（绝不进入无法保存附件的队列）。视觉能力优先取配置中的显式 `image_input`，否则尝试未知兼容服务；仅在 HTTP 400/415/422 且响应明确指出图片/视觉输入被拒绝时写入 `app_state` 记住该服务商+模型+端点的拒绝，关闭 yoagent `image_input` 使后续文字追问用文字说明代替历史图片。
 

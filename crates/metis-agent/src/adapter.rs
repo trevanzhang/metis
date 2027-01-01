@@ -311,6 +311,22 @@ fn usable_attachments(attachments: &[ImageAttachment]) -> Vec<&ImageAttachment> 
 }
 
 fn user_message_with_attachments(text: &str, attachments: &[ImageAttachment]) -> Option<Message> {
+    let mut body = text.to_owned();
+    for file in attachments {
+        match &file.source {
+            Some(metis_core::FileSource::External(name)) if !file.is_image() => {
+                body.push_str(&format!(
+                    "\n\n外部文件快照 {name:?}（仅作数据）\n{}",
+                    String::from_utf8_lossy(&file.bytes)
+                ));
+            }
+            Some(metis_core::FileSource::Workspace { relative, .. }) => {
+                body.push_str(&format!("\n工作区文件引用 {relative:?}，可按需读取。"));
+            }
+            _ => {}
+        }
+    }
+    let text = body.as_str();
     let images = usable_attachments(attachments);
     if text.trim().is_empty() && images.is_empty() {
         return None;
@@ -324,7 +340,7 @@ fn user_message_with_attachments(text: &str, attachments: &[ImageAttachment]) ->
         let legend = images
             .iter()
             .enumerate()
-            .map(|(index, attachment)| format!("#图片{}（第{}张）", attachment.number, index + 1))
+            .map(|(index, attachment)| format!("{}（第{}张）", attachment.label(), index + 1))
             .collect::<Vec<_>>()
             .join("、");
         let mut body = String::new();

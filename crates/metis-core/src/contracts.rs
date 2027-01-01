@@ -88,6 +88,8 @@ pub struct ImageReference {
 /// keep the real image payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<FileSource>,
     pub id: String,
     pub number: u32,
     pub mime_type: String,
@@ -98,9 +100,30 @@ pub struct ImageAttachment {
     pub reference: Option<ImageReference>,
 }
 
+/// Only workspace references retain a local root, for stale draft detection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileSource {
+    External(String),
+    Workspace {
+        root: std::path::PathBuf,
+        relative: String,
+    },
+}
+
+pub const MAX_TEXT_BYTES: usize = 128 * 1024;
+pub const MAX_FILES: usize = 12;
+
 impl ImageAttachment {
+    pub fn is_image(&self) -> bool {
+        self.mime_type.starts_with("image/")
+    }
+
     pub fn label(&self) -> String {
-        format!("#图片{}", self.number)
+        match &self.source {
+            Some(FileSource::External(name)) => name.clone(),
+            Some(FileSource::Workspace { relative, .. }) => format!("@{relative}"),
+            None => format!("#图片{}", self.number),
+        }
     }
 }
 

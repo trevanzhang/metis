@@ -22,6 +22,7 @@ pub enum UiIcon {
     Shield,
     ShieldAlert,
     Folder,
+    Document,
     ChevronDown,
     ChevronRight,
     Check,
@@ -158,6 +159,19 @@ pub fn build_ui_icon_path(
             b.line_to(at(8.0, 8.6));
             b.move_to(at(8.0, 10.55));
             b.line_to(at(8.0, 10.95));
+        }
+        UiIcon::Document => {
+            b.move_to(at(3., 1.5));
+            b.line_to(at(9., 1.5));
+            b.line_to(at(13., 5.5));
+            b.line_to(at(13., 14.5));
+            b.line_to(at(3., 14.5));
+            b.close();
+            b.move_to(at(9., 1.5));
+            b.line_to(at(9., 5.5));
+            b.line_to(at(13., 5.5));
+            b.move_to(at(5.5, 9.));
+            b.line_to(at(10.5, 9.));
         }
         UiIcon::Folder => {
             b.move_to(at(2.2, 5.1));
@@ -342,7 +356,7 @@ mod tests {
     use super::*;
     use gpui::{Bounds, point, px, size};
 
-    const ALL_ICONS: [UiIcon; 22] = [
+    const ALL_ICONS: [UiIcon; 23] = [
         UiIcon::Plus,
         UiIcon::Pin,
         UiIcon::PinFilled,
@@ -355,6 +369,7 @@ mod tests {
         UiIcon::Unlock,
         UiIcon::Shield,
         UiIcon::ShieldAlert,
+        UiIcon::Document,
         UiIcon::Folder,
         UiIcon::ChevronDown,
         UiIcon::ChevronRight,
@@ -392,6 +407,7 @@ mod tests {
                 UiIcon::Unlock,
                 UiIcon::Shield,
                 UiIcon::ShieldAlert,
+                UiIcon::Document,
                 UiIcon::Folder,
             ] {
                 let path = build_ui_icon_path(kind, bounds, icon_size);

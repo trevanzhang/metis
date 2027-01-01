@@ -1688,8 +1688,8 @@ fn replace_draft_attachments(
         conn.execute(
             "INSERT INTO draft_attachments(
                 session_id, attachment_id, position, number, mime_type,
-                width, height, ref_start, ref_end, bytes
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                width, height, ref_start, ref_end, bytes, file_source
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 session_id,
                 &attachment.id,
@@ -1701,6 +1701,15 @@ fn replace_draft_attachments(
                 ref_start,
                 ref_end,
                 attachment.bytes.as_slice(),
+                attachment
+                    .source
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|error| StoreError::CorruptRow {
+                        table: "attachments",
+                        detail: error.to_string()
+                    })?,
             ],
         )
         .map_err(|source| db_err("insert draft attachment", source))?;
@@ -1718,8 +1727,8 @@ fn insert_message_attachments(
         conn.execute(
             "INSERT INTO message_attachments(
                 message_id, attachment_id, position, number, mime_type,
-                width, height, ref_start, ref_end, bytes
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                width, height, ref_start, ref_end, bytes, file_source
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 message_id,
                 &attachment.id,
@@ -1731,6 +1740,15 @@ fn insert_message_attachments(
                 ref_start,
                 ref_end,
                 attachment.bytes.as_slice(),
+                attachment
+                    .source
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|error| StoreError::CorruptRow {
+                        table: "attachments",
+                        detail: error.to_string()
+                    })?,
             ],
         )
         .map_err(|source| db_err("insert message attachment", source))?;
@@ -1756,7 +1774,7 @@ fn load_draft_attachments(
     let mut stmt = conn
         .prepare(
             "SELECT attachment_id, number, mime_type, width, height,
-                    ref_start, ref_end, bytes
+                    ref_start, ref_end, bytes, file_source
              FROM draft_attachments WHERE session_id = ?1 ORDER BY position ASC",
         )
         .map_err(|source| db_err("prepare draft attachments", source))?;
@@ -1776,7 +1794,7 @@ fn load_message_attachments(
         .prepare(
             "SELECT a.message_id,
                     a.attachment_id, a.number, a.mime_type, a.width, a.height,
-                    a.ref_start, a.ref_end, a.bytes
+                    a.ref_start, a.ref_end, a.bytes, a.file_source
              FROM message_attachments a
              JOIN messages m ON m.id = a.message_id
              WHERE m.session_id = ?1
@@ -1809,6 +1827,18 @@ fn read_attachment_row_at(
     let ref_start: Option<i64> = row.get(offset + 5)?;
     let ref_end: Option<i64> = row.get(offset + 6)?;
     Ok(ImageAttachment {
+        source: row
+            .get::<_, Option<String>>(offset + 8)?
+            .map(|json| {
+                serde_json::from_str(&json).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        offset + 8,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .transpose()?,
         id: row.get(offset)?,
         number: u32::try_from(number).unwrap_or(0),
         mime_type: row.get(offset + 2)?,
@@ -3315,6 +3345,7 @@ mod tests {
         reference: Option<(usize, usize)>,
     ) -> ImageAttachment {
         ImageAttachment {
+            source: None,
             id: id.to_string(),
             number,
             mime_type: "image/png".to_string(),

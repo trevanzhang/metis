@@ -24,6 +24,7 @@ fn provider(model: &MockModelServer) -> ProviderConfig {
 
 fn attachment(number: u32, bytes: &[u8]) -> ImageAttachment {
     ImageAttachment {
+        source: None,
         id: format!("img-{number}"),
         number,
         mime_type: "image/png".into(),

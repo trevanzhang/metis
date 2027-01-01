@@ -570,6 +570,7 @@ pub enum NoticeAction {
     RetryLast,
     ContinueQueue,
     ChooseWorkspace,
+    ReplaceReference(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -691,12 +692,17 @@ pub enum SubmitError {
     /// The session workspace folder is missing or inaccessible; rejected
     /// without falling back to the default workspace.
     WorkspaceUnavailable(String),
+    InvalidReference {
+        id: String,
+        message: String,
+    },
     Internal(String),
 }
 
 impl std::fmt::Display for SubmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SubmitError::InvalidReference { message, .. } => write!(f, "{message}"),
             SubmitError::Empty => write!(f, "消息内容不能为空"),
             SubmitError::ModelNotConfigured(message)
             | SubmitError::VisionUnsupported(message)
@@ -2040,9 +2046,11 @@ impl Backend {
             .ensure_active_session(&trimmed)
             .map_err(SubmitError::Internal)?;
         let session_id = session.id.clone();
-        self.inner
+        let paths = self
+            .inner
             .workspace_paths_for_session(&session_id)
             .map_err(SubmitError::WorkspaceUnavailable)?;
+        validate_references(&paths, &attachments)?;
         let history = self
             .inner
             .store
@@ -2066,8 +2074,11 @@ impl Backend {
                 Ok(run) => metis_core::SubmitOutcome::RunStarted(run),
                 Err(metis_core::CoordinatorError::SessionBusy(_)) => {
                     return Err(SubmitError::Internal(
-                        "当前会话正在生成或队列尚未清空；带图片的消息请在本轮结束后发送（草稿已保留）。"
-                            .to_string(),
+                        if attachments.iter().all(ImageAttachment::is_image) {
+                            "当前会话正在生成或队列尚未清空；带图片的消息请在本轮结束后发送（草稿已保留）。"
+                        } else {
+                            "当前会话忙碌，请稍后发送附件和引用（草稿已保留）。"
+                        }.to_string(),
                     ));
                 }
                 Err(error) => {
@@ -2356,7 +2367,11 @@ impl Backend {
             return Err(message);
         }
         let history = messages[..index].to_vec();
-        self.inner.workspace_paths_for_session(session_id)?;
+        validate_references(
+            &self.inner.workspace_paths_for_session(session_id)?,
+            &attachments,
+        )
+        .map_err(|error| error.to_string())?;
         let run = self
             .inner
             .coordinator
@@ -2423,7 +2438,7 @@ impl Backend {
         if coordinator_active {
             return Err("当前会话正在生成，请先停止后再重做".to_string());
         }
-        self.inner.workspace_paths_for_session(session_id)?;
+        let workspace = self.inner.workspace_paths_for_session(session_id)?;
 
         let existing_messages = self
             .inner
@@ -2447,6 +2462,8 @@ impl Backend {
             return Err(message);
         }
 
+        validate_references(&workspace, &regenerated_attachments)
+            .map_err(|error| error.to_string())?;
         let runs_before: Vec<String> = self
             .inner
             .store
@@ -3596,7 +3613,7 @@ impl BackendInner {
         config: &AppConfig,
         attachments: &[ImageAttachment],
     ) -> Option<String> {
-        if attachments.is_empty() {
+        if !attachments.iter().any(ImageAttachment::is_image) {
             return None;
         }
         let model = config.resolved_active_model()?;
@@ -3750,7 +3767,7 @@ impl BackendInner {
             let mut runtime = lock(&self.runtime);
             runtime.active_runs.insert(session_id.to_string(), active);
         }
-        let vision_rejection_key = if attachments.is_empty() {
+        let vision_rejection_key = if !attachments.iter().any(ImageAttachment::is_image) {
             None
         } else {
             config
@@ -4656,6 +4673,24 @@ fn allocate_provider_id(existing: &[ModelProviderConfig], name: &str, endpoint: 
     }
 }
 
+fn validate_references(paths: &AppPaths, files: &[ImageAttachment]) -> Result<(), SubmitError> {
+    for file in files {
+        if let Some(metis_core::FileSource::Workspace { root, relative }) = &file.source {
+            let candidate = root.join(relative);
+            if root != &paths.workspace_dir
+                || !paths.is_within_workspace(&candidate)
+                || paths.checked_input_file(&candidate).is_err()
+            {
+                return Err(SubmitError::InvalidReference {
+                    id: file.id.clone(),
+                    message: format!("@{relative} 已失效，请在当前工作区重新选择"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate and normalize a submitted message plus its image attachments.
 ///
 /// - Rejects unsupported mime types, empty/oversized payloads, and invalid
@@ -4667,7 +4702,13 @@ fn normalize_submission(
     content: String,
     attachments: Vec<ImageAttachment>,
 ) -> Result<(String, Vec<ImageAttachment>), SubmitError> {
-    if attachments.len() > MAX_IMAGE_ATTACHMENTS {
+    if attachments.len() > metis_core::MAX_FILES {
+        return Err(SubmitError::Internal(
+            "单条消息最多添加 12 个文件或引用".into(),
+        ));
+    }
+    let mut text_size = 0;
+    if attachments.iter().filter(|file| file.is_image()).count() > MAX_IMAGE_ATTACHMENTS {
         return Err(SubmitError::Internal(format!(
             "单条消息最多附带 {MAX_IMAGE_ATTACHMENTS} 张图片。"
         )));
@@ -4675,6 +4716,35 @@ fn normalize_submission(
     let mut normalized = Vec::with_capacity(attachments.len());
     let mut seen_ids = std::collections::HashSet::new();
     for mut attachment in attachments {
+        if attachment.id.trim().is_empty() || !seen_ids.insert(attachment.id.clone()) {
+            attachment.id = format!("img-{}", Uuid::new_v4());
+            seen_ids.insert(attachment.id.clone());
+        }
+        match &attachment.source {
+            Some(metis_core::FileSource::Workspace { .. }) => {
+                if attachment.reference.is_none_or(|span| {
+                    content.get(span.start..span.end) != Some(attachment.label().as_str())
+                }) || !attachment.bytes.is_empty()
+                {
+                    return Err(SubmitError::Internal("工作区引用失效，请重新选择".into()));
+                }
+                normalized.push(attachment);
+                continue;
+            }
+            Some(metis_core::FileSource::External(_)) if attachment.mime_type == "text/plain" => {
+                text_size += attachment.bytes.len();
+                if text_size > metis_core::MAX_TEXT_BYTES
+                    || std::str::from_utf8(&attachment.bytes).is_err()
+                {
+                    return Err(SubmitError::Internal(
+                        "请使用合计不超过 128 KiB 的 UTF-8 文本附件".into(),
+                    ));
+                }
+                normalized.push(attachment);
+                continue;
+            }
+            _ => {}
+        }
         if attachment.bytes.is_empty() {
             return Err(SubmitError::Internal(
                 "图片内容为空，无法发送。".to_string(),
@@ -4699,10 +4769,6 @@ fn normalize_submission(
             return Err(SubmitError::Internal(
                 "图片元数据无效，无法发送。".to_string(),
             ));
-        }
-        if attachment.id.trim().is_empty() || !seen_ids.insert(attachment.id.clone()) {
-            attachment.id = format!("img-{}", Uuid::new_v4());
-            seen_ids.insert(attachment.id.clone());
         }
         normalized.push(attachment);
     }
@@ -5553,6 +5619,7 @@ mod tests {
         reference: Option<std::ops::Range<usize>>,
     ) -> ImageAttachment {
         ImageAttachment {
+            source: None,
             id: id.to_string(),
             number,
             mime_type: "image/png".to_string(),

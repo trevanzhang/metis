@@ -104,7 +104,7 @@ use theme::{
     user_bubble, user_bubble_border, warning, warning_bg, watermark_opacity,
 };
 
-const INPUT_PLACEHOLDER: &str = "随心输入";
+const INPUT_PLACEHOLDER: &str = "输入消息，或用 @ 引用工作区文件";
 const MODEL_CHIP_MAX_WIDTH: f32 = 176.0;
 const ACCESS_MENU_WIDTH: f32 = 240.0;
 const WORKSPACE_MENU_WIDTH: f32 = 300.0;
@@ -327,7 +327,10 @@ struct TopBarIconSpec {
     rest_color: Hsla,
 }
 
+mod files;
 pub struct MetisView {
+    file_paths: AppPaths,
+    mentions: files::Mentions,
     settings: DesktopSettings,
     resolved_theme: ResolvedTheme,
     env_theme_override: Option<String>,
@@ -355,6 +358,7 @@ pub struct MetisView {
     history_image_pending: HashSet<String>,
     history_image_failed: HashSet<String>,
     history_preview: Option<String>,
+    reference_preview: Option<composer_images::DraftImage>,
     sent_image_drafts: HashMap<String, SentImageDraft>,
     /// Session ids whose image-bearing run reported `RunFinished::Failed`
     /// before the matching `UiEvent::Submit` success was handled.
@@ -421,7 +425,6 @@ pub struct MetisView {
     command_dismissed: bool,
     command_selected: usize,
     more_menu_open: bool,
-    plus_menu_open: bool,
     model_menu_open: bool,
     access_mode_toggle: AccessModeToggle,
     workspace_menu_open: bool,
@@ -431,7 +434,6 @@ pub struct MetisView {
     workspace_pick_relocate: bool,
     workspace_default_pending: bool,
     pending_workspace_draft_bind: bool,
-    plus_menu_selection: usize,
     access_menu_selected: AccessMode,
     model_menu_selection: usize,
     temporary_card: Option<TemporaryCard>,
@@ -463,6 +465,8 @@ impl MetisView {
         theme::set_active_theme(resolved_theme);
         let mut view = Self {
             settings: deps.settings,
+            file_paths: deps.paths,
+            mentions: Default::default(),
             resolved_theme,
             env_theme_override,
             runtime: deps.runtime,
@@ -488,6 +492,7 @@ impl MetisView {
             history_image_pending: HashSet::new(),
             history_image_failed: HashSet::new(),
             history_preview: None,
+            reference_preview: None,
             sent_image_drafts: HashMap::new(),
             failed_image_run_sessions: HashSet::new(),
             snapshot: StateSnapshot::empty(),
@@ -547,7 +552,6 @@ impl MetisView {
             command_dismissed: false,
             command_selected: 0,
             more_menu_open: false,
-            plus_menu_open: false,
             model_menu_open: false,
             access_mode_toggle: AccessModeToggle::new(AccessMode::Restricted),
             workspace_menu_open: false,
@@ -557,7 +561,6 @@ impl MetisView {
             workspace_pick_relocate: false,
             workspace_default_pending: false,
             pending_workspace_draft_bind: false,
-            plus_menu_selection: 0,
             access_menu_selected: AccessMode::Restricted,
             model_menu_selection: 0,
             temporary_card: None,
@@ -992,17 +995,13 @@ impl MetisView {
     }
 
     fn close_composer_menus(&mut self) {
-        self.plus_menu_open = false;
         self.model_menu_open = false;
         self.access_mode_toggle.close_menu();
         self.workspace_menu_open = false;
     }
 
     fn composer_menu_open(&self) -> bool {
-        self.plus_menu_open
-            || self.model_menu_open
-            || self.access_mode_toggle.menu_open()
-            || self.workspace_menu_open
+        self.model_menu_open || self.access_mode_toggle.menu_open() || self.workspace_menu_open
     }
 
     fn workspace_change_pending(&self) -> bool {
@@ -1037,7 +1036,6 @@ impl MetisView {
             return;
         }
         self.more_menu_open = false;
-        self.plus_menu_open = false;
         self.model_menu_open = false;
         self.access_mode_toggle.close_menu();
         self.workspace_menu_open = true;
@@ -1066,6 +1064,7 @@ impl MetisView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_mentions();
         self.toolbar_focus.focus(control);
         match control {
             ComposerToolbarControl::Plus => {
@@ -1073,12 +1072,10 @@ impl MetisView {
                 self.model_menu_open = false;
                 self.access_mode_toggle.close_menu();
                 self.workspace_menu_open = false;
-                self.plus_menu_open = !self.plus_menu_open;
-                self.plus_menu_selection = 0;
+                self.choose_files(window, cx);
             }
             ComposerToolbarControl::AccessMode => {
                 self.more_menu_open = false;
-                self.plus_menu_open = false;
                 self.model_menu_open = false;
                 self.workspace_menu_open = false;
                 self.access_mode_toggle.toggle_menu();
@@ -1087,25 +1084,6 @@ impl MetisView {
                 }
             }
             ComposerToolbarControl::Workspace => self.toggle_workspace_menu(),
-        }
-        window.focus(&self.focus_handle);
-        cx.notify();
-    }
-
-    fn activate_plus_menu_action(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.plus_menu_open = false;
-        self.plus_menu_selection = 0;
-        match index {
-            1 => {
-                self.active_field = FieldId::Composer;
-                self.paste_clipboard(window, cx);
-            }
-            _ => self.open_translate_card(),
         }
         window.focus(&self.focus_handle);
         cx.notify();
@@ -1604,8 +1582,10 @@ impl MetisView {
             self.editing_queue_id = None;
             self.composer_before_edit = None;
             self.input.set_content("");
+            self.close_mentions();
             self.composer_images.reset();
             self.history_preview = None;
+            self.reference_preview = None;
             self.last_loaded_draft.clear();
             self.scroll_handle = ScrollHandle::new();
             self.reading = ReadingState::default();
@@ -1632,6 +1612,21 @@ impl MetisView {
             } else {
                 break;
             }
+        }
+        if self.snapshot.workspace != snapshot.workspace {
+            self.close_mentions();
+        }
+        if self.snapshot.workspace.root != snapshot.workspace.root
+            && let Some(item) = self.composer_images.items.iter().find(|item| {
+                matches!(&item.source, Some(metis_core::FileSource::Workspace { root, .. })
+                    if root != &snapshot.workspace.root)
+            })
+        {
+            self.set_notice(
+                NoticeLevel::Warning,
+                format!("{} 属于原工作区", item.label()),
+                Some(NoticeAction::ReplaceReference(item.id.clone())),
+            );
         }
         self.snapshot = snapshot;
         self.sync_settings_fields_from_snapshot();
@@ -1954,6 +1949,13 @@ impl MetisView {
                                     NoticeLevel::Error,
                                     message,
                                     Some(NoticeAction::ChooseWorkspace),
+                                );
+                            }
+                            SubmitError::InvalidReference { id, message } => {
+                                self.set_notice(
+                                    NoticeLevel::Warning,
+                                    message,
+                                    Some(NoticeAction::ReplaceReference(id)),
                                 );
                             }
                             SubmitError::Internal(message) => {
@@ -2410,6 +2412,7 @@ impl MetisView {
         next_number: u32,
         cx: &mut Context<Self>,
     ) {
+        self.close_mentions();
         restore_composer_draft_state(
             &mut self.input,
             &mut self.composer_images,
@@ -2419,6 +2422,7 @@ impl MetisView {
         );
         self.input_layout = None;
         self.history_preview = None;
+        self.reference_preview = None;
         self.spawn_composer_previews(cx);
     }
 
@@ -2428,7 +2432,7 @@ impl MetisView {
             .composer_images
             .items
             .iter()
-            .filter(|item| item.preview.is_none())
+            .filter(|item| item.preview.is_none() && item.mime_type.starts_with("image/"))
             .map(|item| (item.id.clone(), item.bytes.clone()))
             .collect();
         if missing.is_empty() {
@@ -2479,7 +2483,8 @@ impl MetisView {
         let mut missing: Vec<(String, Vec<u8>)> = Vec::new();
         for message in &self.messages {
             for attachment in &message.attachments {
-                if attachment.id.is_empty() || attachment.bytes.is_empty() {
+                if !attachment.is_image() || attachment.id.is_empty() || attachment.bytes.is_empty()
+                {
                     continue;
                 }
                 if self.history_image_previews.contains_key(&attachment.id)
@@ -2545,7 +2550,7 @@ impl MetisView {
             self.after_field_changed(FieldId::Composer, window, cx);
             self.set_notice(
                 NoticeLevel::Warning,
-                "本轮发送失败，已恢复含图片的草稿；若当前模型不支持图片输入，请更换支持视觉的模型后重试。",
+                "本轮发送失败，已恢复附件和引用草稿。",
                 Some(NoticeAction::OpenModelSettings),
             );
         } else {
@@ -2644,6 +2649,9 @@ impl MetisView {
 
     fn after_field_changed(&mut self, field: FieldId, window: &Window, cx: &mut Context<Self>) {
         if field == FieldId::Composer {
+            if !self.input.is_composing() {
+                self.update_mentions(false, cx);
+            }
             self.prune_pending_paste_anchors();
             let report = self.drain_ready_pending_pastes();
             if report.changed_content() {
@@ -2821,6 +2829,7 @@ impl MetisView {
             return;
         }
         if field == FieldId::Composer {
+            self.close_mentions();
             self.more_menu_open = false;
             self.close_composer_menus();
             self.toolbar_focus.clear();
@@ -2921,6 +2930,18 @@ impl MetisView {
     }
 
     fn handle_steer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer_images.items.is_empty()
+            || self.composer_images.importing
+            || !self.composer_images.errors.is_empty()
+        {
+            self.set_notice(
+                NoticeLevel::Warning,
+                "调整当前任务仅支持文字，请在本轮结束后发送附件和引用",
+                None,
+            );
+            cx.notify();
+            return;
+        }
         let text = self.input.content.trim().to_string();
         if text.is_empty() {
             return;
@@ -3032,8 +3053,10 @@ impl MetisView {
         self.hotkey_capture = false;
         self.hotkey_capture_error = None;
         self.input.set_content("");
+        self.close_mentions();
         self.composer_images.reset();
         self.history_preview = None;
+        self.reference_preview = None;
         self.sent_image_drafts.clear();
         let demo_home = std::env::var_os("USERPROFILE")
             .map(std::path::PathBuf::from)
@@ -3151,6 +3174,7 @@ impl MetisView {
                 let mut user_message = DisplayMessage::user("user-demo-images-1", "#图片1 #图片2");
                 user_message.attachments = vec![
                     ImageAttachment {
+                        source: None,
                         id: "demo-msg-img-1".into(),
                         number: 1,
                         mime_type: "image/png".into(),
@@ -3163,6 +3187,7 @@ impl MetisView {
                         }),
                     },
                     ImageAttachment {
+                        source: None,
                         id: "demo-msg-img-2".into(),
                         number: 2,
                         mime_type: "image/png".into(),
@@ -3435,6 +3460,7 @@ impl MetisView {
 
     fn command_menu_visible(&self) -> bool {
         self.temporary_card.is_none()
+            && self.composer_images.items.is_empty()
             && self.editing_queue_id.is_none()
             && !self.hotkey_capture
             && command_menu_open(&self.input.content, self.command_dismissed)
@@ -3605,6 +3631,11 @@ impl MetisView {
             cx.notify();
             return;
         }
+        if self.composer_images.importing || !self.composer_images.errors.is_empty() {
+            self.set_notice(NoticeLevel::Warning, "请等待读取完成并移除失败的附件", None);
+            cx.notify();
+            return;
+        }
         if self.composer_images.pending_loads() > 0 {
             self.set_notice(NoticeLevel::Info, "粘贴内容正在处理中，请稍候…", None);
             cx.notify();
@@ -3612,17 +3643,17 @@ impl MetisView {
         }
         let text = self.input.content.trim().to_string();
         let attachments = self.composer_attachments_for_content(&text);
-        let has_images = !attachments.is_empty();
-        if text.is_empty() && !has_images {
+        let has_attachments = !attachments.is_empty();
+        if text.is_empty() && !has_attachments {
             return;
         }
-        if !has_images
+        if !has_attachments
             && (text.eq_ignore_ascii_case("/memory") || text.eq_ignore_ascii_case("/skills"))
         {
             self.open_memory_skills_tab(window, cx);
             return;
         }
-        if !has_images && is_model_command_input(&text) {
+        if !has_attachments && is_model_command_input(&text) {
             let query = text.get(6..).unwrap_or("").trim().to_string();
             self.input.set_content("");
             self.command_dismissed = false;
@@ -3655,6 +3686,7 @@ impl MetisView {
                 demo_content = synthesize_image_only_content(&mut demo_attachments);
             }
             self.input.set_content("");
+            self.close_mentions();
             self.composer_images.reset();
             self.input_layout = None;
             self.command_dismissed = false;
@@ -3705,6 +3737,7 @@ impl MetisView {
         // Clear the composer optimistically; a failed submit restores the
         // text and images if the user has not attached something newer.
         self.input.set_content("");
+        self.close_mentions();
         self.composer_images.reset();
         self.input_layout = None;
         self.command_dismissed = false;
@@ -3740,6 +3773,7 @@ impl MetisView {
             }
             None => {
                 self.input.set_content("");
+                self.close_mentions();
                 self.composer_images.reset();
                 self.input_layout = None;
             }
@@ -3765,6 +3799,7 @@ impl MetisView {
             }
             None => {
                 self.input.set_content("");
+                self.close_mentions();
                 self.composer_images.reset();
                 self.input_layout = None;
             }
@@ -3792,6 +3827,7 @@ impl MetisView {
         });
         self.editing_queue_id = Some(id.to_string());
         self.input.set_content(draft);
+        self.close_mentions();
         self.composer_images.reset();
         self.input_layout = None;
         self.active_field = FieldId::Composer;
@@ -3977,7 +4013,6 @@ impl MetisView {
         cx: &mut Context<Self>,
     ) {
         if self.more_menu_open
-            || self.plus_menu_open
             || self.model_menu_open
             || self.access_mode_toggle.menu_open()
             || self.workspace_menu_open
@@ -4028,7 +4063,7 @@ impl MetisView {
         &mut self,
         message_id: &str,
         block_index: usize,
-        _byte: usize,
+        byte: usize,
         link: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -4041,6 +4076,9 @@ impl MetisView {
             selection.dragging = false;
             if was_dragging && selection.anchor == selection.focus {
                 clicked_link = link;
+                if clicked_link.is_none() && byte == selection.anchor {
+                    self.preview_reference(message_id, block_index, byte, cx);
+                }
             }
         }
         if let Some(url) = clicked_link {
@@ -4103,6 +4141,7 @@ impl MetisView {
     }
 
     fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_mentions();
         let field = self.active_field;
         if !self.field_accepts_input(field) {
             return;
@@ -4510,6 +4549,18 @@ impl MetisView {
             (false, false)
         };
 
+        if field == FieldId::Composer
+            && !composing
+            && !guard
+            && !ctrl
+            && !alt
+            && !self.composer_menu_open()
+            && !self.more_menu_open
+            && self.temporary_card.is_none()
+            && self.mention_key(key, window, cx)
+        {
+            return;
+        }
         if self.demo_mode && ctrl && shift && !alt && !platform && key.eq_ignore_ascii_case("d") {
             cx.stop_propagation();
             if self.temporary_card.is_none() {
@@ -4553,11 +4604,6 @@ impl MetisView {
                 cx.notify();
                 return;
             }
-            if self.plus_menu_open {
-                self.plus_menu_open = false;
-                cx.notify();
-                return;
-            }
             let outcome = resolve_esc(EscContext {
                 ime_composing: false,
                 command_menu_open: self.command_menu_visible(),
@@ -4576,6 +4622,7 @@ impl MetisView {
                 EscOutcome::CloseImagePreview => {
                     self.composer_images.clear_preview();
                     self.history_preview = None;
+                    self.reference_preview = None;
                     cx.notify();
                 }
                 EscOutcome::CloseTemporaryCard => {
@@ -4674,25 +4721,6 @@ impl MetisView {
                             let mode = self.access_menu_selected;
                             self.access_mode_toggle.select(mode);
                             self.set_access_mode(mode, cx);
-                        }
-                        return;
-                    }
-                    _ => {}
-                }
-            } else if self.plus_menu_open {
-                match key {
-                    "up" | "down" | "left" | "right" => {
-                        cx.stop_propagation();
-                        self.plus_menu_selection =
-                            if self.plus_menu_selection == 0 { 1 } else { 0 };
-                        cx.notify();
-                        return;
-                    }
-                    "enter" | "space" => {
-                        cx.stop_propagation();
-                        if !event.is_held {
-                            let index = self.plus_menu_selection.min(1);
-                            self.activate_plus_menu_action(index, window, cx);
                         }
                         return;
                     }
@@ -5337,7 +5365,9 @@ impl MetisView {
                 }
                 MessageRole::User => {
                     let wrap = (conv_width * 0.84 - 28.0).max(80.0);
-                    let attachment_strip = if !message.attachments.is_empty() {
+                    let attachment_strip = if message.attachments.iter().any(|file| {
+                        !matches!(file.source, Some(metis_core::FileSource::Workspace { .. }))
+                    }) {
                         Some(self.render_history_attachments(&message.attachments, wrap, cx))
                     } else {
                         None
@@ -6279,12 +6309,150 @@ impl MetisView {
         )
     }
 
-    fn render_composer_thumbnail_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.composer_images.items.is_empty() || self.editing_queue_id.is_some() {
+    fn text_chip(name: String, removable: bool) -> impl IntoElement {
+        let mut title = name.clone();
+        if title.chars().count() > 10 {
+            let suffix = title.chars().rev().take(4).collect::<Vec<_>>();
+            title = title
+                .chars()
+                .take(5)
+                .chain(['…'])
+                .chain(suffix.into_iter().rev())
+                .collect();
+        }
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .pl(px(8.))
+            .pr(px(if removable { 24. } else { 8. }))
+            .size_full()
+            .child(icons::render_ui_icon(
+                icons::UiIcon::Document,
+                14.,
+                14.,
+                text_secondary(),
+            ))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(text_primary())
+                    .child(title),
+            )
+    }
+
+    fn strip_item_height(&self) -> f32 {
+        if self
+            .composer_images
+            .items
+            .iter()
+            .any(|item| item.mime_type.starts_with("image/"))
+        {
+            THUMB_SIZE
+        } else {
+            30.
+        }
+    }
+
+    fn strip_capacity(width: f32) -> usize {
+        ((width - OUTER_PADDING * 2. - 55.) / 144.).floor().max(1.) as usize
+    }
+
+    fn strip_count(&self) -> usize {
+        self.composer_images
+            .items
+            .iter()
+            .filter(|item| !matches!(item.source, Some(metis_core::FileSource::Workspace { .. })))
+            .count()
+            + self.composer_images.errors.len()
+            + usize::from(self.composer_images.importing)
+    }
+
+    fn render_composer_thumbnail_strip(
+        &self,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.strip_count() == 0 || self.editing_queue_id.is_some() {
             return None;
         }
         let mut tiles = Vec::new();
+        let count = self.strip_count();
+        let capacity = Self::strip_capacity(width);
+        let overflow = count > capacity;
+        let limit = if overflow && !self.composer_images.expanded {
+            capacity
+        } else {
+            count
+        };
+        for (index, error) in self.composer_images.errors.iter().enumerate().take(limit) {
+            tiles.push(
+                div()
+                    .id(("file-error", index))
+                    .w(px(136.))
+                    .h(px(self.strip_item_height()))
+                    .flex()
+                    .items_center()
+                    .px(px(6.))
+                    .rounded(px(8.))
+                    .bg(surface_raised())
+                    .text_color(danger())
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .tooltip(tooltip_string(format!("{error}，点击移除")))
+                    .child(icons::render_ui_icon(
+                        icons::UiIcon::ShieldAlert,
+                        14.,
+                        14.,
+                        danger(),
+                    ))
+                    .gap(px(5.))
+                    .child(
+                        div().min_w(px(0.)).flex_1().truncate().child(
+                            error
+                                .split_once(" · ")
+                                .map_or(error.as_str(), |(name, _)| name)
+                                .to_string(),
+                        ),
+                    )
+                    .child(icons::render_ui_icon(
+                        icons::UiIcon::Close,
+                        10.,
+                        10.,
+                        danger(),
+                    ))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let removed = view.composer_images.errors.remove(index);
+                        if view
+                            .notice
+                            .as_ref()
+                            .is_some_and(|notice| notice.message == removed)
+                        {
+                            view.notice = None;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        if self.composer_images.importing && tiles.len() < limit {
+            tiles.push(
+                div()
+                    .id("loading-files")
+                    .w(px(136.))
+                    .h(px(self.strip_item_height()))
+                    .text_color(text_secondary())
+                    .text_size(px(12.))
+                    .child("正在读取…"),
+            );
+        }
         for item in &self.composer_images.items {
+            if tiles.len() >= limit {
+                break;
+            }
+            if matches!(item.source, Some(metis_core::FileSource::Workspace { .. })) {
+                continue;
+            }
             let id = item.id.clone();
             let label = item.label();
             let preview = item.preview.clone();
@@ -6341,7 +6509,15 @@ impl MetisView {
                     .id(SharedString::from(format!("composer-image-tile-{id}")))
                     .relative()
                     .flex_none()
-                    .size(px(THUMB_SIZE))
+                    .h(px(self.strip_item_height()))
+                    .w(px(if item.mime_type == "text/plain" {
+                        136.
+                    } else {
+                        THUMB_SIZE
+                    }))
+                    .when(self.composer_images.preview_open.is_none(), |el| {
+                        el.tooltip(tooltip_string(label.clone()))
+                    })
                     .rounded(px(8.0))
                     .overflow_hidden()
                     .bg(surface_raised())
@@ -6350,30 +6526,36 @@ impl MetisView {
                     .cursor_pointer()
                     .hover(|style| style.border_color(border_strong()))
                     .on_click(open_listener)
-                    .child(media)
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(2.0))
-                            .left(px(2.0))
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(popup_bg())
-                            .border_1()
-                            .border_color(popup_border())
-                            .text_size(px(9.0))
-                            .line_height(px(11.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_primary())
-                            .child(label),
-                    )
+                    .when(item.mime_type == "text/plain", |el| {
+                        el.child(Self::text_chip(label.clone(), true))
+                    })
+                    .when(item.mime_type != "text/plain", |el| {
+                        el.child(media).child(
+                            div()
+                                .absolute()
+                                .bottom(px(2.0))
+                                .max_w(px(114.))
+                                .truncate()
+                                .left(px(2.0))
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(popup_bg())
+                                .border_1()
+                                .border_color(popup_border())
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .font_family(UI_FONT)
+                                .text_color(text_primary())
+                                .child(label),
+                        )
+                    })
                     .child(
                         div()
                             .id(SharedString::from(format!("composer-image-remove-{id}")))
                             .absolute()
-                            .top(px(2.0))
-                            .right(px(2.0))
+                            .top(px(6.0))
+                            .right(px(4.0))
                             .size(px(16.0))
                             .rounded_full()
                             .bg(popup_bg())
@@ -6394,8 +6576,33 @@ impl MetisView {
                     ),
             );
         }
+        if overflow {
+            tiles.push(
+                div()
+                    .id("toggle-files")
+                    .h(px(self.strip_item_height()))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(text_secondary())
+                    .cursor_pointer()
+                    .child(if self.composer_images.expanded {
+                        "收起".into()
+                    } else {
+                        format!("另 {} 个", count - limit)
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.composer_images.expanded = !view.composer_images.expanded;
+                        cx.notify();
+                    })),
+            );
+        }
         Some(
             div()
+                .id("file-strip")
+                .max_h(px(self.strip_item_height() * 2. + 16.))
+                .overflow_y_scroll()
+                .pb(px(8.))
                 .flex()
                 .flex_row()
                 .flex_wrap()
@@ -6415,6 +6622,12 @@ impl MetisView {
         const MESSAGE_THUMB: f32 = 72.0;
         let mut tiles = Vec::new();
         for attachment in attachments {
+            if matches!(
+                attachment.source,
+                Some(metis_core::FileSource::Workspace { .. })
+            ) {
+                continue;
+            }
             let id = attachment.id.clone();
             let label = attachment.label();
             let preview = self.history_image_previews.get(&id).cloned();
@@ -6454,7 +6667,19 @@ impl MetisView {
                     .id(SharedString::from(format!("msg-image-tile-{id}")))
                     .relative()
                     .flex_none()
-                    .size(px(MESSAGE_THUMB))
+                    .h(px(if attachment.mime_type == "text/plain" {
+                        30.
+                    } else {
+                        MESSAGE_THUMB
+                    }))
+                    .w(px(if attachment.mime_type == "text/plain" {
+                        136.
+                    } else {
+                        MESSAGE_THUMB
+                    }))
+                    .when(self.history_preview.is_none(), |el| {
+                        el.tooltip(tooltip_string(label.clone()))
+                    })
                     .rounded(px(10.0))
                     .overflow_hidden()
                     .bg(surface_raised())
@@ -6463,24 +6688,30 @@ impl MetisView {
                     .cursor_pointer()
                     .hover(|style| style.border_color(border_strong()))
                     .on_click(open_listener)
-                    .child(media)
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(3.0))
-                            .left(px(3.0))
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(popup_bg())
-                            .border_1()
-                            .border_color(popup_border())
-                            .text_size(px(9.0))
-                            .line_height(px(11.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_primary())
-                            .child(label),
-                    ),
+                    .when(attachment.mime_type == "text/plain", |el| {
+                        el.child(Self::text_chip(label.clone(), false))
+                    })
+                    .when(attachment.mime_type != "text/plain", |el| {
+                        el.child(media).child(
+                            div()
+                                .absolute()
+                                .bottom(px(3.0))
+                                .max_w(px(114.))
+                                .truncate()
+                                .left(px(3.0))
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(popup_bg())
+                                .border_1()
+                                .border_color(popup_border())
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .font_family(UI_FONT)
+                                .text_color(text_primary())
+                                .child(label),
+                        )
+                    }),
             );
         }
         div()
@@ -6499,6 +6730,7 @@ impl MetisView {
         cx: &mut Context<Self>,
     ) -> Option<Vec<AnyElement>> {
         struct PreviewTarget {
+            text: Option<String>,
             label: String,
             width: u32,
             height: u32,
@@ -6506,6 +6738,8 @@ impl MetisView {
         }
         let target = if let Some(open) = self.composer_images.preview_open.as_ref() {
             self.composer_images.find(open).map(|item| PreviewTarget {
+                text: (item.mime_type == "text/plain")
+                    .then(|| String::from_utf8_lossy(&item.bytes).into_owned()),
                 label: item.label(),
                 width: item.width,
                 height: item.height,
@@ -6516,11 +6750,36 @@ impl MetisView {
                 .iter()
                 .flat_map(|message| message.attachments.iter())
                 .find(|attachment| &attachment.id == open)
-                .map(|attachment| PreviewTarget {
-                    label: attachment.label(),
-                    width: attachment.width,
-                    height: attachment.height,
-                    image: self.history_image_previews.get(&attachment.id).cloned(),
+                .map(|attachment| {
+                    let current = self
+                        .reference_preview
+                        .as_ref()
+                        .filter(|preview| preview.id == attachment.id);
+                    let (mime, bytes, width, height, image) = if let Some(item) = current {
+                        (
+                            &item.mime_type,
+                            &item.bytes,
+                            item.width,
+                            item.height,
+                            item.preview.clone(),
+                        )
+                    } else {
+                        (
+                            &attachment.mime_type,
+                            &attachment.bytes,
+                            attachment.width,
+                            attachment.height,
+                            self.history_image_previews.get(&attachment.id).cloned(),
+                        )
+                    };
+                    PreviewTarget {
+                        text: (mime == "text/plain")
+                            .then(|| String::from_utf8_lossy(bytes).into_owned()),
+                        label: attachment.label(),
+                        width,
+                        height,
+                        image,
+                    }
                 })
         } else {
             None
@@ -6547,6 +6806,7 @@ impl MetisView {
              cx: &mut Context<MetisView>| {
                 this.composer_images.clear_preview();
                 this.history_preview = None;
+                this.reference_preview = None;
                 cx.notify();
             },
         );
@@ -6558,11 +6818,57 @@ impl MetisView {
                 cx.stop_propagation();
                 this.composer_images.clear_preview();
                 this.history_preview = None;
+                this.reference_preview = None;
                 cx.notify();
             },
         );
 
+        let (fit_width, fit_height) = if target.text.is_some() {
+            (max_width, max_height)
+        } else {
+            (fit_width, fit_height)
+        };
         let media: AnyElement = match target.image {
+            None if target.text.is_some() => {
+                let text = target.text.unwrap_or_default();
+                let runs = text_layout::uniform_runs(&text, gpui::font(UI_FONT), text_primary());
+                let layout = text_layout::layout_text(
+                    window,
+                    text.into(),
+                    px(13.),
+                    &runs,
+                    px(fit_width - 24.),
+                    px(20.),
+                );
+                let height = layout.height;
+                div()
+                    .id("snapshot-preview")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, cx| {
+                                for entry in &layout.entries {
+                                    let mut pos = bounds.origin;
+                                    pos.y += entry.top;
+                                    let _ = entry.line.paint(
+                                        pos,
+                                        layout.line_height,
+                                        gpui::TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )
+                        .w_full()
+                        .h(height),
+                    )
+                    .into_any_element()
+            }
             Some(image) => canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _cx| {
@@ -6632,6 +6938,8 @@ impl MetisView {
                                     .text_size(px(13.0))
                                     .font_family(UI_FONT)
                                     .text_color(text_primary())
+                                    .max_w(px(max_width - 100.))
+                                    .truncate()
                                     .child(target.label),
                             )
                             .child(
@@ -6639,7 +6947,11 @@ impl MetisView {
                                     .text_size(px(11.0))
                                     .font_family(UI_FONT)
                                     .text_color(text_muted())
-                                    .child(format!("{} × {}", target.width, target.height)),
+                                    .child(if target.width == 0 {
+                                        "文本".into()
+                                    } else {
+                                        format!("{} × {}", target.width, target.height)
+                                    }),
                             )
                             .child(div().flex_1())
                             .child(
@@ -6683,7 +6995,8 @@ impl MetisView {
     }
 
     fn render_composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let thumbnail_strip = self.render_composer_thumbnail_strip(cx);
+        let thumbnail_strip =
+            self.render_composer_thumbnail_strip(f32::from(window.viewport_size().width), cx);
         let composer_width = self.composer_text_width(window.viewport_size().width);
         let layout = self.input_layout.clone().unwrap_or_else(|| {
             build_input_layout(window, &self.input, INPUT_PLACEHOLDER, composer_width)
@@ -6779,7 +7092,7 @@ impl MetisView {
             .hover(|style| style.bg(surface_hover()))
             .active(|style| style.opacity(0.8))
             .cursor_pointer()
-            .tooltip(tooltip("更多输入方式（独立翻译 / 粘贴）"))
+            .tooltip(tooltip("添加外部文件"))
             .on_click(cx.listener(
                 |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
                     this.activate_toolbar_control(ComposerToolbarControl::Plus, window, cx);
@@ -6927,7 +7240,6 @@ impl MetisView {
                     this.more_menu_open = false;
                     this.model_menu_open = false;
                     this.access_mode_toggle.close_menu();
-                    this.plus_menu_open = false;
                     this.toolbar_focus.focus(ComposerToolbarControl::Workspace);
                     this.toggle_workspace_menu();
                     window.focus(&this.focus_handle);
@@ -7140,7 +7452,6 @@ impl MetisView {
                 composer_border()
             })
             .shadow(shadow_composer())
-            .children(thumbnail_strip)
             .child(input_wrap)
             .child(controls_row);
 
@@ -7166,6 +7477,25 @@ impl MetisView {
             .pb(px(16.0))
             .pt(px(4.0))
             .children(edit_hint)
+            .children(thumbnail_strip)
+            .on_drop(
+                cx.listener(|this, files: &gpui::ExternalPaths, window, cx| {
+                    if let (Some(layout), Some(bounds)) =
+                        (this.input_layout.as_ref(), this.input_bounds)
+                        && bounds.contains(&window.mouse_position())
+                    {
+                        let byte = byte_offset_for_mouse(
+                            &this.input.content,
+                            layout,
+                            Some(bounds),
+                            this.input.scroll_offset,
+                            window.mouse_position(),
+                        );
+                        this.input.move_to(byte);
+                    }
+                    this.import_files(files.paths().to_vec(), window, cx)
+                }),
+            )
             .child(capsule)
             .into_any_element()
     }
@@ -7400,6 +7730,16 @@ impl MetisView {
                 }),
             ),
             item(
+                "translate",
+                "独立翻译".into(),
+                None,
+                Box::new(|this, _, cx| {
+                    this.more_menu_open = false;
+                    this.open_translate_card();
+                    cx.notify();
+                }),
+            ),
+            item(
                 "tasks",
                 "任务".to_string(),
                 None,
@@ -7498,103 +7838,6 @@ impl MetisView {
                     .cursor_pointer()
                     .on_click(quit_listener)
                     .child("退出"),
-            )
-            .into_any_element()
-    }
-
-    fn render_plus_menu(&self, composer_height: f32, cx: &mut Context<Self>) -> AnyElement {
-        let translate_selected = self.plus_menu_selection == 0;
-        let paste_selected = self.plus_menu_selection == 1;
-        let translate_listener = cx.listener(
-            |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
-                this.activate_plus_menu_action(0, window, cx);
-            },
-        );
-        let paste_listener = cx.listener(
-            |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
-                this.activate_plus_menu_action(1, window, cx);
-            },
-        );
-        div()
-            .id("plus-menu")
-            .absolute()
-            .left(px(OUTER_PADDING))
-            .bottom(px(composer_height + 14.0 + 8.0))
-            .w(px(230.0))
-            .rounded(px(12.0))
-            .bg(popup_bg())
-            .border_1()
-            .border_color(popup_border())
-            .p(px(5.0))
-            .occlude()
-            .shadow(shadow_popup())
-            .child(
-                div()
-                    .id("plus-menu-translate")
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(7.0))
-                    .when(translate_selected, |el| {
-                        el.bg(surface_hover()).border_1().border_color(accent())
-                    })
-                    .when(!translate_selected, |el| {
-                        el.border_1().border_color(canvas_transparent())
-                    })
-                    .hover(|style| style.bg(surface_hover()))
-                    .cursor_pointer()
-                    .on_click(translate_listener)
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_primary())
-                            .child("独立翻译"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_muted())
-                            .child("不使用主会话历史与 MCP，结果需手动加入对话"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("plus-menu-paste")
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(7.0))
-                    .when(paste_selected, |el| {
-                        el.bg(surface_hover()).border_1().border_color(accent())
-                    })
-                    .when(!paste_selected, |el| {
-                        el.border_1().border_color(canvas_transparent())
-                    })
-                    .hover(|style| style.bg(surface_hover()))
-                    .cursor_pointer()
-                    .on_click(paste_listener)
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_primary())
-                            .child("粘贴到输入框"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_muted())
-                            .child("把剪贴板文本插入当前输入"),
-                    ),
             )
             .into_any_element()
     }
@@ -9865,6 +10108,7 @@ impl MetisView {
                 NoticeAction::RetryLast => "重试",
                 NoticeAction::ContinueQueue => "继续队列",
                 NoticeAction::ChooseWorkspace => "选择工作区",
+                NoticeAction::ReplaceReference(_) => "重新选择",
             };
             let listener = cx.listener(
                 move |this,
@@ -9890,6 +10134,23 @@ impl MetisView {
                             let session_id = this.session_id.clone();
                             if let Err(error) = this.runtime.resume_queue(session_id) {
                                 this.set_notice(NoticeLevel::Error, error, None);
+                            }
+                        }
+                        NoticeAction::ReplaceReference(ref id) => {
+                            this.notice = None;
+                            if let Some(token) = this
+                                .input
+                                .atomic_tokens
+                                .iter()
+                                .find(|token| token.id == *id)
+                                .cloned()
+                            {
+                                this.input.replace_range(token.range, "@");
+                                this.active_field = FieldId::Composer;
+                                this.toolbar_focus.clear();
+                                window.focus(&this.focus_handle);
+                                this.after_field_changed(FieldId::Composer, window, cx);
+                                this.update_mentions(true, cx);
                             }
                         }
                         NoticeAction::ChooseWorkspace => {
@@ -10400,7 +10661,6 @@ impl MetisView {
             return overlays;
         }
         let any_overlay = self.more_menu_open
-            || self.plus_menu_open
             || self.model_menu_open
             || self.access_mode_toggle.menu_open()
             || self.workspace_menu_open
@@ -10426,6 +10686,9 @@ impl MetisView {
                 .into_any_element();
             overlays.push(backdrop);
         }
+        if !any_overlay && !self.input.is_composing() && self.mentions.range.is_some() {
+            overlays.push(self.render_mentions(composer_height, cx));
+        }
         if self.workspace_menu_open {
             overlays.push(self.render_workspace_menu(
                 composer_height,
@@ -10438,9 +10701,6 @@ impl MetisView {
         }
         if self.model_menu_open {
             overlays.push(self.render_model_menu(composer_height, cx));
-        }
-        if self.plus_menu_open {
-            overlays.push(self.render_plus_menu(composer_height, cx));
         }
         if self.more_menu_open {
             overlays.push(self.render_more_menu(cx));
@@ -10556,6 +10816,11 @@ impl EntityInputHandler for MetisView {
             self.mark_first_char();
         }
         self.after_field_changed(field, window, cx);
+        if field == FieldId::Composer
+            && (normalized == "@" || was_composing && self.mentions.range.is_some())
+        {
+            self.update_mentions(true, cx);
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -10763,15 +11028,18 @@ impl Render for MetisView {
 
         // Composer capsule height (top padding 12 + thumbnails + input + gap
         // 8 + controls row 30 + bottom padding 10) for anchoring upward popups.
-        let thumb_count = self.composer_images.items.len();
+        let thumb_count = self.strip_count();
         let thumbs_height = if thumb_count == 0 || self.editing_queue_id.is_some() {
             0.0
         } else {
-            let per_row = (f32::from(self.composer_text_width(viewport.width)) / (THUMB_SIZE + 8.0))
-                .floor()
-                .max(1.0) as usize;
-            let rows = thumb_count.div_ceil(per_row);
-            rows as f32 * THUMB_SIZE + (rows.saturating_sub(1)) as f32 * 8.0 + 8.0
+            let rows: usize = if self.composer_images.expanded
+                && thumb_count > Self::strip_capacity(f32::from(viewport.width))
+            {
+                2
+            } else {
+                1
+            };
+            rows as f32 * self.strip_item_height() + (rows.saturating_sub(1)) as f32 * 8.0 + 8.0
         };
         let composer_height = input_height + 12.0 + 8.0 + 30.0 + 10.0 + thumbs_height;
 
@@ -11354,6 +11622,7 @@ mod tests {
             bytes
         };
         let attachment = |id: &str, number: u32, reference: Option<Range<usize>>| ImageAttachment {
+            source: None,
             id: id.into(),
             number,
             mime_type: "image/png".into(),
@@ -11433,6 +11702,7 @@ mod tests {
     fn synthesizing_only_image_content_assigns_contiguous_references() {
         let mut attachments = vec![
             ImageAttachment {
+                source: None,
                 id: "a".into(),
                 number: 1,
                 mime_type: "image/png".into(),
@@ -11442,6 +11712,7 @@ mod tests {
                 reference: None,
             },
             ImageAttachment {
+                source: None,
                 id: "c".into(),
                 number: 3,
                 mime_type: "image/png".into(),

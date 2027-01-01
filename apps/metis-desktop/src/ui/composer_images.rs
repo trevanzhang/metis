@@ -321,6 +321,9 @@ pub struct PendingPaste {
 /// Main-thread composer image draft state.
 #[derive(Default)]
 pub struct ComposerState {
+    pub expanded: bool,
+    pub importing: bool,
+    pub errors: Vec<String>,
     pub items: Vec<DraftImage>,
     /// Next ordinal to assign; starts at 1 and is monotonic within a draft so
     /// removed image numbers are never reused.
@@ -334,6 +337,7 @@ pub struct ComposerState {
 
 #[derive(Clone)]
 pub struct DraftImage {
+    pub source: Option<metis_core::FileSource>,
     pub id: String,
     pub number: u32,
     pub mime_type: String,
@@ -348,7 +352,11 @@ pub struct DraftImage {
 
 impl DraftImage {
     pub fn label(&self) -> String {
-        format!("#图片{}", self.number)
+        match &self.source {
+            Some(metis_core::FileSource::External(name)) => name.clone(),
+            Some(metis_core::FileSource::Workspace { relative, .. }) => format!("@{relative}"),
+            None => format!("#图片{}", self.number),
+        }
     }
 }
 
@@ -362,6 +370,9 @@ impl ComposerState {
 
     pub fn reset(&mut self) {
         self.items.clear();
+        self.expanded = false;
+        self.importing = false;
+        self.errors.clear();
         self.previews.clear();
         self.preview_open = None;
         self.next_number = 1;
@@ -425,7 +436,13 @@ impl ComposerState {
     }
 
     pub fn slots_available(&self) -> usize {
-        MAX_IMAGE_ATTACHMENTS.saturating_sub(self.items.len())
+        let image_slots = MAX_IMAGE_ATTACHMENTS.saturating_sub(
+            self.items
+                .iter()
+                .filter(|item| item.mime_type.starts_with("image/"))
+                .count(),
+        );
+        image_slots.min(metis_core::MAX_FILES.saturating_sub(self.items.len()))
     }
 
     pub fn alloc_number(&mut self) -> u32 {
@@ -442,6 +459,7 @@ impl ComposerState {
         for attachment in attachments {
             max_number = max_number.max(attachment.number);
             self.items.push(DraftImage {
+                source: attachment.source.clone(),
                 id: attachment.id.clone(),
                 number: attachment.number,
                 mime_type: attachment.mime_type.clone(),
@@ -456,7 +474,7 @@ impl ComposerState {
     }
 
     pub fn insert_decoded(&mut self, id: String, decoded: DecodedImage) -> Option<u32> {
-        if self.items.len() >= MAX_IMAGE_ATTACHMENTS {
+        if self.slots_available() == 0 {
             return None;
         }
         let number = self.alloc_number();
@@ -470,6 +488,7 @@ impl ComposerState {
             self.previews.insert(id_for_preview, preview);
         }
         self.items.push(DraftImage {
+            source: None,
             id,
             number,
             mime_type: decoded.mime_type,
@@ -496,7 +515,12 @@ impl ComposerState {
     /// Returns the removed images so the caller can notice cleanup.
     pub fn retain_tokens(&mut self, token_ids: &HashSet<String>) -> Vec<DraftImage> {
         let mut removed = Vec::new();
-        let mut keep = Vec::with_capacity(self.items.len());
+        let mut keep = Vec::with_capacity(
+            self.items
+                .iter()
+                .filter(|item| item.mime_type.starts_with("image/"))
+                .count(),
+        );
         for item in self.items.drain(..) {
             if !item.tokenized || token_ids.contains(&item.id) {
                 keep.push(item);
@@ -521,6 +545,7 @@ impl ComposerState {
         self.items
             .iter()
             .map(|item| ImageAttachment {
+                source: item.source.clone(),
                 id: item.id.clone(),
                 number: item.number,
                 mime_type: item.mime_type.clone(),
@@ -641,6 +666,7 @@ mod tests {
         assert!(removed.is_empty());
         state.restore(
             &[ImageAttachment {
+                source: None,
                 id: "a".into(),
                 number: 1,
                 mime_type: "image/png".into(),
@@ -671,6 +697,7 @@ mod tests {
         reference: Option<Range<usize>>,
     ) -> ImageAttachment {
         ImageAttachment {
+            source: None,
             id: id.into(),
             number,
             mime_type: "image/png".into(),

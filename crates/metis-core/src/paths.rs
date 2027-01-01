@@ -456,6 +456,25 @@ impl AppPaths {
         Ok(())
     }
 
+    /// Resolve a user-selected file before classification. Refuse links escaping
+    /// the workspace and direct or indirect access to runtime state.
+    pub fn checked_input_file(&self, path: &Path) -> Result<PathBuf, String> {
+        let real = std::fs::canonicalize(path)
+            .map(strip_verbatim_prefix)
+            .map_err(|_| "文件不存在或无法访问".to_owned())?;
+        let data = canonicalize_best_effort(&self.data_dir);
+        if self.is_hard_protected_data_path(path)
+            || path_within_absolute(&real, &data)
+            || (self.is_within_workspace(path) && !self.is_within_workspace(&real))
+        {
+            return Err("受保护的路径或越界链接".into());
+        }
+        if !real.is_file() {
+            return Err("请选择普通文件".into());
+        }
+        Ok(real)
+    }
+
     /// Return `true` when `path` normalizes to the workspace or a descendant
     /// of it. Relative paths are interpreted relative to the workspace (the
     /// Agent default `cwd`). `..` escapes are resolved lexically before the

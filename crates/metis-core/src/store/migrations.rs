@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use super::StoreError;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 3;
+pub const LATEST_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Migration {
@@ -152,6 +152,12 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "session_workspace",
         sql: SESSION_WORKSPACE_SCHEMA,
     },
+    Migration {
+        version: 4,
+        name: "file_sources",
+        sql: "ALTER TABLE message_attachments ADD COLUMN file_source TEXT;
+              ALTER TABLE draft_attachments ADD COLUMN file_source TEXT;",
+    },
 ];
 
 pub fn current_version(conn: &Connection) -> Result<u32, StoreError> {
@@ -224,9 +230,9 @@ mod tests {
     fn applies_initial_schema_and_is_idempotent() {
         let mut conn = Connection::open_in_memory().unwrap();
         assert_eq!(current_version(&conn).unwrap(), 0);
-        assert_eq!(apply_migrations(&mut conn).unwrap(), 3);
-        assert_eq!(current_version(&conn).unwrap(), 3);
-        assert_eq!(apply_migrations(&mut conn).unwrap(), 3);
+        assert_eq!(apply_migrations(&mut conn).unwrap(), 4);
+        assert_eq!(current_version(&conn).unwrap(), 4);
+        assert_eq!(apply_migrations(&mut conn).unwrap(), 4);
         assert_eq!(
             table_names(&conn),
             vec![
@@ -252,7 +258,7 @@ mod tests {
             error,
             StoreError::UnsupportedSchemaVersion {
                 found: 99,
-                latest: 3
+                latest: LATEST_SCHEMA_VERSION
             }
         ));
     }

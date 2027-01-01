@@ -20,6 +20,7 @@ pub mod memory_skills;
 pub mod message_actions;
 mod model_settings;
 mod settings_ui;
+pub(crate) mod skills_directory;
 
 pub mod text_layout;
 pub mod theme;

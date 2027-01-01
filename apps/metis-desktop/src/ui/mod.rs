@@ -8998,7 +8998,7 @@ impl MetisView {
             .min_w(px(0.0))
             .child(
                 div()
-                    .text_size(px(14.0))
+                    .text_size(px(13.0))
                     .font_family(UI_FONT)
                     .text_color(text_primary())
                     .child(label.to_string()),
@@ -9134,29 +9134,20 @@ impl MetisView {
         ));
         children.push(settings_ui::heading("窗口行为").into_any_element());
         let pinned = self.settings.pinned;
-        let pin_control = settings_ui::action_button_shell(
-            "general-pin-toggle",
-            if pinned { "已固定" } else { "固定" },
-            true,
-            if pinned {
-                settings_ui::ButtonTone::Selected
-            } else {
-                settings_ui::ButtonTone::Secondary
-            },
-        )
-        .on_click(cx.listener(
-            |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
-                let next = !this.settings.pinned;
-                this.set_pinned(next, cx);
-            },
-        ))
-        .into_any_element();
-        children.push(appearance::preference_group([appearance::preference_row(
-            "窗口置顶",
-            Some("固定窗口：切换到其他应用或失去焦点时不自动隐藏"),
-            pin_control,
-            false,
-        )]));
+        children.push(appearance::preference_group([
+            appearance::preference_toggle_row(
+                "general-pin-toggle",
+                "窗口置顶",
+                Some("固定窗口：切换到其他应用或失去焦点时不自动隐藏"),
+                pinned,
+                false,
+                cx,
+                |this: &mut MetisView, _window, cx| {
+                    let next = !this.settings.pinned;
+                    this.set_pinned(next, cx);
+                },
+            ),
+        ]));
         children.push(settings_ui::heading("全局呼出快捷键").into_any_element());
         children.push(self.render_hotkey_settings(cx));
         children.push(settings_ui::heading("数据与隐私").into_any_element());
@@ -9185,7 +9176,7 @@ impl MetisView {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .w_full()
             .children(children)
             .into_any_element()
@@ -9195,52 +9186,26 @@ impl MetisView {
         let mut children: Vec<AnyElement> = Vec::new();
         let mcp = self.snapshot.mcp.clone();
         let enabled = self.mcp_enabled_input;
-        let toggle_listener = cx.listener(
-            |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
-                this.mcp_enabled_input = !this.mcp_enabled_input;
-                this.settings_dirty = true;
-                this.settings_error = None;
-                this.settings_info = None;
-                cx.notify();
-            },
-        );
         children.push(settings_ui::heading("服务配置").into_any_element());
-        children.push(
-            settings_ui::card()
-                .child(
-                    div()
-                        .id("mcp-enabled-toggle")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .w_full()
-                        .px(px(14.0))
-                        .py(px(11.0))
-                        .hover(|style| style.bg(surface_hover()))
-                        .cursor_pointer()
-                        .on_click(toggle_listener)
-                        .child(
-                            div()
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .text_size(px(14.0))
-                                .font_family(UI_FONT)
-                                .text_color(text_primary())
-                                .truncate()
-                                .child("启用 MCP 服务"),
-                        )
-                        .child(
-                            settings_ui::caption(if enabled { "已启用" } else { "已禁用" })
-                                .flex_none()
-                                .when(enabled, |el| el.text_color(accent())),
-                        ),
-                )
-                .into_any_element(),
-        );
+        children.push(appearance::preference_group([
+            appearance::preference_toggle_row(
+                "mcp-enabled-toggle",
+                "启用 MCP 服务",
+                None,
+                enabled,
+                false,
+                cx,
+                |this: &mut MetisView, _window, cx| {
+                    this.mcp_enabled_input = !this.mcp_enabled_input;
+                    this.settings_dirty = true;
+                    this.settings_error = None;
+                    this.settings_info = None;
+                    cx.notify();
+                },
+            ),
+        ]));
 
-        let mut fields = settings_ui::card().p(px(14.0)).gap(px(7.0));
+        let mut fields = settings_ui::card().p(px(12.0)).gap(px(7.0));
         fields = fields.child(self.settings_field(
             FieldId::McpServerName,
             "服务器名",
@@ -9349,13 +9314,13 @@ impl MetisView {
                 );
             }
         }
-        let mut status_card = settings_ui::card().p(px(14.0)).gap(px(4.0));
+        let mut status_card = settings_ui::card().p(px(12.0)).gap(px(4.0));
         for (index, line) in status_lines.into_iter().enumerate() {
             let line = if index == 0 {
                 div()
                     .w_full()
                     .min_w(px(0.0))
-                    .text_size(px(14.0))
+                    .text_size(px(13.0))
                     .font_family(UI_FONT)
                     .text_color(text_primary())
                     .child(line)
@@ -9438,7 +9403,7 @@ impl MetisView {
         let content = div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .w_full()
             .children(children);
         let mut body = settings_ui::scroll_body("settings-scroll-MCP");
@@ -9481,7 +9446,7 @@ impl MetisView {
             );
         }
         let mut list = settings_ui::card().child(
-            settings_ui::row().px(px(14.0)).py(px(11.0)).child(
+            settings_ui::row().px(px(12.0)).py(px(11.0)).child(
                 settings_ui::caption(format!("当前生效：{active_label}"))
                     .min_w(px(0.0))
                     .flex_1()
@@ -9519,7 +9484,7 @@ impl MetisView {
                     .justify_between()
                     .gap(px(8.0))
                     .w_full()
-                    .px(px(14.0))
+                    .px(px(12.0))
                     .py(px(11.0))
                     .border_t_1()
                     .border_color(divider())
@@ -9573,7 +9538,7 @@ impl MetisView {
                 .flex_col()
                 .gap(px(6.0))
                 .w_full()
-                .px(px(14.0))
+                .px(px(12.0))
                 .py(px(11.0))
                 .border_t_1()
                 .border_color(divider())
@@ -9623,7 +9588,7 @@ impl MetisView {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .w_full()
             .children(children)
             .into_any_element()
@@ -9760,7 +9725,7 @@ impl MetisView {
             if is_memory_skills {
                 children.push(body.child(content).into_any_element());
             } else {
-                let mut page = div().flex().flex_col().gap(px(10.0)).w_full();
+                let mut page = div().flex().flex_col().gap(px(8.0)).w_full();
                 if let Some(error) = self.settings_error.clone() {
                     page = page.child(
                         settings_ui::notice_line(error, settings_ui::NoticeTone::Error).flex_none(),

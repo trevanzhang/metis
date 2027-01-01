@@ -576,6 +576,11 @@ pub fn ui_font() -> Font {
 pub fn ui_font_bold() -> Font {
     font(UI_FONT).bold()
 }
+pub fn ui_font_semibold() -> Font {
+    let mut face = font(UI_FONT);
+    face.weight = gpui::FontWeight::SEMIBOLD;
+    face
+}
 pub fn mono_font() -> Font {
     font(MONO_FONT)
 }

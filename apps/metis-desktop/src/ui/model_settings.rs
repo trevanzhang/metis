@@ -3,6 +3,7 @@ use super::settings_ui::{
     NoticeTone, caption, card, entry, footer, heading, lines, link, notice_line, row, scroll_body,
 };
 use super::*;
+use gpui::Div;
 use icons::UiIcon;
 
 const PRESETS: &[(&str, &str)] = &[
@@ -58,6 +59,14 @@ impl Panel {
 
 fn icon(kind: UiIcon) -> AnyElement {
     icons::render_ui_icon(kind, 20., 14., text_secondary())
+}
+
+fn form_label(label: &str) -> Div {
+    div()
+        .text_size(px(13.0))
+        .font_family(UI_FONT)
+        .text_color(text_primary())
+        .child(label.to_string())
 }
 
 impl MetisView {
@@ -218,7 +227,7 @@ impl MetisView {
 
     fn model_home(&self, cx: &mut Context<Self>) -> AnyElement {
         let m = &self.snapshot.model;
-        let mut body = div().flex().flex_col().gap(px(12.)).w_full();
+        let mut body = div().flex().flex_col().gap(px(8.)).w_full();
         if !m.selectable.is_empty() {
             body = body.child(heading("当前模型")).child(
                 card().child(
@@ -294,17 +303,17 @@ impl MetisView {
                 .child(icon(UiIcon::More)),
             );
         }
-        let mut fields = card().p(px(14.)).gap(px(7.));
+        let mut fields = card().p(px(12.)).gap(px(7.));
         for (field, label) in [
             (FieldId::ModelProviderName, "服务商名称"),
             (FieldId::ModelBaseUrl, "Base URL"),
         ] {
             fields = fields
-                .child(div().child(label))
+                .child(form_label(label))
                 .child(self.render_field(field, w, cx));
         }
         let saved = self.provider_has_key();
-        let mut label = row().child(div().flex_1().child("API Key"));
+        let mut label = row().child(form_label("API Key").flex_1());
         if saved {
             label = label.child(caption("已配置"));
         }
@@ -378,7 +387,7 @@ impl MetisView {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(8.))
             .child(row().child(back))
             .child(title)
             .child(fields)

@@ -1,4 +1,4 @@
-//! Metis G5 appearance primitives: theme swatch cards and grouped
+//! Metis G5 appearance primitives: theme selector options and grouped
 //! macOS/Linear-style settings rows.
 //!
 //! Kept as a focused helper module so `ui/mod.rs` stays readable while the
@@ -6,7 +6,7 @@
 //! and selection state.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, ClickEvent, Context, SharedString, Window, div, px, rgb};
+use gpui::{AnyElement, ClickEvent, Context, Div, SharedString, Window, div, px};
 
 use crate::settings::ThemePreference;
 
@@ -14,20 +14,14 @@ use super::settings_ui;
 use super::theme;
 use super::theme::ResolvedTheme;
 
-/// Canonical swatch colours used by the theme selector previews.
-pub const CERAMIC_CANVAS: u32 = 0xF3F4F6;
-pub const CERAMIC_DOT: u32 = 0x111419;
-pub const OBSIDIAN_CANVAS: u32 = 0x0D0F12;
-pub const OBSIDIAN_DOT: u32 = 0xECEEF2;
-
-/// Miniature preview swatch rendered inside a theme selector card.
+/// Compact colour dot rendered beside each theme option label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeSwatch {
-    /// Split light (ceramic) / dark (obsidian) halves for OS-following mode.
+    /// Half ceramic / half obsidian circle for OS-following mode.
     Split,
-    /// Ceramic light tile: silver-white canvas with an obsidian dot.
+    /// Ceramic canvas colour dot.
     Ceramic,
-    /// Obsidian dark tile: graphite canvas with a silver dot.
+    /// Obsidian canvas colour dot.
     Obsidian,
 }
 
@@ -81,46 +75,45 @@ fn preference_key(preference: ThemePreference) -> &'static str {
     }
 }
 
-fn swatch_dot(color: u32) -> AnyElement {
-    div()
-        .absolute()
-        .right(px(7.0))
-        .bottom(px(7.0))
-        .size(px(11.0))
-        .rounded_full()
-        .bg(rgb(color))
-        .into_any_element()
-}
-
 fn render_swatch(swatch: ThemeSwatch) -> AnyElement {
+    let ceramic_canvas = theme::ThemePalette::ceramic().canvas;
+    let obsidian_canvas = theme::ThemePalette::obsidian().canvas;
     let base = div()
-        .relative()
-        .w_full()
-        .h(px(44.0))
-        .rounded(px(8.0))
+        .flex_none()
+        .size(px(14.0))
         .border_1()
-        .border_color(theme::border_strong())
-        .overflow_hidden();
+        .border_color(theme::border_strong());
     match swatch {
         ThemeSwatch::Split => base
+            .rounded_full()
+            .bg(ceramic_canvas)
             .flex()
-            .flex_row()
-            .child(div().flex_1().h_full().bg(rgb(CERAMIC_CANVAS)))
-            .child(div().flex_1().h_full().bg(rgb(OBSIDIAN_CANVAS)))
+            .justify_end()
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(12.0))
+                    .overflow_hidden()
+                    .flex_none()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(0.0))
+                            .top(px(0.0))
+                            .size(px(12.0))
+                            .rounded_full()
+                            .bg(obsidian_canvas),
+                    ),
+            )
             .into_any_element(),
-        ThemeSwatch::Ceramic => base
-            .bg(rgb(CERAMIC_CANVAS))
-            .child(swatch_dot(CERAMIC_DOT))
-            .into_any_element(),
-        ThemeSwatch::Obsidian => base
-            .bg(rgb(OBSIDIAN_CANVAS))
-            .child(swatch_dot(OBSIDIAN_DOT))
-            .into_any_element(),
+        ThemeSwatch::Ceramic => base.rounded_full().bg(ceramic_canvas).into_any_element(),
+        ThemeSwatch::Obsidian => base.rounded_full().bg(obsidian_canvas).into_any_element(),
     }
 }
 
-/// Render the three side-by-side G5 theme cards with a high-contrast
-/// `cta_bg()` selection ring.
+/// Render the three equal-width, 40px-high G5 theme options with a compact
+/// colour dot, label and thin selection outline.
 pub fn render_theme_selector<V: 'static>(
     selected: ThemePreference,
     cx: &mut Context<V>,
@@ -144,11 +137,14 @@ pub fn render_theme_selector<V: 'static>(
                 )))
                 .flex_1()
                 .min_w(px(0.0))
+                .h(px(40.0))
                 .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .p(px(9.0))
-                .rounded(px(11.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .px(px(4.0))
+                .rounded(px(9.0))
                 .bg(theme::surface())
                 .border_1()
                 .border_color(if is_selected {
@@ -165,7 +161,8 @@ pub fn render_theme_selector<V: 'static>(
                 .child(render_swatch(meta.swatch))
                 .child(
                     div()
-                        .text_size(px(14.0))
+                        .text_size(px(13.0))
+                        .whitespace_nowrap()
                         .font_family(theme::UI_FONT)
                         .text_color(if is_selected {
                             theme::text_primary()
@@ -180,7 +177,7 @@ pub fn render_theme_selector<V: 'static>(
     div()
         .flex()
         .flex_row()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .w_full()
         .children(cards)
         .into_any_element()
@@ -191,15 +188,7 @@ pub fn preference_group(rows: impl IntoIterator<Item = AnyElement>) -> AnyElemen
     settings_ui::card().children(rows).into_any_element()
 }
 
-/// A single settings row: title + optional muted description on the left and
-/// a control on the right. Set `has_divider` for every row except the last.
-pub fn preference_row(
-    title: impl Into<SharedString>,
-    description: Option<&str>,
-    control: AnyElement,
-    has_divider: bool,
-) -> AnyElement {
-    let title: SharedString = title.into();
+fn row_label(title: SharedString, description: Option<&str>) -> Div {
     let mut main = div()
         .flex()
         .flex_col()
@@ -208,7 +197,7 @@ pub fn preference_row(
         .min_w(px(0.0))
         .child(
             div()
-                .text_size(px(14.0))
+                .text_size(px(13.0))
                 .font_family(theme::UI_FONT)
                 .text_color(theme::text_primary())
                 .truncate()
@@ -223,6 +212,15 @@ pub fn preference_row(
                 .child(description.to_string()),
         );
     }
+    main
+}
+
+fn preference_row_shell(
+    title: SharedString,
+    description: Option<&str>,
+    control: AnyElement,
+    has_divider: bool,
+) -> Div {
     div()
         .flex()
         .flex_row()
@@ -230,14 +228,54 @@ pub fn preference_row(
         .justify_between()
         .gap(px(12.0))
         .w_full()
-        .px(px(14.0))
+        .px(px(12.0))
         .py(px(11.0))
         .when(has_divider, |el| {
             el.border_b_1().border_color(theme::divider())
         })
-        .child(main)
+        .child(row_label(title, description))
         .child(div().flex_none().child(control))
-        .into_any_element()
+}
+
+/// A single settings row: title + optional muted description on the left and
+/// a control on the right. Set `has_divider` for every row except the last.
+pub fn preference_row(
+    title: impl Into<SharedString>,
+    description: Option<&str>,
+    control: AnyElement,
+    has_divider: bool,
+) -> AnyElement {
+    preference_row_shell(title.into(), description, control, has_divider).into_any_element()
+}
+
+/// A whole-row toggle: the entire row (including the shared switch) is the
+/// single click target, so the action fires exactly once per click.
+pub fn preference_toggle_row<V: 'static>(
+    id: impl Into<SharedString>,
+    title: impl Into<SharedString>,
+    description: Option<&str>,
+    checked: bool,
+    has_divider: bool,
+    cx: &mut Context<V>,
+    on_toggle: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> AnyElement {
+    let listener = cx.listener(
+        move |this: &mut V, _event: &ClickEvent, window: &mut Window, cx: &mut Context<V>| {
+            on_toggle(this, window, cx);
+        },
+    );
+    preference_row_shell(
+        title.into(),
+        description,
+        settings_ui::toggle_switch(checked),
+        has_divider,
+    )
+    .id(id.into())
+    .rounded(px(10.0))
+    .cursor_pointer()
+    .hover(|style| style.bg(theme::surface_hover()))
+    .on_click(listener)
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -265,10 +303,12 @@ mod tests {
         assert_eq!(options[0].swatch, ThemeSwatch::Split);
         assert_eq!(options[1].swatch, ThemeSwatch::Ceramic);
         assert_eq!(options[2].swatch, ThemeSwatch::Obsidian);
-        assert_eq!(CERAMIC_CANVAS, 0xF3F4F6);
-        assert_eq!(CERAMIC_DOT, 0x111419);
-        assert_eq!(OBSIDIAN_CANVAS, 0x0D0F12);
-        assert_eq!(OBSIDIAN_DOT, 0xECEEF2);
+        let ceramic = theme::ThemePalette::ceramic();
+        let obsidian = theme::ThemePalette::obsidian();
+        assert_eq!(ceramic.canvas, gpui::rgb(0xF3F4F6).into());
+        assert_eq!(ceramic.text_primary, gpui::rgb(0x111419).into());
+        assert_eq!(obsidian.canvas, gpui::rgb(0x0D0F12).into());
+        assert_eq!(obsidian.text_primary, gpui::rgb(0xECEEF2).into());
     }
 
     #[test]

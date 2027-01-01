@@ -85,7 +85,7 @@ pub fn render_memory_skills_panel(
     div()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .w_full()
         .child(render_memory_section(
             snapshot,
@@ -213,7 +213,7 @@ fn render_memory_section(
     // Quick add row: caller-provided input (flex_1) + remember button.
     children.push(
         settings_ui::card()
-            .p(px(14.0))
+            .p(px(12.0))
             .child(
                 settings_ui::row()
                     .gap(px(8.0))
@@ -267,7 +267,7 @@ fn render_memory_section(
         let total = snapshot.memory_facts.len();
         let mut list = settings_ui::card();
         for (index, fact) in snapshot.memory_facts.iter().enumerate() {
-            let mut row = settings_ui::row().items_start().px(px(14.0)).py(px(11.0));
+            let mut row = settings_ui::row().items_start().px(px(12.0)).py(px(11.0));
             if index + 1 < total {
                 row = row.border_b_1().border_color(divider());
             }
@@ -292,7 +292,7 @@ fn render_memory_section(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
-                        .text_size(px(14.0))
+                        .text_size(px(13.0))
                         .font_family(UI_FONT)
                         .text_color(text_primary())
                         .child(fact.text.clone()),
@@ -334,7 +334,7 @@ fn render_memory_section(
         let total = shown.len();
         let mut list = settings_ui::card();
         for (index, item) in shown.into_iter().enumerate() {
-            let mut row = settings_ui::row().px(px(14.0)).py(px(11.0));
+            let mut row = settings_ui::row().px(px(12.0)).py(px(11.0));
             if index + 1 < total {
                 row = row.border_b_1().border_color(divider());
             }
@@ -359,7 +359,7 @@ fn render_memory_section(
     div()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .w_full()
         .children(children)
         .into_any_element()
@@ -422,7 +422,7 @@ fn render_skill_group(
             } else {
                 description
             };
-            let mut row = settings_ui::row().px(px(14.0)).py(px(11.0));
+            let mut row = settings_ui::row().px(px(12.0)).py(px(11.0));
             if index + 1 < total {
                 row = row.border_b_1().border_color(divider());
             }
@@ -447,7 +447,7 @@ fn render_skill_group(
                                         )))
                                         .min_w(px(0.0))
                                         .truncate()
-                                        .text_size(px(14.0))
+                                        .text_size(px(13.0))
                                         .font_family(MONO_FONT)
                                         .text_color(accent())
                                         .child(format!("/{}", skill.name))
@@ -472,7 +472,7 @@ fn render_skill_group(
     div()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .w_full()
         .child(header_block)
         .child(body)
@@ -539,7 +539,7 @@ fn render_skills_section(
     div()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .w_full()
         .children(children)
         .into_any_element()

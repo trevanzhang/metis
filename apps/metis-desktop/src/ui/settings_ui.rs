@@ -4,12 +4,14 @@
 //! and MCP share the same card, row, typography, button and scroll tokens
 //! without changing model settings behaviour.
 
-use gpui::{ClickEvent, Context, Div, SharedString, Stateful, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, ClickEvent, Context, Div, SharedString, Stateful, Window, div, prelude::*, px,
+};
 
 use super::theme::{
     UI_FONT, accent, accent_border, accent_soft, border, cta_bg, cta_bg_hover, cta_fg, danger,
     divider, surface, surface_hover, surface_raised, text_muted, text_primary, text_secondary,
-    ui_font_bold, warning,
+    ui_font_semibold, warning,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,9 +49,35 @@ pub(super) fn card() -> Div {
 pub(super) fn heading(label: impl Into<String>) -> Div {
     div()
         .flex_1()
-        .font(ui_font_bold())
-        .text_size(px(17.))
+        .font(ui_font_semibold())
+        .text_size(px(15.))
         .child(label.into())
+}
+
+/// Shared 30x18 sliding switch: accent track when on, neutral muted track
+/// when off, with a high-contrast circular knob. Purely visual; the enclosing
+/// row owns the click so a tap fires exactly once.
+pub(super) fn toggle_switch(checked: bool) -> AnyElement {
+    let track_color = if checked { accent() } else { text_muted() };
+    let knob_color = if checked { cta_fg() } else { surface() };
+    div()
+        .relative()
+        .flex_none()
+        .w(px(30.))
+        .h(px(18.))
+        .rounded_full()
+        .bg(track_color)
+        .child(
+            div()
+                .absolute()
+                .top(px(2.))
+                .size(px(14.))
+                .rounded_full()
+                .bg(knob_color)
+                .when(checked, |d| d.right(px(2.)))
+                .when(!checked, |d| d.left(px(2.))),
+        )
+        .into_any_element()
 }
 
 pub(super) fn caption(label: impl Into<String>) -> Div {
@@ -105,9 +133,9 @@ pub(super) fn entry<V: 'static>(
     link(id, cx, action)
         .w_full()
         .rounded(px(0.))
-        .px(px(14.))
+        .px(px(12.))
         .py(px(11.))
-        .text_size(px(14.))
+        .text_size(px(13.))
         .gap(px(8.))
 }
 
@@ -121,7 +149,7 @@ pub(super) fn scroll_body(id: impl Into<SharedString>) -> Stateful<Div> {
         .py(px(12.))
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(8.))
         .text_size(px(14.))
 }
 

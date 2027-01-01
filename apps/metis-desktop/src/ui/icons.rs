@@ -29,6 +29,8 @@ pub enum UiIcon {
     Regenerate,
     Close,
     StopSquare,
+    Eye,
+    EyeOff,
 }
 
 /// Build a scaled vector path centered within `bounds` using a 16×16 logical viewbox.
@@ -74,6 +76,17 @@ pub fn build_ui_icon_path(
 
     let mut b = PathBuilder::stroke(px(stroke));
     match kind {
+        UiIcon::Eye | UiIcon::EyeOff => {
+            b.move_to(at(1., 8.));
+            b.curve_to(at(15., 8.), at(8., -2.));
+            b.curve_to(at(1., 8.), at(8., 18.));
+            b.close();
+            push_circle(&mut b, &at, 8., 8., 1.8);
+            if kind == UiIcon::EyeOff {
+                b.move_to(at(2., 2.));
+                b.line_to(at(14., 14.));
+            }
+        }
         UiIcon::Plus => {
             b.move_to(at(8.0, 3.2));
             b.line_to(at(8.0, 12.8));
@@ -329,7 +342,7 @@ mod tests {
     use super::*;
     use gpui::{Bounds, point, px, size};
 
-    const ALL_ICONS: [UiIcon; 20] = [
+    const ALL_ICONS: [UiIcon; 22] = [
         UiIcon::Plus,
         UiIcon::Pin,
         UiIcon::PinFilled,
@@ -350,6 +363,8 @@ mod tests {
         UiIcon::Regenerate,
         UiIcon::Close,
         UiIcon::StopSquare,
+        UiIcon::Eye,
+        UiIcon::EyeOff,
     ];
 
     #[test]

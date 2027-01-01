@@ -309,7 +309,14 @@ fn render_memory_section(
             .items_center()
             .gap(px(8.0))
             .w_full()
-            .child(div().flex_1().min_w(px(0.0)).child(add_fact_input))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(add_fact_input),
+            )
             .child(panel_button(
                 "memory-add-fact".to_string(),
                 "记住",

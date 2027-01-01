@@ -77,17 +77,15 @@ impl FieldId {
             FieldId::Composer => "随心输入",
             FieldId::ModelProviderName => "可选名称，例如 本地代理 / OpenRouter",
             FieldId::ModelBaseUrl => "https://api.openai.com/v1",
-            FieldId::ModelName => "输入模型 ID（支持逗号分隔，回车添加）",
-            FieldId::ModelApiKey => "sk-…（保存在 Windows 凭据管理器）",
+            FieldId::ModelName => "输入模型 ID，多个用逗号分隔",
+            FieldId::ModelApiKey => "输入 API Key",
             FieldId::ModelRemoteFilter => "输入关键词筛选拉取到的模型…",
             FieldId::McpServerName => "magpie",
             FieldId::McpEndpoint => "http://127.0.0.1:8787/mcp",
-            FieldId::McpToken => "可选 Bearer Token（保存在 Windows 凭据管理器）",
+            FieldId::McpToken => "输入 Bearer Token（可选）",
             FieldId::McpAllowedTools => "web_search, web_fetch",
             FieldId::TranslateInput => "输入要翻译的文本（不进入主会话历史）",
-            FieldId::MemoryFactInput => {
-                "输入一条长期记忆，例如：回复保持简体中文，技术术语保留英文"
-            }
+            FieldId::MemoryFactInput => "输入一条长期记忆",
         }
     }
 

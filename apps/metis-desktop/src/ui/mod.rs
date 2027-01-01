@@ -14,6 +14,8 @@ pub mod input;
 pub mod markdown_view;
 pub mod memory_skills;
 pub mod message_actions;
+mod model_settings;
+
 pub mod text_layout;
 pub mod theme;
 
@@ -96,10 +98,10 @@ use theme::{
     access_full_text, access_restricted_bg, access_restricted_border, access_restricted_text,
     backdrop_scrim, bg_top, border, border_strong, canvas_transparent, composer_bg,
     composer_border, composer_focus_border, cta_bg, cta_bg_hover, cta_fg, danger, danger_fg,
-    divider, gradient_end, popup_bg, popup_border, seg_active_bg, seg_bg, shadow_composer,
-    shadow_float, shadow_popup, success, surface, surface_hover, surface_raised, surface_subtle,
-    text_muted, text_primary, text_secondary, tile_bg, tile_border, tooltip, tooltip_string,
-    ui_font_bold, user_bubble, user_bubble_border, warning, warning_bg, watermark_opacity,
+    divider, gradient_end, popup_bg, popup_border, seg_active_bg, shadow_composer, shadow_float,
+    shadow_popup, success, surface, surface_hover, surface_raised, surface_subtle, text_muted,
+    text_primary, text_secondary, tile_bg, tile_border, tooltip, tooltip_string, ui_font_bold,
+    user_bubble, user_bubble_border, warning, warning_bg, watermark_opacity,
 };
 
 const INPUT_PLACEHOLDER: &str = "随心输入";
@@ -157,7 +159,7 @@ impl SettingsTab {
 
     fn label(self) -> &'static str {
         match self {
-            SettingsTab::General => "外观与通用",
+            SettingsTab::General => "通用",
             SettingsTab::Model => "模型",
             SettingsTab::MemorySkills => "记忆与技能",
             SettingsTab::Mcp => "MCP",
@@ -167,7 +169,7 @@ impl SettingsTab {
     fn active_field(self) -> FieldId {
         match self {
             SettingsTab::General => FieldId::Composer,
-            SettingsTab::Model => FieldId::ModelBaseUrl,
+            SettingsTab::Model => FieldId::Composer,
             SettingsTab::MemorySkills => FieldId::MemoryFactInput,
             SettingsTab::Mcp => FieldId::McpEndpoint,
         }
@@ -389,6 +391,7 @@ pub struct MetisView {
     editing_queue_id: Option<String>,
 
     settings_tab: SettingsTab,
+    panel: model_settings::Panel,
     settings_dirty: bool,
     settings_error: Option<String>,
     settings_info: Option<String>,
@@ -516,6 +519,7 @@ impl MetisView {
             queue: QueueModel::new(),
             editing_queue_id: None,
             settings_tab: SettingsTab::Model,
+            panel: Default::default(),
             settings_dirty: false,
             settings_error: None,
             settings_info: None,
@@ -788,6 +792,7 @@ impl MetisView {
         if !self.window_visible {
             return;
         }
+        self.panel.reveal = false;
         self.save_current_scroll_anchor();
         self.save_composer_draft();
         self.persist_settings();
@@ -918,6 +923,10 @@ impl MetisView {
     }
 
     fn open_settings_tab(&mut self, tab: SettingsTab) {
+        self.panel.detail = false;
+        self.panel.reveal = false;
+        self.invalidate_model_test();
+        self.close_model_popup();
         self.settings_tab = tab;
         self.settings_error = None;
         self.settings_info = None;
@@ -927,7 +936,7 @@ impl MetisView {
         self.close_composer_menus();
         self.toolbar_focus.clear();
         self.remote_models_result = None;
-        self.remote_models_fetching = false;
+        self.panel.stale_fetch = self.remote_models_fetching;
         self.model_test_result = None;
         self.editing_provider_is_new = false;
         self.sync_settings_fields_from_snapshot();
@@ -1312,12 +1321,12 @@ impl MetisView {
         self.set_field_text(FieldId::ModelName, "");
         self.set_field_text(FieldId::ModelApiKey, "");
         self.set_field_text(FieldId::ModelRemoteFilter, "");
-        self.settings_dirty = false;
+
         self.settings_error = None;
         self.settings_info = None;
         self.model_test_result = None;
         self.remote_models_result = None;
-        self.remote_models_fetching = false;
+        self.panel.stale_fetch = self.remote_models_fetching;
     }
 
     fn start_new_provider_editor(&mut self) {
@@ -1330,12 +1339,12 @@ impl MetisView {
         self.set_field_text(FieldId::ModelName, "");
         self.set_field_text(FieldId::ModelApiKey, "");
         self.set_field_text(FieldId::ModelRemoteFilter, "");
-        self.settings_dirty = false;
+
         self.settings_error = None;
         self.settings_info = None;
         self.model_test_result = None;
         self.remote_models_result = None;
-        self.remote_models_fetching = false;
+        self.panel.stale_fetch = self.remote_models_fetching;
         self.active_field = FieldId::ModelBaseUrl;
     }
 
@@ -1400,32 +1409,10 @@ impl MetisView {
         self.set_field_text(FieldId::ModelName, "");
         self.after_field_changed(FieldId::ModelName, window, cx);
         if added_any {
-            self.settings_dirty = true;
             self.settings_error = None;
             self.settings_info = None;
         }
         added_any
-    }
-
-    fn toggle_remote_model(&mut self, model_id: &str) {
-        if let Some(pos) = self
-            .editing_provider_models
-            .iter()
-            .position(|existing| existing == model_id)
-        {
-            self.editing_provider_models.remove(pos);
-            if self.editing_provider_active_model.as_deref() == Some(model_id) {
-                self.editing_provider_active_model = self.editing_provider_models.first().cloned();
-            }
-        } else {
-            self.editing_provider_models.push(model_id.to_string());
-            if self.editing_provider_active_model.is_none() {
-                self.editing_provider_active_model = Some(model_id.to_string());
-            }
-        }
-        self.settings_dirty = true;
-        self.settings_error = None;
-        self.settings_info = None;
     }
 
     fn remove_draft_model(&mut self, model_id: &str) {
@@ -1438,7 +1425,7 @@ impl MetisView {
             if self.editing_provider_active_model.as_deref() == Some(model_id) {
                 self.editing_provider_active_model = self.editing_provider_models.first().cloned();
             }
-            self.settings_dirty = true;
+
             self.settings_error = None;
             self.settings_info = None;
         }
@@ -1448,56 +1435,7 @@ impl MetisView {
         if self.settings_dirty {
             return;
         }
-        let model = self.snapshot.model.clone();
         let mcp = self.snapshot.mcp.clone();
-        if !self.editing_provider_is_new {
-            let target_provider = self
-                .editing_provider_id
-                .as_deref()
-                .and_then(|id| {
-                    model
-                        .providers
-                        .iter()
-                        .find(|provider| provider.id.eq_ignore_ascii_case(id))
-                })
-                .or_else(|| {
-                    model.active_provider_id.as_deref().and_then(|id| {
-                        model
-                            .providers
-                            .iter()
-                            .find(|provider| provider.id.eq_ignore_ascii_case(id))
-                    })
-                })
-                .or_else(|| model.providers.first())
-                .cloned();
-            if let Some(provider) = target_provider {
-                let active_under = if model
-                    .active_provider_id
-                    .as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&provider.id))
-                    && provider.models.iter().any(|m| m == &model.model_name)
-                {
-                    Some(model.model_name.clone())
-                } else {
-                    provider.models.first().cloned()
-                };
-                self.editing_provider_id = Some(provider.id);
-                self.editing_provider_models = provider.models;
-                self.editing_provider_active_model = active_under;
-                self.set_field_text(FieldId::ModelProviderName, &provider.name);
-                self.set_field_text(FieldId::ModelBaseUrl, &provider.endpoint);
-                self.set_field_text(FieldId::ModelName, "");
-                self.set_field_text(FieldId::ModelApiKey, "");
-            } else {
-                self.editing_provider_id = None;
-                self.editing_provider_models.clear();
-                self.editing_provider_active_model = None;
-                self.set_field_text(FieldId::ModelProviderName, "");
-                self.set_field_text(FieldId::ModelBaseUrl, &model.base_url);
-                self.set_field_text(FieldId::ModelName, &model.model_name);
-                self.set_field_text(FieldId::ModelApiKey, "");
-            }
-        }
         self.set_field_text(FieldId::McpServerName, &mcp.server_name);
         self.set_field_text(FieldId::McpEndpoint, &mcp.endpoint);
         self.set_field_text(FieldId::McpToken, "");
@@ -1718,7 +1656,9 @@ impl MetisView {
             BackendEvent::Translation(event) => self.handle_translation_event(event, cx),
             BackendEvent::ModelTest(result) => {
                 self.model_test_running = false;
-                self.model_test_result = Some(result);
+                if !self.panel.stale_test {
+                    self.model_test_result = Some(result);
+                }
                 cx.notify();
             }
             BackendEvent::ModelsFetched {
@@ -1730,8 +1670,9 @@ impl MetisView {
                     (None, None) => true,
                     _ => false,
                 };
-                if matches_editor {
-                    self.remote_models_fetching = false;
+                self.remote_models_fetching = false;
+                cx.notify();
+                if matches_editor && !self.panel.stale_fetch {
                     self.remote_models_result = Some(result);
                     self.set_field_text(FieldId::ModelRemoteFilter, "");
                     cx.notify();
@@ -2098,7 +2039,11 @@ impl MetisView {
                 }
                 OperationKind::SelectModel => {
                     if let Err(error) = result {
-                        self.set_notice(NoticeLevel::Error, error, None);
+                        if self.temporary_card == Some(TemporaryCard::Settings) {
+                            self.settings_error = Some(error);
+                        } else {
+                            self.set_notice(NoticeLevel::Error, error, None);
+                        }
                     }
                 }
                 OperationKind::ClearHistory => match result {
@@ -2126,95 +2071,113 @@ impl MetisView {
                     }
                 },
             },
-            UiEvent::ModelProviderSaved { result } => match result {
-                Ok(saved_id) => {
-                    self.settings_dirty = false;
-                    self.editing_provider_is_new = false;
-                    self.editing_provider_id = Some(saved_id);
-                    self.set_field_text(FieldId::ModelApiKey, "");
-                    self.set_field_text(FieldId::ModelName, "");
-                    self.settings_error = None;
-                    self.settings_info = Some("模型配置已保存".to_string());
-                    self.sync_settings_fields_from_snapshot();
-                }
-                Err(error) => {
-                    self.settings_error = Some(error);
-                    self.settings_info = None;
-                }
-            },
-            UiEvent::Settings { action, result } => match action {
-                SettingsApply::SaveModel => match result {
-                    Ok(()) => {
-                        self.settings_dirty = false;
+            UiEvent::ModelProviderSaved { result } => {
+                self.panel.saving = false;
+                let leave = self.panel.leave_after_save.take();
+                match result {
+                    Ok(saved_id) => {
+                        self.editing_provider_is_new = false;
+                        self.editing_provider_id = Some(saved_id);
                         self.set_field_text(FieldId::ModelApiKey, "");
+                        self.set_field_text(FieldId::ModelName, "");
                         self.settings_error = None;
+                        if let Some(name) = self
+                            .snapshot
+                            .model
+                            .providers
+                            .iter()
+                            .find(|p| Some(&p.id) == self.editing_provider_id.as_ref())
+                            .map(|p| p.name.clone())
+                        {
+                            self.set_field_text(FieldId::ModelProviderName, &name);
+                        }
+                        if let Some(exit) = leave {
+                            self.leave_provider(exit);
+                        }
                         self.settings_info = Some("模型配置已保存".to_string());
                     }
                     Err(error) => {
                         self.settings_error = Some(error);
                         self.settings_info = None;
                     }
-                },
-                SettingsApply::DeleteModelProvider => match result {
-                    Ok(()) => {
-                        self.settings_dirty = false;
-                        self.editing_provider_id = None;
-                        self.editing_provider_is_new = false;
-                        self.model_test_result = None;
-                        self.remote_models_result = None;
-                        self.settings_error = None;
-                        self.settings_info = Some("服务商已删除".to_string());
-                        self.sync_settings_fields_from_snapshot();
-                    }
-                    Err(error) => {
-                        self.settings_error = Some(error);
-                        self.settings_info = None;
-                    }
-                },
-                SettingsApply::ClearModelKey => match result {
-                    Ok(()) => {
-                        self.set_field_text(FieldId::ModelApiKey, "");
-                        self.model_test_result = None;
-                        self.settings_error = None;
-                        self.settings_info = Some("模型 API Key 已清除".to_string());
-                    }
-                    Err(error) => {
-                        self.settings_error = Some(error);
-                        self.settings_info = None;
-                    }
-                },
-                SettingsApply::SaveMcp => match result {
-                    Ok(()) => {
-                        self.settings_dirty = false;
-                        self.set_field_text(FieldId::McpToken, "");
-                        self.mcp_test_result = None;
-                        self.settings_error = None;
-                        self.settings_info = Some("MCP 配置已保存".to_string());
-                    }
-                    Err(error) => {
-                        self.settings_error = Some(error);
-                        self.settings_info = None;
-                    }
-                },
-                SettingsApply::ClearMcpToken => match result {
-                    Ok(()) => {
-                        self.set_field_text(FieldId::McpToken, "");
-                        self.mcp_test_result = None;
-                        self.settings_error = None;
-                        self.settings_info = Some("MCP Bearer Token 已清除".to_string());
-                    }
-                    Err(error) => {
-                        self.settings_error = Some(error);
-                        self.settings_info = None;
-                    }
-                },
-                SettingsApply::SaveHotkey => {
-                    if let Err(error) = result {
-                        self.settings_error = Some(format!("保存快捷键到统一配置失败：{error}"));
-                        self.settings_info = None;
+                }
+            }
+            UiEvent::Settings { action, result } => {
+                if matches!(
+                    action,
+                    SettingsApply::DeleteModelProvider | SettingsApply::ClearModelKey
+                ) {
+                    self.panel.saving = false;
+                }
+                match action {
+                    SettingsApply::SaveModel => match result {
+                        Ok(()) => {
+                            self.set_field_text(FieldId::ModelApiKey, "");
+                            self.settings_error = None;
+                            self.settings_info = Some("模型配置已保存".to_string());
+                        }
+                        Err(error) => {
+                            self.settings_error = Some(error);
+                            self.settings_info = None;
+                        }
+                    },
+                    SettingsApply::DeleteModelProvider => match result {
+                        Ok(()) => {
+                            self.leave_provider(false);
+                            self.settings_info = Some("服务商已删除".to_string());
+                            self.sync_settings_fields_from_snapshot();
+                        }
+                        Err(error) => {
+                            self.settings_error = Some(error);
+                            self.settings_info = None;
+                        }
+                    },
+                    SettingsApply::ClearModelKey => match result {
+                        Ok(()) => {
+                            self.invalidate_model_test();
+                            self.set_field_text(FieldId::ModelApiKey, "");
+                            self.settings_error = None;
+                            self.settings_info = Some("模型 API Key 已清除".to_string());
+                        }
+                        Err(error) => {
+                            self.settings_error = Some(error);
+                            self.settings_info = None;
+                        }
+                    },
+                    SettingsApply::SaveMcp => match result {
+                        Ok(()) => {
+                            self.settings_dirty = false;
+                            self.set_field_text(FieldId::McpToken, "");
+                            self.mcp_test_result = None;
+                            self.settings_error = None;
+                            self.settings_info = Some("MCP 配置已保存".to_string());
+                        }
+                        Err(error) => {
+                            self.settings_error = Some(error);
+                            self.settings_info = None;
+                        }
+                    },
+                    SettingsApply::ClearMcpToken => match result {
+                        Ok(()) => {
+                            self.set_field_text(FieldId::McpToken, "");
+                            self.mcp_test_result = None;
+                            self.settings_error = None;
+                            self.settings_info = Some("MCP Bearer Token 已清除".to_string());
+                        }
+                        Err(error) => {
+                            self.settings_error = Some(error);
+                            self.settings_info = None;
+                        }
+                    },
+                    SettingsApply::SaveHotkey => {
+                        if let Err(error) = result {
+                            self.settings_error =
+                                Some(format!("保存快捷键到统一配置失败：{error}"));
+                            self.settings_info = None;
+                        }
                     }
                 }
-            },
+            }
             UiEvent::Memory { action, result } => match (action, result) {
                 (MemoryActionKind::AddFact, Ok(message)) => {
                     self.set_field_text(FieldId::MemoryFactInput, "");
@@ -2337,6 +2300,9 @@ impl MetisView {
         }
     }
 
+    fn mask_field(&self, field: FieldId) -> bool {
+        field.is_masked() && !(field == FieldId::ModelApiKey && self.panel.reveal)
+    }
     fn field_accepts_input(&self, field: FieldId) -> bool {
         if self.hotkey_capture {
             return false;
@@ -2347,8 +2313,12 @@ impl MetisView {
             | FieldId::ModelBaseUrl
             | FieldId::ModelName
             | FieldId::ModelApiKey
-            | FieldId::ModelRemoteFilter
-            | FieldId::McpServerName
+            | FieldId::ModelRemoteFilter => {
+                self.temporary_card == Some(TemporaryCard::Settings)
+                    && self.settings_tab == SettingsTab::Model
+                    && self.panel.accepts(field)
+            }
+            FieldId::McpServerName
             | FieldId::McpEndpoint
             | FieldId::McpToken
             | FieldId::McpAllowedTools
@@ -2382,9 +2352,9 @@ impl MetisView {
         let layout = build_input_layout(window, &self.input, INPUT_PLACEHOLDER, width);
         self.input.ensure_cursor_visible(&layout);
         self.input_layout = Some(layout);
-        let form_width = form_field_text_width(f32::from(viewport.width));
         for field in FieldId::FORM_FIELDS {
-            let masked = field.is_masked();
+            let form_width = field_width(field, f32::from(viewport.width));
+            let masked = self.mask_field(field);
             let Some(state) = self.fields.get_mut(&field) else {
                 continue;
             };
@@ -2682,9 +2652,9 @@ impl MetisView {
             }
             self.report_paste_feedback(&report);
         }
-        let masked = field.is_masked();
+        let masked = self.mask_field(field);
         let composer_width = self.composer_text_width(window.viewport_size().width);
-        let form_width = form_field_text_width(f32::from(window.viewport_size().width));
+        let form_width = field_width(field, f32::from(window.viewport_size().width));
         let layout = {
             let state = self.state_mut(field);
             state.clamp_state();
@@ -2712,10 +2682,21 @@ impl MetisView {
             self.sync_resume_search();
         } else {
             self.field_layouts.insert(field, layout);
-            if field != FieldId::TranslateInput
-                && field != FieldId::MemoryFactInput
-                && field != FieldId::ModelRemoteFilter
-            {
+            if matches!(
+                field,
+                FieldId::ModelBaseUrl | FieldId::ModelApiKey | FieldId::ModelProviderName
+            ) {
+                self.invalidate_model_test();
+                self.settings_error = None;
+                self.settings_info = None;
+            }
+            if matches!(
+                field,
+                FieldId::McpServerName
+                    | FieldId::McpEndpoint
+                    | FieldId::McpToken
+                    | FieldId::McpAllowedTools
+            ) {
                 self.settings_dirty = true;
                 self.settings_error = None;
                 self.settings_info = None;
@@ -2745,9 +2726,9 @@ impl MetisView {
                     window,
                     state,
                     field.placeholder(),
-                    field.is_masked(),
+                    self.mask_field(field),
                     field.max_lines(),
-                    form_field_text_width(f32::from(viewport.width)),
+                    field_width(field, f32::from(viewport.width)),
                 )
             }
         });
@@ -2787,7 +2768,15 @@ impl MetisView {
             .flex()
             .flex_col()
             .rounded(px(8.0))
-            .bg(surface_raised())
+            .bg(
+                if self.settings_tab == SettingsTab::Model
+                    && self.temporary_card == Some(TemporaryCard::Settings)
+                {
+                    bg_top()
+                } else {
+                    surface_raised()
+                },
+            )
             .border_1()
             .border_color(if focused { accent_border() } else { divider() })
             .px(px(10.0))
@@ -3843,7 +3832,9 @@ impl MetisView {
         if !self.field_accepts_input(field) {
             return;
         }
-        let normalized = if field.is_single_line() {
+        let normalized = if field == FieldId::ModelName {
+            parse_model_id_input(text).join(", ")
+        } else if field.is_single_line() {
             text.replace("\r\n", " ").replace(['\r', '\n'], " ")
         } else {
             text.replace("\r\n", "\n").replace('\r', "\n")
@@ -4542,6 +4533,11 @@ impl MetisView {
             if composing || guard || self.state(self.active_field).is_composing() {
                 return;
             }
+            if self.temporary_card == Some(TemporaryCard::Settings) {
+                self.settings_back(self.settings_tab != SettingsTab::Model || !self.panel.detail);
+                cx.notify();
+                return;
+            }
             if self.workspace_menu_open {
                 self.workspace_menu_open = false;
                 cx.notify();
@@ -4789,8 +4785,8 @@ impl MetisView {
                     self.submit_memory_fact(window, cx);
                     return;
                 }
-                if field == FieldId::ModelName {
-                    self.add_draft_models_from_input(window, cx);
+                if matches!(field, FieldId::ModelName | FieldId::ModelRemoteFilter) {
+                    self.confirm_add(window, cx);
                     return;
                 }
                 if field.multiline() {
@@ -4907,7 +4903,14 @@ impl MetisView {
         let show_welcome = should_show_welcome(&self.messages, self.is_new_session);
         let title_budget =
             ((f32::from(window.viewport_size().width) - 208.0) / 13.5).clamp(4.0, 40.0) as usize;
-        let title_node: AnyElement = if show_welcome {
+        let settings = self.temporary_card == Some(TemporaryCard::Settings);
+        let title_node: AnyElement = if settings {
+            div()
+                .font_family(WORDMARK_FONT)
+                .text_size(px(15.))
+                .child("Metis")
+                .into_any_element()
+        } else if show_welcome {
             div()
                 .min_w(px(0.0))
                 .flex()
@@ -4956,7 +4959,7 @@ impl MetisView {
         };
         let drag_area = div()
             .id("titlebar-drag-area")
-            .flex_1()
+            .when(!settings, |el| el.flex_1())
             .min_w(px(0.0))
             .h_full()
             .flex()
@@ -5057,6 +5060,38 @@ impl MetisView {
             .border_b_1()
             .border_color(divider())
             .child(drag_area)
+            .when(settings, |el| {
+                el.child(div().h(px(16.)).w(px(1.)).mx(px(7.)).bg(border()))
+                    .child(
+                        div()
+                            .id("settings-close")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(surface_hover()))
+                            .rounded(px(6.))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.settings_back(true);
+                                cx.notify();
+                            }))
+                            .child(icons::render_ui_icon(
+                                icons::UiIcon::Back,
+                                18.,
+                                15.,
+                                text_primary(),
+                            ))
+                            .child("设置"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+            })
             .child(
                 div()
                     .flex_none()
@@ -5065,9 +5100,9 @@ impl MetisView {
                     .items_center()
                     .gap(px(2.0))
                     .pr(px(10.0))
-                    .child(new_button)
+                    .when(!settings, |el| el.child(new_button))
                     .child(pin_button)
-                    .child(more_button)
+                    .when(!settings, |el| el.child(more_button))
                     .child(hide_button),
             )
             .into_any_element()
@@ -8167,23 +8202,16 @@ impl MetisView {
             .into_any_element()
     }
 
-    fn effective_draft_models(&self) -> Vec<String> {
-        let mut models = self.editing_provider_models.clone();
-        for pending in parse_model_id_input(&self.state(FieldId::ModelName).content) {
-            if !models.iter().any(|existing| existing == &pending) {
-                models.push(pending);
-            }
-        }
-        models
-    }
-
     fn model_provider_input(&self, clear_api_key: bool) -> ModelProviderInput {
-        let models = self.effective_draft_models();
-        let activate_model = self
-            .editing_provider_active_model
-            .clone()
-            .filter(|name| models.iter().any(|model| model == name))
-            .or_else(|| models.first().cloned());
+        let models = self.editing_provider_models.clone();
+        let current = &self.snapshot.model;
+        let activate_model = if current.active_provider_id == self.editing_provider_id
+            && !models.contains(&current.model_name)
+        {
+            models.first().cloned()
+        } else {
+            None
+        };
         ModelProviderInput {
             id: self.editing_provider_id.clone(),
             name: self
@@ -8200,7 +8228,7 @@ impl MetisView {
     }
 
     fn test_provider_model_input(&self) -> TestProviderModelInput {
-        let models = self.effective_draft_models();
+        let models = &self.editing_provider_models;
         let model_name = self
             .editing_provider_active_model
             .clone()
@@ -8212,7 +8240,7 @@ impl MetisView {
             endpoint: self.state(FieldId::ModelBaseUrl).content.trim().to_string(),
             model_name,
             api_key: self.state(FieldId::ModelApiKey).content.trim().to_string(),
-            clear_api_key: false,
+            clear_api_key: !self.can_reuse_key(),
         }
     }
 
@@ -8221,7 +8249,7 @@ impl MetisView {
             provider_id: self.editing_provider_id.clone(),
             endpoint: self.state(FieldId::ModelBaseUrl).content.trim().to_string(),
             api_key: self.state(FieldId::ModelApiKey).content.trim().to_string(),
-            clear_api_key: false,
+            clear_api_key: !self.can_reuse_key(),
         }
     }
 
@@ -8279,6 +8307,9 @@ impl MetisView {
     ) -> AnyElement {
         let mut button = div()
             .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
             .flex_none()
             .px(px(11.0))
             .py(px(6.0))
@@ -8569,6 +8600,8 @@ impl MetisView {
                       _event: &ClickEvent,
                       window: &mut Window,
                       cx: &mut Context<MetisView>| {
+                    this.panel.reveal = false;
+                    this.hotkey_capture = false;
                     this.settings_tab = tab;
                     this.settings_error = None;
                     this.settings_info = None;
@@ -8596,7 +8629,8 @@ impl MetisView {
                     .py(px(6.0))
                     .rounded(px(7.0))
                     .when(selected, |el| {
-                        el.bg(seg_active_bg())
+                        el.font(ui_font_bold())
+                            .bg(seg_active_bg())
                             .text_color(text_primary())
                             .shadow(shadow_float())
                     })
@@ -8604,7 +8638,7 @@ impl MetisView {
                         el.text_color(text_muted())
                             .hover(|style| style.text_color(text_secondary()))
                     })
-                    .text_size(px(12.0))
+                    .text_size(px(14.0))
                     .font_family(UI_FONT)
                     .cursor_pointer()
                     .on_click(listener)
@@ -8612,69 +8646,15 @@ impl MetisView {
                     .into_any_element(),
             );
         }
-        let close_listener = cx.listener(
-            |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
-                this.close_temporary_card();
-                window.focus(&this.focus_handle);
-                cx.notify();
-            },
-        );
         div()
+            .flex_none()
             .flex()
-            .flex_col()
-            .gap(px(12.0))
+            .items_center()
+            .gap(px(3.))
             .w_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .w_full()
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font(ui_font_bold())
-                            .text_color(text_primary())
-                            .child("设置"),
-                    )
-                    .child(
-                        div()
-                            .id("settings-close")
-                            .flex_none()
-                            .size(px(28.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.0))
-                            .hover(|style| style.bg(surface_hover()))
-                            .cursor_pointer()
-                            .tooltip(tooltip("关闭（Esc）"))
-                            .on_click(close_listener)
-                            .child(icons::render_hover_ui_icon(
-                                icons::UiIcon::Close,
-                                28.0,
-                                13.0,
-                                text_muted(),
-                                text_primary(),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.0))
-                    .w_full()
-                    .p(px(3.0))
-                    .rounded(px(10.0))
-                    .bg(seg_bg())
-                    .border_1()
-                    .border_color(border())
-                    .children(tabs),
-            )
+            .px(px(12.))
+            .py(px(8.))
+            .children(tabs)
             .into_any_element()
     }
 
@@ -8760,810 +8740,6 @@ impl MetisView {
             .gap(px(8.0))
             .w_full()
             .children(children)
-            .into_any_element()
-    }
-
-    fn render_model_settings(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut children: Vec<AnyElement> = Vec::new();
-        let model = self.snapshot.model.clone();
-        if self.model_ready() {
-            let provider_suffix = if model.active_provider_name.trim().is_empty() {
-                model.base_url.clone()
-            } else {
-                model.active_provider_name.clone()
-            };
-            children.push(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(accent())
-                    .child(format!(
-                        "当前生效：{} · {}",
-                        model.model_name, provider_suffix
-                    ))
-                    .into_any_element(),
-            );
-        } else {
-            children.push(
-                div()
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(warning())
-                    .child("尚未完成模型配置：填写 Base URL、API Key 并添加至少一个模型后保存。")
-                    .into_any_element(),
-            );
-        }
-
-        // Provider switcher strip + "+ 新增" button.
-        let mut provider_pills: Vec<AnyElement> = Vec::new();
-        for (idx, provider) in model.providers.iter().enumerate() {
-            let is_editing = !self.editing_provider_is_new
-                && self
-                    .editing_provider_id
-                    .as_deref()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&provider.id));
-            let is_active_provider = model
-                .active_provider_id
-                .as_deref()
-                .is_some_and(|id| id.eq_ignore_ascii_case(&provider.id));
-            let provider_id = provider.id.clone();
-            let pill_label = if provider.models.len() > 1 {
-                format!("{} · {}", provider.name, provider.models.len())
-            } else {
-                provider.name.clone()
-            };
-            provider_pills.push(
-                div()
-                    .id(SharedString::from(format!("model-provider-pill-{idx}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(9.0))
-                    .py(px(4.5))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(if is_editing {
-                        accent_border()
-                    } else {
-                        border()
-                    })
-                    .bg(if is_editing {
-                        accent_soft()
-                    } else {
-                        surface_raised()
-                    })
-                    .text_size(px(11.5))
-                    .font_family(UI_FONT)
-                    .text_color(if is_editing { accent() } else { text_primary() })
-                    .hover(|style| style.bg(surface_hover()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
-                        this.load_provider_into_editor(&provider_id);
-                        window.focus(&this.focus_handle);
-                        cx.notify();
-                    }))
-                    .when(is_active_provider, |el| {
-                        el.child(div().size(px(5.5)).rounded_full().bg(success()))
-                    })
-                    .child(pill_label)
-                    .into_any_element(),
-            );
-        }
-        let is_creating_new = self.editing_provider_is_new || model.providers.is_empty();
-        provider_pills.push(
-            div()
-                .id("model-provider-add")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .px(px(8.0))
-                .py(px(4.5))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(if is_creating_new {
-                    accent_border()
-                } else {
-                    border()
-                })
-                .bg(if is_creating_new {
-                    accent_soft()
-                } else {
-                    surface()
-                })
-                .text_size(px(11.5))
-                .font_family(UI_FONT)
-                .text_color(if is_creating_new {
-                    accent()
-                } else {
-                    text_secondary()
-                })
-                .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
-                    this.start_new_provider_editor();
-                    window.focus(&this.focus_handle);
-                    cx.notify();
-                }))
-                .child(icons::render_ui_icon(
-                    icons::UiIcon::Plus,
-                    11.0,
-                    11.0,
-                    if is_creating_new {
-                        accent()
-                    } else {
-                        text_secondary()
-                    },
-                ))
-                .child("新增服务商")
-                .into_any_element(),
-        );
-        children.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .w_full()
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_secondary())
-                        .child("服务商（每个服务商独立保存 Base URL 与 API Key）"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .w_full()
-                        .children(provider_pills),
-                )
-                .into_any_element(),
-        );
-
-        children.push(self.settings_field(
-            FieldId::ModelProviderName,
-            "服务商名称",
-            None,
-            window,
-            cx,
-        ));
-        children.push(self.settings_field(
-            FieldId::ModelBaseUrl,
-            "Base URL（OpenAI 兼容接口地址）",
-            None,
-            window,
-            cx,
-        ));
-
-        let edited_provider = self.editing_provider_id.as_deref().and_then(|id| {
-            model
-                .providers
-                .iter()
-                .find(|provider| provider.id.eq_ignore_ascii_case(id))
-        });
-        let edited_has_key = edited_provider.is_some_and(|provider| provider.has_api_key);
-        let api_key_input = self.render_field(FieldId::ModelApiKey, window, cx);
-        let mut api_key_header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .w_full()
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_secondary())
-                    .child(if edited_has_key {
-                        "API Key（已保存，留空保持不变）"
-                    } else {
-                        "API Key（掩码显示，存入系统凭据管理器）"
-                    }),
-            );
-        if edited_has_key {
-            let clear_provider_id = self.editing_provider_id.clone();
-            api_key_header = api_key_header.child(
-                div()
-                    .id("model-clear-key")
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(border())
-                    .bg(surface_raised())
-                    .text_size(px(10.5))
-                    .font_family(UI_FONT)
-                    .text_color(text_secondary())
-                    .hover(|style| style.bg(surface_hover()).text_color(text_primary()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                        let result = if let Some(id) = clear_provider_id.clone() {
-                            this.runtime.clear_provider_key(id)
-                        } else {
-                            this.runtime.clear_model_key()
-                        };
-                        if let Err(error) = result {
-                            this.settings_error = Some(error);
-                            this.settings_info = None;
-                        }
-                        cx.notify();
-                    }))
-                    .child("清除密钥"),
-            );
-        }
-        children.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .w_full()
-                .child(api_key_header)
-                .child(api_key_input)
-                .into_any_element(),
-        );
-
-        // Models section under the current provider: header + fetch button + manual add + model rows.
-        let fetching = self.remote_models_fetching;
-        let fetch_button = Self::action_button(
-            "model-fetch-remote",
-            if fetching {
-                "拉取中…"
-            } else {
-                "拉取列表"
-            },
-            !fetching,
-            false,
-            cx,
-            |this, _window, cx| {
-                let input = this.fetch_models_input();
-                this.remote_models_result = None;
-                this.settings_error = None;
-                this.remote_models_fetching = true;
-                if let Err(error) = this.runtime.fetch_provider_models(input) {
-                    this.remote_models_fetching = false;
-                    this.settings_error = Some(error);
-                }
-                cx.notify();
-            },
-        );
-        let add_model_input = self.render_field(FieldId::ModelName, window, cx);
-        let add_model_button = Self::action_button(
-            "model-add-item",
-            "添加",
-            true,
-            false,
-            cx,
-            |this, window, cx| {
-                this.add_draft_models_from_input(window, cx);
-                window.focus(&this.focus_handle);
-                cx.notify();
-            },
-        );
-
-        let draft_models = self.editing_provider_models.clone();
-        let active_provider_matches = self
-            .editing_provider_id
-            .as_deref()
-            .zip(model.active_provider_id.as_deref())
-            .is_some_and(|(editing, active)| editing.eq_ignore_ascii_case(active));
-        let mut model_rows: Vec<AnyElement> = Vec::new();
-        if draft_models.is_empty() {
-            model_rows.push(
-                div()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(surface())
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_muted())
-                    .child("尚未添加模型：可在上方输入模型 ID 或点击「拉取列表」选择。")
-                    .into_any_element(),
-            );
-        } else {
-            for (idx, model_id) in draft_models.iter().enumerate() {
-                let is_active_live = active_provider_matches
-                    && model.model_name == *model_id
-                    && !self.settings_dirty;
-                let is_selected_draft = self
-                    .editing_provider_active_model
-                    .as_deref()
-                    .is_some_and(|selected| selected == model_id);
-                let select_model_id = model_id.clone();
-                let remove_model_id = model_id.clone();
-                let provider_id_for_switch = self.editing_provider_id.clone();
-                let saved_contains_model = edited_provider.is_some_and(|provider| {
-                    provider.models.iter().any(|existing| existing == model_id)
-                });
-                let row = div()
-                    .id(SharedString::from(format!("provider-model-row-{idx}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(5.5))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(if is_active_live || is_selected_draft {
-                        accent_border()
-                    } else {
-                        divider()
-                    })
-                    .bg(if is_active_live || is_selected_draft {
-                        accent_soft()
-                    } else {
-                        surface()
-                    })
-                    .hover(|style| style.bg(surface_hover()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
-                        this.editing_provider_active_model = Some(select_model_id.clone());
-                        if !this.settings_dirty
-                            && saved_contains_model
-                            && let Some(pid) = provider_id_for_switch.clone()
-                        {
-                            this.select_model(pid, select_model_id.clone(), window, cx);
-                        } else {
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(div().flex_none().w(px(13.0)).flex().items_center().child(
-                                if is_active_live || is_selected_draft {
-                                    icons::render_ui_icon(
-                                        icons::UiIcon::Check,
-                                        11.5,
-                                        10.5,
-                                        accent(),
-                                    )
-                                } else {
-                                    div().into_any_element()
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .font_family(MONO_FONT)
-                                    .text_color(if is_active_live || is_selected_draft {
-                                        accent()
-                                    } else {
-                                        text_primary()
-                                    })
-                                    .child(model_id.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .when(is_active_live, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .font_family(UI_FONT)
-                                        .text_color(accent())
-                                        .child("当前"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("provider-model-remove-{idx}")))
-                                    .size(px(20.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|style| style.bg(warning_bg()))
-                                    .cursor_pointer()
-                                    .tooltip(tooltip("移除该模型"))
-                                    .on_click(cx.listener(
-                                        move |this, _event: &ClickEvent, _window, cx| {
-                                            cx.stop_propagation();
-                                            this.remove_draft_model(&remove_model_id);
-                                            cx.notify();
-                                        },
-                                    ))
-                                    .child(icons::render_ui_icon(
-                                        icons::UiIcon::Close,
-                                        10.0,
-                                        10.0,
-                                        text_muted(),
-                                    )),
-                            ),
-                    );
-                model_rows.push(row.into_any_element());
-            }
-        }
-
-        children.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .w_full()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_family(UI_FONT)
-                                .text_color(text_secondary())
-                                .child(format!(
-                                    "旗下模型（{}）· 点击可切换默认模型",
-                                    draft_models.len()
-                                )),
-                        )
-                        .child(fetch_button),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .w_full()
-                        .child(div().flex_1().min_w(px(0.0)).child(add_model_input))
-                        .child(add_model_button),
-                )
-                .child(
-                    div()
-                        .id("provider-models-scroll")
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .w_full()
-                        .max_h(px(140.0))
-                        .overflow_y_scroll()
-                        .children(model_rows),
-                )
-                .into_any_element(),
-        );
-
-        // Remote `/models` fetch result drawer (if requested).
-        if let Some(fetched) = self.remote_models_result.clone() {
-            if fetched.ok {
-                let filter_query = self
-                    .state(FieldId::ModelRemoteFilter)
-                    .content
-                    .trim()
-                    .to_lowercase();
-                let filtered: Vec<String> = fetched
-                    .models
-                    .iter()
-                    .filter(|id| {
-                        filter_query.is_empty() || id.to_lowercase().contains(&filter_query)
-                    })
-                    .cloned()
-                    .collect();
-                let total_matched = filtered.len();
-                let mut remote_rows: Vec<AnyElement> = Vec::new();
-                for (idx, model_id) in filtered
-                    .into_iter()
-                    .take(REMOTE_MODELS_VISIBLE_LIMIT)
-                    .enumerate()
-                {
-                    let added = self
-                        .editing_provider_models
-                        .iter()
-                        .any(|existing| existing == &model_id);
-                    let toggle_id = model_id.clone();
-                    remote_rows.push(
-                        div()
-                            .id(SharedString::from(format!("remote-model-item-{idx}")))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .w_full()
-                            .px(px(7.0))
-                            .py(px(4.5))
-                            .rounded(px(6.0))
-                            .when(added, |el| el.bg(accent_soft()))
-                            .hover(|style| style.bg(surface_hover()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                                this.toggle_remote_model(&toggle_id);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .font_family(MONO_FONT)
-                                    .text_color(if added { accent() } else { text_primary() })
-                                    .child(model_id),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(10.5))
-                                    .font_family(UI_FONT)
-                                    .text_color(if added { accent() } else { text_muted() })
-                                    .child(if added { "已添加" } else { "+ 添加" }),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                if total_matched > REMOTE_MODELS_VISIBLE_LIMIT {
-                    remote_rows.push(
-                        div()
-                            .px(px(7.0))
-                            .py(px(4.0))
-                            .text_size(px(10.5))
-                            .font_family(UI_FONT)
-                            .text_color(text_muted())
-                            .child(format!(
-                                "还有 {} 个匹配项，输入关键词继续缩小范围",
-                                total_matched - REMOTE_MODELS_VISIBLE_LIMIT
-                            ))
-                            .into_any_element(),
-                    );
-                } else if remote_rows.is_empty() {
-                    remote_rows.push(
-                        div()
-                            .px(px(7.0))
-                            .py(px(4.0))
-                            .text_size(px(11.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_muted())
-                            .child("没有匹配的远端模型")
-                            .into_any_element(),
-                    );
-                }
-                let filter_input = self.render_field(FieldId::ModelRemoteFilter, window, cx);
-                let close_drawer = Self::action_button(
-                    "remote-models-close",
-                    "收起",
-                    true,
-                    false,
-                    cx,
-                    |this, _window, cx| {
-                        this.remote_models_result = None;
-                        this.set_field_text(FieldId::ModelRemoteFilter, "");
-                        cx.notify();
-                    },
-                );
-                children.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .w_full()
-                        .p(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(surface())
-                        .border_1()
-                        .border_color(border())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .w_full()
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_family(UI_FONT)
-                                        .text_color(accent())
-                                        .child(format!(
-                                            "远端可用模型（{}）· 点击加入或移除",
-                                            fetched.models.len()
-                                        )),
-                                )
-                                .child(close_drawer),
-                        )
-                        .child(filter_input)
-                        .child(
-                            div()
-                                .id("remote-models-scroll")
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .w_full()
-                                .max_h(px(140.0))
-                                .overflow_y_scroll()
-                                .children(remote_rows),
-                        )
-                        .into_any_element(),
-                );
-            } else {
-                children.push(
-                    div()
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(warning_bg())
-                        .text_size(px(11.0))
-                        .font_family(UI_FONT)
-                        .text_color(warning())
-                        .child(fetched.message)
-                        .into_any_element(),
-                );
-            }
-        }
-
-        if self.model_test_running {
-            children.push(
-                div()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(surface())
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_secondary())
-                    .child("正在测试模型连接…")
-                    .into_any_element(),
-            );
-        }
-        if let Some(result) = self.model_test_result.clone() {
-            let (bg_color, text_color, text) = if result.ok {
-                (
-                    accent_soft(),
-                    accent(),
-                    format!(
-                        "连接成功 · 耗时 {}",
-                        Self::format_elapsed(result.elapsed_ms)
-                    ),
-                )
-            } else {
-                let kind = result.kind.map(connection_kind_label).unwrap_or("连接失败");
-                let status = result
-                    .http_status
-                    .map(|code| format!(" HTTP {code}"))
-                    .unwrap_or_default();
-                (
-                    warning_bg(),
-                    danger(),
-                    format!(
-                        "连接失败（{kind}{status}） · 耗时 {}：{}",
-                        Self::format_elapsed(result.elapsed_ms),
-                        result.message
-                    ),
-                )
-            };
-            children.push(
-                div()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(bg_color)
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_color)
-                    .child(text)
-                    .into_any_element(),
-            );
-        }
-
-        let test_running = self.model_test_running;
-        let test_button = Self::action_button(
-            "model-test",
-            if test_running {
-                "测试中…"
-            } else {
-                "测试连接"
-            },
-            !test_running,
-            false,
-            cx,
-            |this, _window, cx| {
-                let input = this.test_provider_model_input();
-                this.model_test_result = None;
-                this.settings_error = None;
-                this.model_test_running = true;
-                if let Err(error) = this.runtime.test_provider_model(input) {
-                    this.model_test_running = false;
-                    this.settings_error = Some(error);
-                }
-                cx.notify();
-            },
-        );
-        let save_button = Self::action_button(
-            "model-save",
-            "保存",
-            true,
-            true,
-            cx,
-            |this, window, cx| {
-                this.add_draft_models_from_input(window, cx);
-                let input = this.model_provider_input(false);
-                if let Err(error) = this.runtime.save_model_provider(input) {
-                    this.settings_error = Some(error);
-                    this.settings_info = None;
-                }
-                cx.notify();
-            },
-        );
-        let mut footer = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .w_full()
-            .pt(px(8.0))
-            .border_t_1()
-            .border_color(divider())
-            .child(test_button);
-        if let Some(delete_id) = self.editing_provider_id.clone()
-            && edited_provider.is_some()
-        {
-            let delete_button = Self::action_button(
-                "model-delete-provider",
-                "删除服务商",
-                true,
-                false,
-                cx,
-                move |this, _window, cx| {
-                    if let Err(error) = this.runtime.delete_model_provider(delete_id.clone()) {
-                        this.settings_error = Some(error);
-                        this.settings_info = None;
-                    }
-                    cx.notify();
-                },
-            );
-            footer = footer.child(delete_button);
-        }
-        footer = footer.child(div().flex_1()).child(save_button);
-
-        let body_max_h = (f32::from(window.viewport_size().height) - 270.0).max(200.0);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w_full()
-            .child(
-                div()
-                    .id("model-settings-body-scroll")
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.0))
-                    .w_full()
-                    .max_h(px(body_max_h))
-                    .overflow_y_scroll()
-                    .pr(px(2.0))
-                    .children(children),
-            )
-            .child(footer)
             .into_any_element()
     }
 
@@ -9871,7 +9047,7 @@ impl MetisView {
                         .text_size(px(11.0))
                         .font_family(UI_FONT)
                         .text_color(text_muted())
-                        .child("全局唤起快捷键（写入统一配置 config.toml）"),
+                        .child("全局唤起快捷键"),
                 )
                 .child(
                     div()
@@ -10172,7 +9348,7 @@ impl MetisView {
         let mut children: Vec<AnyElement> = Vec::new();
         children.push(self.render_settings_tabs(cx));
         let is_memory_skills = self.settings_tab == SettingsTab::MemorySkills;
-        if !is_memory_skills {
+        if !is_memory_skills && self.settings_tab != SettingsTab::Model {
             if let Some(error) = self.settings_error.clone() {
                 children.push(
                     div()
@@ -10215,16 +9391,16 @@ impl MetisView {
         if self.settings_tab == SettingsTab::Model {
             children.push(content);
         } else {
-            let scroll_max_h = (f32::from(window.viewport_size().height) - 210.0).max(200.0);
             children.push(
                 div()
-                    .id("settings-tab-scroll")
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .max_h(px(scroll_max_h))
+                    .id(SharedString::from(format!(
+                        "settings-scroll-{}",
+                        self.settings_tab.label()
+                    )))
+                    .flex_1()
+                    .min_h(px(0.))
                     .overflow_y_scroll()
-                    .pr(px(2.0))
+                    .p(px(14.))
                     .child(content)
                     .into_any_element(),
             );
@@ -10232,8 +9408,8 @@ impl MetisView {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .w_full()
+            .flex_1()
+            .min_h(px(0.))
             .children(children)
             .into_any_element()
     }
@@ -10578,7 +9754,7 @@ impl MetisView {
         let card = self.temporary_card?;
         let body: AnyElement = match card {
             TemporaryCard::Translate => self.render_translate_card_body(window, cx),
-            TemporaryCard::Settings => self.render_settings_card_body(window, cx),
+            TemporaryCard::Settings => return None,
             TemporaryCard::Resume => self.render_resume_card_body(window, cx),
             TemporaryCard::Tasks => self.render_tasks_card_body(window, cx),
         };
@@ -11342,7 +10518,9 @@ impl EntityInputHandler for MetisView {
         let Some((field, _)) = self.active_input() else {
             return;
         };
-        let normalized = if field.is_single_line() {
+        let normalized = if field == FieldId::ModelName && new_text.contains(['\n', '\r']) {
+            parse_model_id_input(new_text).join(", ")
+        } else if field.is_single_line() {
             new_text.replace(['\r', '\n'], " ")
         } else {
             new_text.to_string()
@@ -11391,7 +10569,9 @@ impl EntityInputHandler for MetisView {
         let Some((field, _)) = self.active_input() else {
             return;
         };
-        let normalized = if field.is_single_line() {
+        let normalized = if field == FieldId::ModelName && new_text.contains(['\n', '\r']) {
+            parse_model_id_input(new_text).join(", ")
+        } else if field.is_single_line() {
             new_text.replace(['\r', '\n'], " ")
         } else {
             new_text.to_string()
@@ -11521,6 +10701,26 @@ impl Render for MetisView {
         let window_height = f32::from(viewport.height).max(1.0);
         let conv_width = (window_width - OUTER_PADDING * 2.0).max(80.0);
         self.prepare_layouts(window);
+        if self.temporary_card == Some(TemporaryCard::Settings) {
+            return div()
+                .id("metis-settings")
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(bg_top())
+                .rounded(px(theme::WINDOW_RADIUS))
+                .border_1()
+                .border_color(border())
+                .overflow_hidden()
+                .font_family(UI_FONT)
+                .text_color(text_primary())
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(Self::on_key_down))
+                .child(self.render_top_bar(window, cx))
+                .child(self.render_settings_card_body(window, cx))
+                .children(self.model_overlay(window, cx));
+        }
         let input_height = self
             .input_layout
             .as_ref()
@@ -11612,6 +10812,19 @@ impl Render for MetisView {
                     .child(composer),
             )
             .children(overlays)
+    }
+}
+
+fn field_width(field: FieldId, window_width: f32) -> Pixels {
+    match field {
+        FieldId::MemoryFactInput => px((window_width - 114.).max(120.)),
+        FieldId::ModelRemoteFilter | FieldId::ModelName => {
+            px(((window_width - 32.).min(364.) - 58.).max(120.))
+        }
+        FieldId::ModelBaseUrl | FieldId::ModelProviderName | FieldId::ModelApiKey => {
+            px((window_width - 90.).max(120.))
+        }
+        _ => form_field_text_width(window_width),
     }
 }
 
@@ -11949,11 +11162,11 @@ mod tests {
     fn settings_tabs_navigate_in_prototype_order() {
         assert_eq!(
             SettingsTab::ALL.map(SettingsTab::label),
-            ["外观与通用", "模型", "记忆与技能", "MCP"]
+            ["通用", "模型", "记忆与技能", "MCP"]
         );
         assert_eq!(SettingsTab::ALL[0], SettingsTab::General);
         assert_eq!(SettingsTab::General.active_field(), FieldId::Composer);
-        assert_eq!(SettingsTab::Model.active_field(), FieldId::ModelBaseUrl);
+        assert_eq!(SettingsTab::Model.active_field(), FieldId::Composer);
         assert_eq!(
             SettingsTab::MemorySkills.active_field(),
             FieldId::MemoryFactInput

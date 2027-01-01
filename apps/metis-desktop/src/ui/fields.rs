@@ -62,7 +62,6 @@ impl FieldId {
             FieldId::Composer => 6,
             FieldId::MessageEdit => 8,
             FieldId::TranslateInput => 5,
-            FieldId::McpAllowedTools => 2,
             _ => 1,
         }
     }
@@ -87,7 +86,7 @@ impl FieldId {
             FieldId::McpServerName => "magpie",
             FieldId::McpEndpoint => "http://127.0.0.1:8787/mcp",
             FieldId::McpToken => "输入 Bearer Token（可选）",
-            FieldId::McpAllowedTools => "web_search, web_fetch",
+            FieldId::McpAllowedTools => "搜索工具名称或描述…",
             FieldId::TranslateInput => "输入要翻译的文本（不进入主会话历史）",
             FieldId::MemoryFactInput => "输入一条长期记忆",
         }
@@ -184,7 +183,8 @@ mod tests {
     fn field_capabilities_match_layout() {
         assert!(FieldId::Composer.multiline());
         assert!(FieldId::TranslateInput.multiline());
-        assert!(FieldId::McpAllowedTools.multiline());
+        assert!(FieldId::McpAllowedTools.is_single_line());
+        assert_eq!(FieldId::McpAllowedTools.max_lines(), 1);
         assert!(FieldId::MessageEdit.multiline());
         assert_eq!(FieldId::MessageEdit.max_lines(), 8);
         assert_eq!(FieldId::MessageEdit.placeholder(), "修改提示词…");

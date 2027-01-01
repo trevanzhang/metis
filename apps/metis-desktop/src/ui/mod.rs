@@ -13,6 +13,8 @@ pub mod fields;
 pub mod icons;
 pub mod input;
 pub mod markdown_view;
+mod mcp_settings;
+mod mcp_tools;
 pub mod memory_skills;
 pub mod message_actions;
 mod model_settings;
@@ -44,10 +46,9 @@ use metis_core::{
 };
 
 use crate::backend::{
-    BackendEvent, FetchModelsInput, McpSettingsInput, McpStateView, McpTestReport,
-    ModelProviderInput, Notice, NoticeAction, NoticeLevel, SessionSummary, SessionView,
-    StateSnapshot, SubmitError, SubmitOutcomeView, TestProviderModelInput, TranslationEvent,
-    WorkspaceChangeView, parse_model_id_input,
+    BackendEvent, FetchModelsInput, McpTestReport, ModelProviderInput, Notice, NoticeAction,
+    NoticeLevel, SessionSummary, SessionView, StateSnapshot, SubmitError, SubmitOutcomeView,
+    TestProviderModelInput, TranslationEvent, WorkspaceChangeView, parse_model_id_input,
 };
 use crate::platform::PlatformEvent;
 use crate::platform::clipboard::{clipboard_sequence_number, read_clipboard_payload_if_sequence};
@@ -458,6 +459,13 @@ pub struct MetisView {
     settings_error: Option<String>,
     settings_info: Option<String>,
     mcp_enabled_input: bool,
+    mcp_panel: mcp_settings::Panel,
+    mcp_original: Option<String>,
+    mcp_catalog: Vec<(String, String)>,
+    mcp_selected: Vec<String>,
+    mcp_expanded: HashSet<String>,
+    mcp_only_selected: bool,
+    mcp_test_gate: mcp_settings::TestGate,
     editing_provider_id: Option<String>,
     editing_provider_is_new: bool,
     editing_provider_models: Vec<String>,
@@ -467,7 +475,6 @@ pub struct MetisView {
     remote_models_fetching: bool,
     remote_models_result: Option<FetchModelsResult>,
     mcp_test_result: Option<McpTestReport>,
-    mcp_test_running: bool,
     translation: TranslationUi,
     notice: Option<Notice>,
     confirm_clear_history: bool,
@@ -588,6 +595,13 @@ impl MetisView {
             settings_error: None,
             settings_info: None,
             mcp_enabled_input: true,
+            mcp_panel: Default::default(),
+            mcp_original: None,
+            mcp_catalog: Vec::new(),
+            mcp_selected: Vec::new(),
+            mcp_expanded: HashSet::new(),
+            mcp_only_selected: false,
+            mcp_test_gate: Default::default(),
             editing_provider_id: None,
             editing_provider_is_new: false,
             editing_provider_models: Vec::new(),
@@ -597,7 +611,6 @@ impl MetisView {
             remote_models_fetching: false,
             remote_models_result: None,
             mcp_test_result: None,
-            mcp_test_running: false,
             translation: TranslationUi::default(),
             notice: None,
             confirm_clear_history: false,
@@ -1010,8 +1023,13 @@ impl MetisView {
         self.panel.stale_fetch = self.remote_models_fetching;
         self.model_test_result = None;
         self.editing_provider_is_new = false;
-        self.sync_settings_fields_from_snapshot();
-        self.active_field = tab.active_field();
+        if tab == SettingsTab::Mcp {
+            self.open_mcp_home();
+        } else {
+            self.mcp_reset_inactive();
+            self.sync_settings_fields_from_snapshot();
+            self.active_field = tab.active_field();
+        }
         if tab == SettingsTab::MemorySkills {
             self.set_field_text(FieldId::MemoryFactInput, "");
             self.refresh_memory_skills_state();
@@ -1462,15 +1480,7 @@ impl MetisView {
     }
 
     fn sync_settings_fields_from_snapshot(&mut self) {
-        if self.settings_dirty {
-            return;
-        }
-        let mcp = self.snapshot.mcp.clone();
-        self.set_field_text(FieldId::McpServerName, &mcp.server_name);
-        self.set_field_text(FieldId::McpEndpoint, &mcp.endpoint);
-        self.set_field_text(FieldId::McpToken, "");
-        self.set_field_text(FieldId::McpAllowedTools, &mcp.allowed_tools.join(", "));
-        self.mcp_enabled_input = mcp.enabled;
+        self.sync_mcp_fields_from_snapshot();
     }
 
     fn apply_snapshot(&mut self, snapshot: StateSnapshot, cx: &mut Context<Self>) {
@@ -1738,8 +1748,7 @@ impl MetisView {
                 }
             }
             BackendEvent::McpTest(report) => {
-                self.mcp_test_running = false;
-                self.mcp_test_result = Some(report);
+                self.handle_mcp_test_report(report);
                 cx.notify();
             }
             BackendEvent::Notice(notice) => {
@@ -2238,19 +2247,9 @@ impl MetisView {
                             self.settings_info = None;
                         }
                     },
-                    SettingsApply::SaveMcp => match result {
-                        Ok(()) => {
-                            self.settings_dirty = false;
-                            self.set_field_text(FieldId::McpToken, "");
-                            self.mcp_test_result = None;
-                            self.settings_error = None;
-                            self.settings_info = Some("MCP 配置已保存".to_string());
-                        }
-                        Err(error) => {
-                            self.settings_error = Some(error);
-                            self.settings_info = None;
-                        }
-                    },
+                    SettingsApply::SaveMcp => {
+                        self.handle_mcp_save_result(result);
+                    }
                     SettingsApply::ClearMcpToken => match result {
                         Ok(()) => {
                             self.set_field_text(FieldId::McpToken, "");
@@ -2395,7 +2394,9 @@ impl MetisView {
     }
 
     fn mask_field(&self, field: FieldId) -> bool {
-        field.is_masked() && !(field == FieldId::ModelApiKey && self.panel.reveal)
+        field.is_masked()
+            && !((field == FieldId::ModelApiKey && self.panel.reveal)
+                || (field == FieldId::McpToken && self.mcp_panel.reveal))
     }
     fn field_accepts_input(&self, field: FieldId) -> bool {
         if self.hotkey_capture {
@@ -2422,8 +2423,12 @@ impl MetisView {
             FieldId::McpServerName
             | FieldId::McpEndpoint
             | FieldId::McpToken
-            | FieldId::McpAllowedTools
-            | FieldId::MemoryFactInput => self.temporary_card == Some(TemporaryCard::Settings),
+            | FieldId::McpAllowedTools => {
+                self.temporary_card == Some(TemporaryCard::Settings)
+                    && self.settings_tab == SettingsTab::Mcp
+                    && self.mcp_panel.accepts(field)
+            }
+            FieldId::MemoryFactInput => self.temporary_card == Some(TemporaryCard::Settings),
             FieldId::TranslateInput => false,
         }
     }
@@ -2799,14 +2804,9 @@ impl MetisView {
             }
             if matches!(
                 field,
-                FieldId::McpServerName
-                    | FieldId::McpEndpoint
-                    | FieldId::McpToken
-                    | FieldId::McpAllowedTools
+                FieldId::McpServerName | FieldId::McpEndpoint | FieldId::McpToken
             ) {
-                self.settings_dirty = true;
-                self.settings_error = None;
-                self.settings_info = None;
+                self.mcp_after_field_changed(field);
             }
         }
         cx.notify();
@@ -4992,12 +4992,25 @@ impl MetisView {
         status
     }
 
+    fn settings_back_any(&mut self, exit: bool) {
+        if self.settings_tab == SettingsTab::Mcp {
+            self.mcp_settings_back(if exit {
+                mcp_settings::LeaveTo::Exit
+            } else {
+                mcp_settings::LeaveTo::Home
+            });
+        } else {
+            self.settings_back(exit);
+        }
+    }
+
     fn close_temporary_card(&mut self) {
         self.temporary_card = None;
         self.hotkey_capture = false;
         self.hotkey_capture_error = None;
         self.settings_error = None;
         self.settings_info = None;
+        self.mcp_reset_inactive();
         if !self.demo_mode {
             self.active_field = FieldId::Composer;
         }
@@ -5111,9 +5124,14 @@ impl MetisView {
                 }
                 EscapeLayer::Ime => return,
                 EscapeLayer::Settings => {
-                    self.settings_back(
-                        self.settings_tab != SettingsTab::Model || !self.panel.detail,
-                    );
+                    let exit = match self.settings_tab {
+                        SettingsTab::Mcp => {
+                            !self.mcp_panel.detail
+                                && self.mcp_panel.popup == mcp_settings::Popup::None
+                        }
+                        _ => self.settings_tab != SettingsTab::Model || !self.panel.detail,
+                    };
+                    self.settings_back_any(exit);
                     cx.notify();
                     return;
                 }
@@ -5704,7 +5722,7 @@ impl MetisView {
                             .px(px(6.))
                             .py(px(3.))
                             .on_click(cx.listener(|s, _, _, cx| {
-                                s.settings_back(true);
+                                s.settings_back_any(true);
                                 cx.notify();
                             }))
                             .child(icons::render_ui_icon(
@@ -8967,50 +8985,6 @@ impl MetisView {
         }
     }
 
-    fn mcp_settings_input(&self, clear_token: bool) -> McpSettingsInput {
-        McpSettingsInput {
-            enabled: self.mcp_enabled_input,
-            server_name: self
-                .state(FieldId::McpServerName)
-                .content
-                .trim()
-                .to_string(),
-            endpoint: self.state(FieldId::McpEndpoint).content.trim().to_string(),
-            bearer_token: self.state(FieldId::McpToken).content.trim().to_string(),
-            clear_token,
-            allowed_tools: self.state(FieldId::McpAllowedTools).content.clone(),
-        }
-    }
-
-    fn settings_field(
-        &mut self,
-        field: FieldId,
-        label: &str,
-        hint: Option<&str>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .w_full()
-            .min_w(px(0.0))
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_primary())
-                    .child(label.to_string()),
-            );
-        if let Some(hint) = hint {
-            column = column.child(settings_ui::caption(hint.to_string()));
-        }
-        column
-            .child(self.render_field(field, window, cx))
-            .into_any_element()
-    }
-
     fn action_button(
         id: &'static str,
         label: &str,
@@ -9061,11 +9035,29 @@ impl MetisView {
                       _event: &ClickEvent,
                       window: &mut Window,
                       cx: &mut Context<MetisView>| {
+                    if this.settings_tab == SettingsTab::Mcp {
+                        if tab != SettingsTab::Mcp {
+                            this.mcp_try_switch_tab(tab);
+                        } else {
+                            this.settings_error = None;
+                            this.settings_info = None;
+                        }
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                        return;
+                    }
                     this.panel.reveal = false;
                     this.hotkey_capture = false;
-                    this.settings_tab = tab;
                     this.settings_error = None;
                     this.settings_info = None;
+                    if tab == SettingsTab::Mcp {
+                        this.settings_tab = SettingsTab::Mcp;
+                        this.open_mcp_home();
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                        return;
+                    }
+                    this.settings_tab = tab;
                     this.active_field = tab.active_field();
                     if !this.settings_dirty {
                         this.sync_settings_fields_from_snapshot();
@@ -9179,254 +9171,6 @@ impl MetisView {
             .gap(px(8.0))
             .w_full()
             .children(children)
-            .into_any_element()
-    }
-
-    fn render_mcp_settings(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut children: Vec<AnyElement> = Vec::new();
-        let mcp = self.snapshot.mcp.clone();
-        let enabled = self.mcp_enabled_input;
-        children.push(settings_ui::heading("服务配置").into_any_element());
-        children.push(appearance::preference_group([
-            appearance::preference_toggle_row(
-                "mcp-enabled-toggle",
-                "启用 MCP 服务",
-                None,
-                enabled,
-                false,
-                cx,
-                |this: &mut MetisView, _window, cx| {
-                    this.mcp_enabled_input = !this.mcp_enabled_input;
-                    this.settings_dirty = true;
-                    this.settings_error = None;
-                    this.settings_info = None;
-                    cx.notify();
-                },
-            ),
-        ]));
-
-        let mut fields = settings_ui::card().p(px(12.0)).gap(px(7.0));
-        fields = fields.child(self.settings_field(
-            FieldId::McpServerName,
-            "服务器名",
-            Some("默认 magpie；凭据目标为 metis/mcp/<服务器名>/token"),
-            window,
-            cx,
-        ));
-        fields = fields.child(self.settings_field(
-            FieldId::McpEndpoint,
-            "HTTP Endpoint URL",
-            Some("例如 http://127.0.0.1:8787/mcp 或远程 Streamable HTTP MCP 地址"),
-            window,
-            cx,
-        ));
-        fields = fields.child(self.settings_field(
-            FieldId::McpToken,
-            "Bearer Token（可选）",
-            Some("掩码显示（••••）；已保存时留空保持不变"),
-            window,
-            cx,
-        ));
-        if mcp.has_token {
-            let clear_button = Self::action_button(
-                "mcp-clear-token",
-                "清除密钥",
-                true,
-                false,
-                cx,
-                |this, _window, cx| {
-                    if let Err(error) = this.runtime.clear_mcp_token() {
-                        this.settings_error = Some(error);
-                        this.settings_info = None;
-                    }
-                    cx.notify();
-                },
-            );
-            fields = fields.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .w_full()
-                    .child(
-                        settings_ui::caption("已保存（留空保持不变）")
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_color(accent()),
-                    )
-                    .child(clear_button),
-            );
-        }
-        fields = fields.child(self.settings_field(
-            FieldId::McpAllowedTools,
-            "白名单工具",
-            Some("默认 web_search, web_fetch；以逗号或换行分隔"),
-            window,
-            cx,
-        ));
-        children.push(fields.into_any_element());
-
-        children.push(settings_ui::heading("连接状态").into_any_element());
-        let status = mcp.status.clone();
-        let mut status_lines = vec![format!("当前状态：{}", status.label())];
-        match &status {
-            McpStateView::Connected {
-                allowed_tools,
-                advertised_count,
-                missing_whitelist,
-                ..
-            } => {
-                status_lines.push(format!(
-                    "可用工具（{}/{}）：{}",
-                    allowed_tools.len(),
-                    advertised_count,
-                    if allowed_tools.is_empty() {
-                        "无".to_string()
-                    } else {
-                        allowed_tools.join(", ")
-                    }
-                ));
-                if !missing_whitelist.is_empty() {
-                    status_lines.push(format!("白名单缺失：{}", missing_whitelist.join(", ")));
-                }
-            }
-            McpStateView::Degraded {
-                reason,
-                allowed_tools,
-                missing_whitelist,
-            } => {
-                status_lines.push(format!("降级原因：{reason}"));
-                if !allowed_tools.is_empty() {
-                    status_lines.push(format!("仍可用工具：{}", allowed_tools.join(", ")));
-                }
-                if !missing_whitelist.is_empty() {
-                    status_lines.push(format!("白名单缺失：{}", missing_whitelist.join(", ")));
-                }
-            }
-            McpStateView::NotConfigured => {
-                status_lines.push("未配置 MCP 不影响普通聊天与独立翻译。".to_string());
-            }
-            McpStateView::Disconnected | McpStateView::Connecting => {
-                status_lines.push(
-                    "MCP 未连接时普通聊天与独立翻译仍可用；联网搜索会提示先完成配置。".to_string(),
-                );
-            }
-        }
-        let mut status_card = settings_ui::card().p(px(12.0)).gap(px(4.0));
-        for (index, line) in status_lines.into_iter().enumerate() {
-            let line = if index == 0 {
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .text_size(px(13.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_primary())
-                    .child(line)
-            } else {
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .text_size(px(12.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_secondary())
-                    .child(line)
-            };
-            status_card = status_card.child(line);
-        }
-        children.push(status_card.into_any_element());
-
-        let test_running = self.mcp_test_running;
-        let test_button = Self::action_button(
-            "mcp-test",
-            if test_running {
-                "连接中…"
-            } else {
-                "测试连接 / 刷新工具"
-            },
-            !test_running,
-            false,
-            cx,
-            |this, _window, cx| {
-                let input = this.mcp_settings_input(false);
-                this.mcp_test_result = None;
-                this.settings_error = None;
-                this.mcp_test_running = true;
-                if let Err(error) = this.runtime.test_mcp_settings(input) {
-                    this.mcp_test_running = false;
-                    this.settings_error = Some(error);
-                }
-                cx.notify();
-            },
-        );
-        let save_button =
-            Self::action_button("mcp-save", "保存", true, true, cx, |this, _window, cx| {
-                let input = this.mcp_settings_input(false);
-                if let Err(error) = this.runtime.save_mcp_settings(input) {
-                    this.settings_error = Some(error);
-                    this.settings_info = None;
-                }
-                cx.notify();
-            });
-        if self.mcp_test_running {
-            children.push(
-                settings_ui::notice_line(
-                    "正在连接 MCP 并刷新工具目录…",
-                    settings_ui::NoticeTone::Info,
-                )
-                .flex_none()
-                .into_any_element(),
-            );
-        }
-        if let Some(report) = self.mcp_test_result.clone() {
-            let text = format!(
-                "{} · {} · 耗时 {} · {}",
-                report.message,
-                report.state.label(),
-                Self::format_elapsed(report.elapsed_ms),
-                report.server_name
-            );
-            children.push(
-                settings_ui::notice_line(
-                    text,
-                    if report.ok {
-                        settings_ui::NoticeTone::Info
-                    } else {
-                        settings_ui::NoticeTone::Error
-                    },
-                )
-                .flex_none()
-                .into_any_element(),
-            );
-        }
-        let content = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w_full()
-            .children(children);
-        let mut body = settings_ui::scroll_body("settings-scroll-MCP");
-        if let Some(error) = self.settings_error.clone() {
-            body = body
-                .child(settings_ui::notice_line(error, settings_ui::NoticeTone::Error).flex_none());
-        }
-        if let Some(info) = self.settings_info.clone() {
-            body = body
-                .child(settings_ui::notice_line(info, settings_ui::NoticeTone::Info).flex_none());
-        }
-        body = body.child(content.flex_none());
-        let footer = settings_ui::footer()
-            .child(test_button)
-            .child(div().flex_1())
-            .child(save_button);
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .child(body)
-            .child(footer)
             .into_any_element()
     }
 
@@ -9712,7 +9456,7 @@ impl MetisView {
         let content = match self.settings_tab {
             SettingsTab::General => self.render_general_settings(cx),
             SettingsTab::Model => self.render_model_settings(window, cx),
-            SettingsTab::Mcp => self.render_mcp_settings(window, cx),
+            SettingsTab::Mcp => self.render_mcp_panel(window, cx),
             SettingsTab::MemorySkills => self.render_memory_skills_settings(window, cx),
         };
         if self.settings_tab == SettingsTab::Model || self.settings_tab == SettingsTab::Mcp {
@@ -10660,6 +10404,7 @@ impl Render for MetisView {
                 .child(self.render_top_bar(window, cx))
                 .child(self.render_settings_card_body(window, cx))
                 .children(self.model_overlay(window, cx))
+                .children(self.mcp_overlay(window, cx))
                 .children(self.render_about_overlay(window, cx))
                 .children(self.render_clear_history_overlays(cx));
         }
@@ -10764,9 +10509,13 @@ fn field_width(field: FieldId, window_width: f32) -> Pixels {
         FieldId::ModelRemoteFilter | FieldId::ModelName => {
             px(((window_width - 32.).min(364.) - 58.).max(120.))
         }
-        FieldId::ModelBaseUrl | FieldId::ModelProviderName | FieldId::ModelApiKey => {
-            px((window_width - 90.).max(120.))
-        }
+        FieldId::ModelBaseUrl
+        | FieldId::ModelProviderName
+        | FieldId::ModelApiKey
+        | FieldId::McpServerName
+        | FieldId::McpEndpoint
+        | FieldId::McpToken
+        | FieldId::McpAllowedTools => px((window_width - 90.).max(120.)),
         _ => form_field_text_width(window_width),
     }
 }

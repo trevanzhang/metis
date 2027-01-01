@@ -6,7 +6,7 @@
 //! GPUI so the full Phase 2 flow can be exercised end-to-end in tests with
 //! loopback mock servers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
@@ -28,11 +28,11 @@ use metis_agent::provider::ProviderConfig;
 use metis_core::{
     AccessMode, ActiveModelRef, AppConfig, AppEvent, AppEventKind, AppPaths,
     CURRENT_MESSAGE_FORMAT_VERSION, ChatMessage, ClearSummary, ConfigStore, ImageAttachment,
-    ImageReference, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENTS, MemoryActor, MemoryError,
-    MemoryStore, MessageRole, ModelProviderConfig, QueueState, QueuedMessage, RecoveryReport,
-    ResolvedModel, RunState, RunStatus, SessionCoordinator, SessionInfo, SessionSearchHit,
-    SkillCatalog, SkillEntry, SkillSource, SourceLink, Store, ToolCallRecord, ToolPhase,
-    TranslationContext, WorkspaceRoot, default_provider_display_name,
+    ImageReference, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENTS, McpServerConfig,
+    MemoryActor, MemoryError, MemoryStore, MessageRole, ModelProviderConfig, QueueState,
+    QueuedMessage, RecoveryReport, ResolvedModel, RunState, RunStatus, SessionCoordinator,
+    SessionInfo, SessionSearchHit, SkillCatalog, SkillEntry, SkillSource, SourceLink, Store,
+    ToolCallRecord, ToolPhase, TranslationContext, WorkspaceRoot, default_provider_display_name,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
@@ -63,7 +63,7 @@ fn build_chat_system_prompt(
     paths: &AppPaths,
     catalog: &SkillCatalog,
     access_mode: AccessMode,
-    mcp_connected: bool,
+    mcp_search_connected: bool,
     active_model: Option<&ResolvedModel>,
 ) -> String {
     let runtime_line = match active_model {
@@ -90,7 +90,7 @@ fn build_chat_system_prompt(
             "当前访问模式：限制访问（Restricted）——工作区 {workspace} 读写、常规只读查询（含只读 ~/.metis/config.toml）、记忆写入与技能读取默认放行；越界写入、修改 SOUL.md 或技能文件、系统变更命令会暂停等待用户审批；禁止修改 ~/.metis/config.toml 或访问 %LOCALAPPDATA%\\metis\\。"
         )
     };
-    let search_hint = if mcp_connected {
+    let search_hint = if mcp_search_connected {
         "MCP 联网搜索工具已连接，联网查询优先使用 MCP 工具，也可按需通过 builtin__shell 访问网络。"
     } else if cfg!(windows) {
         "未连接专用 MCP 联网搜索工具，但仍可通过 builtin__shell（如 curl.exe / Invoke-WebRequest）或已安装的联网技能访问网络（限制访问模式下发起网络命令会先请求用户确认）。"
@@ -501,7 +501,11 @@ pub struct StateSnapshot {
     pub sessions: Vec<SessionSummary>,
     pub current: Option<SessionView>,
     pub model: ModelView,
+    /// Legacy single-server view (first configured server) kept for existing
+    /// callers; multi-server consumers read `mcp_servers`.
     pub mcp: McpView,
+    /// One view per configured MCP server, in configuration order.
+    pub mcp_servers: Vec<McpView>,
     pub hotkey: HotkeyView,
     pub access_mode: AccessMode,
     pub workspace: WorkspaceView,
@@ -540,6 +544,7 @@ impl StateSnapshot {
                     .collect(),
                 status: McpStateView::NotConfigured,
             },
+            mcp_servers: Vec::new(),
             hotkey: HotkeyView {
                 primary: crate::platform::windows::hotkey::DEFAULT_HOTKEY.to_string(),
                 alternatives: Vec::new(),
@@ -600,11 +605,15 @@ pub enum TranslationEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpTestReport {
+    pub request_id: u64,
     pub ok: bool,
     pub server_name: String,
     pub elapsed_ms: u64,
     pub state: McpStateView,
     pub message: String,
+    /// Full discovered tool directory (raw name, description) from the last
+    /// successful `tools/list`. Settings-only; never grants authorization.
+    pub catalog: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -720,11 +729,21 @@ impl std::error::Error for SubmitError {}
 // Internal runtime state
 // ---------------------------------------------------------------------------
 
-struct McpRuntime {
+/// Live connection state for one enabled MCP server. Each server owns an
+/// independent `McpService` so status, failures, refresh and revocation stay
+/// isolated from every other server.
+struct McpServerRuntime {
     service: Arc<McpService>,
-    policy: Arc<dyn ToolPolicy>,
     view: McpStateView,
-    server_name: Option<String>,
+    /// Per-entry generation used to discard stale connect results.
+    generation: u64,
+    /// Fingerprint of the connection identity (name/endpoint/tools/token).
+    signature: u64,
+}
+
+struct McpRuntime {
+    /// Keyed by lower-cased server name.
+    servers: BTreeMap<String, McpServerRuntime>,
 }
 
 struct ActiveRun {
@@ -978,8 +997,6 @@ impl Backend {
             }
         }
 
-        let empty_policy: Arc<dyn ToolPolicy> = Arc::new(ReadOnlyToolPolicy::empty());
-        let initial_service = Arc::new(McpService::new(empty_policy.clone()));
         let access_mode = Arc::new(RwLock::new(config.access_mode));
         let inner = Arc::new(BackendInner {
             history: Mutex::default(),
@@ -995,10 +1012,7 @@ impl Backend {
             config: Mutex::new(config.clone()),
             runtime: Mutex::new(RuntimeState {
                 mcp: McpRuntime {
-                    service: initial_service,
-                    policy: empty_policy,
-                    view: McpStateView::NotConfigured,
-                    server_name: None,
+                    servers: BTreeMap::new(),
                 },
                 active_runs: HashMap::new(),
                 translation: None,
@@ -1012,7 +1026,7 @@ impl Backend {
             lifecycle_lock: Mutex::new(()),
         });
         let backend = Self { inner };
-        backend.inner.apply_mcp_runtime(&config);
+        backend.inner.reconcile_mcp_runtime(&config);
         Ok(backend)
     }
 
@@ -1812,12 +1826,16 @@ impl Backend {
 
     // ---- MCP settings -----------------------------------------------------
 
-    pub fn save_mcp_settings(&self, input: McpSettingsInput) -> Result<(), String> {
-        let name = if input.server_name.trim().is_empty() {
-            DEFAULT_MCP_SERVER_NAME.to_string()
-        } else {
-            input.server_name.trim().to_string()
-        };
+    /// Create (`original = None`) or update/rename (`original = Some(name)`) a
+    /// single MCP server without disturbing other servers. The credential is
+    /// only reused for the same original server and the same endpoint.
+    pub fn save_mcp_server(
+        &self,
+        original: Option<String>,
+        input: McpSettingsInput,
+    ) -> Result<(), String> {
+        let name = normalize_mcp_server_name(&input.server_name);
+        validate_mcp_server_name(&name)?;
         let endpoint_raw = input.endpoint.trim();
         let endpoint = if endpoint_raw.is_empty() {
             if input.enabled {
@@ -1825,64 +1843,166 @@ impl Backend {
             }
             None
         } else {
-            Some(validate_endpoint(endpoint_raw, "MCP Endpoint URL")?)
+            Some(validate_mcp_endpoint(endpoint_raw, "MCP Endpoint URL")?)
         };
         let tools = parse_tool_list(&input.allowed_tools);
 
-        let mut config = self.config();
-        let old = config.mcp_servers.first().cloned();
+        let config = self.config();
+        let old_index = match original.as_deref() {
+            Some(original_name) => Some(
+                mcp_server_index(&config.mcp_servers, original_name)
+                    .ok_or_else(|| format!("找不到 MCP 服务：{}", original_name.trim()))?,
+            ),
+            None => None,
+        };
+        if let Some(existing_index) = mcp_server_index(&config.mcp_servers, &name)
+            && Some(existing_index) != old_index
+        {
+            return Err(format!("MCP 服务器名已存在（不区分大小写）：{name}"));
+        }
+        let old = old_index.and_then(|index| config.mcp_servers.get(index).cloned());
+        let same_endpoint = old
+            .as_ref()
+            .is_some_and(|server| server.endpoint.as_deref().map(str::trim) == endpoint.as_deref());
         let old_ref = old
             .as_ref()
-            .and_then(|server| server.credential_ref.clone());
-        let new_ref = mcp_credential_ref(&name);
-        let mut credential_ref = None;
-        if input.clear_token {
-            if let Some(reference) = &old_ref {
-                let _ = self.inner.credentials.delete(reference);
-            }
-            let _ = self.inner.credentials.delete(&new_ref);
-        } else if !input.bearer_token.trim().is_empty() {
-            self.inner
-                .credentials
-                .set(&new_ref, input.bearer_token.trim())
-                .map_err(|error| format!("保存 MCP Token 到凭据管理器失败：{error}"))?;
-            credential_ref = Some(new_ref.clone());
-        } else if let Some(reference) = &old_ref {
-            if reference == &new_ref {
-                credential_ref = Some(new_ref.clone());
-            } else if let Ok(Some(secret)) = self.inner.credentials.get(reference) {
-                if self.inner.credentials.set(&new_ref, &secret).is_ok() {
-                    credential_ref = Some(new_ref.clone());
+            .and_then(|server| server.credential_ref.clone())
+            .filter(|reference| !reference.trim().is_empty());
+        let old_canonical_ref = old
+            .as_ref()
+            .map(|server| mcp_credential_ref(server.name.trim()));
+        let typed_token = input.bearer_token.trim();
+        let reuse_old_token =
+            old.is_some() && same_endpoint && !input.clear_token && typed_token.is_empty();
+
+        // Resolve the new credential reference without touching unrelated
+        // credentials. Cleanup candidates only ever come from refs explicitly
+        // referenced by this server's previous config.
+        let mut new_credential_ref: Option<String> = None;
+        let mut write_credential: Option<(String, String)> = None;
+        let mut cleanup_candidates: Vec<String> = Vec::new();
+        if reuse_old_token {
+            if let Some(old_ref) = old_ref.clone() {
+                let old_name = old
+                    .as_ref()
+                    .map(|server| server.name.trim().to_string())
+                    .unwrap_or_default();
+                let name_changed = old_name != name;
+                let new_canonical = mcp_credential_ref(&name);
+                // Renaming a canonical, exclusively owned MCP credential may
+                // migrate it to the new canonical target. Custom/shared refs
+                // are kept verbatim; reading errors abort rather than delete.
+                let migrate_canonical = name_changed
+                    && old_ref == mcp_credential_ref(&old_name)
+                    && old_canonical_ref.as_deref() == Some(old_ref.as_str())
+                    && old_ref != new_canonical
+                    && is_mcp_credential_target(&old_ref)
+                    && !mcp_credential_ref_in_use_except(&config, &old_ref, old_index)
+                    && !mcp_credential_ref_in_use_except(&config, &new_canonical, old_index);
+                if migrate_canonical {
+                    match self.inner.credentials.get(&old_ref) {
+                        Ok(Some(secret)) if !secret.trim().is_empty() => {
+                            new_credential_ref = Some(new_canonical.clone());
+                            write_credential = Some((new_canonical, secret.trim().to_string()));
+                            cleanup_candidates.push(old_ref);
+                        }
+                        Ok(_) => {
+                            new_credential_ref = Some(old_ref);
+                        }
+                        Err(error) => {
+                            return Err(format!("读取 MCP Token 失败：{error}"));
+                        }
+                    }
                 } else {
-                    credential_ref = Some(reference.clone());
+                    new_credential_ref = Some(old_ref);
                 }
-            } else {
-                credential_ref = Some(reference.clone());
+            }
+        } else if input.clear_token {
+            new_credential_ref = None;
+        } else if !typed_token.is_empty() {
+            let target = allocate_mcp_credential_ref(&config, &name, old_index);
+            new_credential_ref = Some(target.clone());
+            write_credential = Some((target, typed_token.to_string()));
+        } else {
+            new_credential_ref = None;
+        }
+        if let Some(reference) = old_ref.as_ref() {
+            cleanup_candidates.push(reference.clone());
+        }
+        cleanup_candidates.sort();
+        cleanup_candidates.dedup();
+
+        // Stage the credential write before saving config; on any failure the
+        // previous credential entry and live config stay untouched. A read
+        // error while snapshotting the previous value aborts instead of being
+        // treated as "missing" and later deleting the secret.
+        let mut wrote_target: Option<(String, Option<String>)> = None;
+        if let Some((target, secret)) = write_credential.as_ref() {
+            let previous = self
+                .inner
+                .credentials
+                .get(target)
+                .map_err(|error| format!("读取 MCP 凭据失败：{error}"))?;
+            if previous.as_deref() != Some(secret.as_str()) {
+                self.inner
+                    .credentials
+                    .set(target, secret)
+                    .map_err(|error| format!("保存 MCP Token 到凭据管理器失败：{error}"))?;
+                wrote_target = Some((target.clone(), previous));
             }
         }
 
-        let server = metis_core::McpServerConfig {
-            name,
+        let server = McpServerConfig {
+            name: name.clone(),
             endpoint,
             command: old.and_then(|server| server.command),
-            credential_ref,
+            credential_ref: new_credential_ref,
             allowed_tools: tools,
             enabled: input.enabled,
         };
-        if config.mcp_servers.is_empty() {
-            config.mcp_servers.push(server);
-        } else {
-            config.mcp_servers[0] = server;
+        let mut next_config = config.clone();
+        match old_index {
+            Some(index) => next_config.mcp_servers[index] = server,
+            None => next_config.mcp_servers.push(server),
         }
-        config
-            .validate()
-            .map_err(|error| format!("配置校验失败：{error}"))?;
-        self.inner
-            .config_store
-            .save(&config)
-            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
-        *lock(&self.inner.config) = config.clone();
-        self.inner.apply_mcp_runtime(&config);
+        let restore_target = |inner: &BackendInner| {
+            if let Some((target, previous)) = wrote_target.as_ref() {
+                inner.restore_mcp_credential(target, previous.as_deref(), true);
+            }
+        };
+        let validation = validate_mcp_config_names(&next_config.mcp_servers)
+            .map_err(|error| format!("配置校验失败：{error}"))
+            .and_then(|()| {
+                next_config
+                    .validate()
+                    .map_err(|error| format!("配置校验失败：{error}"))
+            });
+        if let Err(error) = validation {
+            restore_target(&self.inner);
+            return Err(error);
+        }
+        if let Err(error) = self.inner.config_store.save(&next_config) {
+            restore_target(&self.inner);
+            return Err(format!("保存 config.toml 失败：{error}"));
+        }
+        *lock(&self.inner.config) = next_config.clone();
+
+        // Clean up only refs explicitly referenced by the old server config
+        // that are MCP-owned and no longer referenced anywhere. Never probe or
+        // delete a canonical ref merely because it shares a server's name.
+        for candidate in cleanup_candidates {
+            if !is_mcp_credential_target(&candidate) {
+                continue;
+            }
+            if mcp_credential_ref_in_use(&next_config, &candidate) {
+                continue;
+            }
+            if let Err(error) = self.inner.credentials.delete(&candidate) {
+                tracing::warn!(%error, "failed to clean up retired MCP credential");
+            }
+        }
+
+        self.inner.reconcile_mcp_runtime(&next_config);
         self.inner.emit_snapshot();
         self.inner.emit(BackendEvent::Notice(Notice {
             level: NoticeLevel::Info,
@@ -1892,87 +2012,382 @@ impl Backend {
         Ok(())
     }
 
-    pub fn clear_mcp_token(&self) -> Result<(), String> {
-        let mut config = self.config();
-        let name = config
-            .mcp_servers
-            .first()
-            .map(|server| server.name.clone())
-            .unwrap_or_else(|| DEFAULT_MCP_SERVER_NAME.to_string());
-        let old_ref = config
-            .mcp_servers
-            .first_mut()
-            .and_then(|server| server.credential_ref.take());
-        if let Some(reference) = old_ref {
-            let _ = self.inner.credentials.delete(&reference);
+    /// Legacy single-server save: edits the matching server, or the first
+    /// existing server when the name was changed in place, otherwise adds one.
+    pub fn save_mcp_settings(&self, input: McpSettingsInput) -> Result<(), String> {
+        let target_name = normalize_mcp_server_name(&input.server_name);
+        let config = self.config();
+        let original = mcp_server_index(&config.mcp_servers, &target_name)
+            .map(|index| config.mcp_servers[index].name.clone())
+            .or_else(|| config.mcp_servers.first().map(|server| server.name.clone()));
+        self.save_mcp_server(original, input)
+    }
+
+    pub fn delete_mcp_server(&self, name: String) -> Result<(), String> {
+        let target = name.trim();
+        if target.is_empty() {
+            return Err("未指定要删除的 MCP 服务".to_string());
         }
-        let _ = self.inner.credentials.delete(&mcp_credential_ref(&name));
+        let mut config = self.config();
+        let index = mcp_server_index(&config.mcp_servers, target)
+            .ok_or_else(|| format!("找不到 MCP 服务：{target}"))?;
+        let removed = config.mcp_servers.remove(index);
+        config
+            .validate()
+            .map_err(|error| format!("配置校验失败：{error}"))?;
         self.inner
             .config_store
             .save(&config)
             .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
-        *lock(&self.inner.config) = config;
+        *lock(&self.inner.config) = config.clone();
+
+        // Only delete a credential target explicitly referenced by the removed
+        // config entry, and only when it is MCP-owned and unreferenced
+        // elsewhere. A server configured without a credential never probes or
+        // removes a same-named unrelated secret.
+        if let Some(reference) = removed.credential_ref.as_deref()
+            && is_mcp_credential_target(reference)
+            && !mcp_credential_ref_in_use(&config, reference)
+            && let Err(error) = self.inner.credentials.delete(reference)
+        {
+            tracing::warn!(%error, "failed to clean up deleted MCP server credential");
+        }
+
+        self.inner.reconcile_mcp_runtime(&config);
+        self.inner.emit_snapshot();
+        self.inner.emit(BackendEvent::Notice(Notice {
+            level: NoticeLevel::Info,
+            message: format!("已删除 MCP 服务：{}", removed.name),
+            action: None,
+        }));
+        Ok(())
+    }
+
+    pub fn set_mcp_enabled(&self, name: String, enabled: bool) -> Result<(), String> {
+        let target = name.trim();
+        if target.is_empty() {
+            return Err("未指定 MCP 服务".to_string());
+        }
+        let mut config = self.config();
+        let index = mcp_server_index(&config.mcp_servers, target)
+            .ok_or_else(|| format!("找不到 MCP 服务：{target}"))?;
+        if config.mcp_servers[index].enabled == enabled {
+            return Ok(());
+        }
+        if enabled {
+            let endpoint = config.mcp_servers[index]
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            if endpoint.is_empty() {
+                return Err("请填写 MCP Endpoint URL（例如 http://127.0.0.1:8787/mcp）".to_string());
+            }
+            validate_mcp_endpoint(endpoint, "MCP Endpoint URL")?;
+        }
+        config.mcp_servers[index].enabled = enabled;
+        config
+            .validate()
+            .map_err(|error| format!("配置校验失败：{error}"))?;
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config.clone();
+        self.inner.reconcile_mcp_runtime(&config);
         self.inner.emit_snapshot();
         Ok(())
     }
 
-    /// Test the typed MCP settings (or refresh the live service when the
-    /// typed values match the saved configuration).
-    pub fn test_mcp_settings(&self, input: McpSettingsInput) {
-        let inner = self.inner.clone();
-        let prepared = self.inner.prepare_mcp_test(&input);
-        match prepared {
-            Err(report) => {
-                let _ = self.inner.event_tx.send(BackendEvent::McpTest(*report));
+    pub fn clear_mcp_token(&self) -> Result<(), String> {
+        let mut config = self.config();
+        if config.mcp_servers.is_empty() {
+            // No configured server owns a token here; never probe or delete an
+            // unrelated credential merely named after the default server.
+            self.inner.emit_snapshot();
+            return Ok(());
+        }
+        let removed_ref = config.mcp_servers[0]
+            .credential_ref
+            .take()
+            .filter(|reference| !reference.trim().is_empty());
+        config
+            .validate()
+            .map_err(|error| format!("配置校验失败：{error}"))?;
+        self.inner
+            .config_store
+            .save(&config)
+            .map_err(|error| format!("保存 config.toml 失败：{error}"))?;
+        *lock(&self.inner.config) = config.clone();
+        if let Some(candidate) = removed_ref.as_deref()
+            && is_mcp_credential_target(candidate)
+            && !mcp_credential_ref_in_use(&config, candidate)
+            && let Err(error) = self.inner.credentials.delete(candidate)
+        {
+            tracing::warn!(%error, "failed to clear MCP token credential");
+        }
+        self.inner.reconcile_mcp_runtime(&config);
+        self.inner.emit_snapshot();
+        Ok(())
+    }
+
+    /// Test an unsaved MCP draft (or refresh the live service when the typed
+    /// values exactly match the saved server). Never mutates config or live
+    /// runtime state; stale results are tagged with `request_id`.
+    pub fn test_mcp_server(
+        &self,
+        request_id: u64,
+        original: Option<String>,
+        input: McpSettingsInput,
+    ) {
+        let name = normalize_mcp_server_name(&input.server_name);
+        if let Err(message) = validate_mcp_server_name(&name) {
+            self.emit_mcp_test_report(McpTestReport {
+                request_id,
+                ok: false,
+                server_name: name,
+                elapsed_ms: 0,
+                state: McpStateView::NotConfigured,
+                message,
+                catalog: Vec::new(),
+            });
+            return;
+        }
+        let endpoint = match validate_mcp_endpoint(&input.endpoint, "MCP Endpoint URL") {
+            Ok(endpoint) => endpoint,
+            Err(message) => {
+                self.emit_mcp_test_report(McpTestReport {
+                    request_id,
+                    ok: false,
+                    server_name: name,
+                    elapsed_ms: 0,
+                    state: McpStateView::NotConfigured,
+                    message,
+                    catalog: Vec::new(),
+                });
+                return;
             }
-            Ok(plan) => {
+        };
+        let tools = parse_tool_list(&input.allowed_tools);
+        let config = self.config();
+        let original_index = original
+            .as_deref()
+            .and_then(|original_name| mcp_server_index(&config.mcp_servers, original_name));
+        if let Some(existing_index) = mcp_server_index(&config.mcp_servers, &name)
+            && original_index != Some(existing_index)
+        {
+            let message = format!("MCP 服务器名已存在（不区分大小写）：{name}");
+            self.emit_mcp_test_report(McpTestReport {
+                request_id,
+                ok: false,
+                server_name: name,
+                elapsed_ms: 0,
+                state: McpStateView::NotConfigured,
+                message,
+                catalog: Vec::new(),
+            });
+            return;
+        }
+        let saved_original =
+            original_index.and_then(|index| config.mcp_servers.get(index).cloned());
+        let token: Option<String> = if input.clear_token {
+            None
+        } else if !input.bearer_token.trim().is_empty() {
+            Some(input.bearer_token.trim().to_string())
+        } else if let Some(saved) = saved_original.as_ref() {
+            let saved_endpoint = saved.endpoint.as_deref().map(str::trim).unwrap_or_default();
+            if !saved_endpoint.is_empty() && saved_endpoint == endpoint.as_str() {
+                match saved.credential_ref.as_deref() {
+                    Some(reference) => match self.inner.credentials.get(reference) {
+                        Ok(secret) => secret
+                            .map(|secret| secret.trim().to_string())
+                            .filter(|secret| !secret.is_empty()),
+                        Err(error) => {
+                            let message = format!("读取 MCP Token 失败：{error}");
+                            self.emit_mcp_test_report(McpTestReport {
+                                request_id,
+                                ok: false,
+                                server_name: name,
+                                elapsed_ms: 0,
+                                state: McpStateView::NotConfigured,
+                                message,
+                                catalog: Vec::new(),
+                            });
+                            return;
+                        }
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let matches_saved = saved_original.as_ref().is_some_and(|saved| {
+            saved.name.trim() == name
+                && saved.endpoint.as_deref().map(str::trim) == Some(endpoint.as_str())
+                && saved.allowed_tools == tools
+                && saved.enabled == input.enabled
+                && input.bearer_token.trim().is_empty()
+                && !input.clear_token
+        });
+        if matches_saved {
+            let key = name.to_ascii_lowercase();
+            let live = {
+                let runtime = lock(&self.inner.runtime);
+                runtime
+                    .mcp
+                    .servers
+                    .get(&key)
+                    .map(|entry| (Arc::clone(&entry.service), entry.generation))
+            };
+            if let Some((service, generation)) = live {
+                let inner = self.inner.clone();
+                let server_name = name.clone();
+                let reconnect_endpoint = endpoint.clone();
+                let reconnect_token = token.clone();
                 self.inner.handle.spawn(async move {
                     let started = Instant::now();
-                    let report = match plan {
-                        McpTestPlan::Refresh { service } => match service.refresh().await {
-                            Ok(report) => report_to_mcp_test(&report, started.elapsed()),
-                            Err(error) => McpTestReport {
-                                ok: false,
-                                server_name: "refresh".to_string(),
-                                elapsed_ms: elapsed_ms(started),
-                                state: inner
-                                    .runtime
-                                    .lock()
-                                    .map(|runtime| runtime.mcp.view.clone())
-                                    .unwrap_or(McpStateView::Disconnected),
-                                message: format!("刷新工具目录失败：{error}"),
-                            },
-                        },
-                        McpTestPlan::Connect {
-                            config,
-                            service,
-                            server_name,
-                        } => {
-                            let result = service.connect(config).await;
-                            let report = match result {
-                                Ok(report) => report_to_mcp_test(&report, started.elapsed()),
-                                Err(error) => McpTestReport {
-                                    ok: false,
-                                    server_name: server_name.clone(),
-                                    elapsed_ms: elapsed_ms(started),
-                                    state: McpStateView::Degraded {
-                                        reason: format!(
-                                            "连接 MCP 服务 '{server_name}' 失败：{error}"
-                                        ),
+                    // Healthy live services refresh in place. If refresh fails
+                    // (notably after a startup connection failure left the
+                    // service without a client), reconnect only this server
+                    // using its saved config, then publish the true state so a
+                    // stale Connected snapshot can never survive.
+                    let report = match service.refresh().await {
+                        Ok(connection_report) => {
+                            let catalog = service.discovered_tools().await;
+                            report_to_mcp_test(
+                                request_id,
+                                &connection_report,
+                                started.elapsed(),
+                                catalog,
+                            )
+                        }
+                        Err(_) => {
+                            let mut agent_config =
+                                AgentMcpServerConfig::http(server_name.clone(), reconnect_endpoint)
+                                    .with_call_timeout(MCP_CONNECT_TIMEOUT);
+                            if let Some(token) = reconnect_token {
+                                agent_config = agent_config.with_bearer_token(token);
+                            }
+                            match service.connect(agent_config).await {
+                                Ok(connection_report) => {
+                                    let catalog = service.discovered_tools().await;
+                                    report_to_mcp_test(
+                                        request_id,
+                                        &connection_report,
+                                        started.elapsed(),
+                                        catalog,
+                                    )
+                                }
+                                Err(error) => {
+                                    let message =
+                                        format!("重连 MCP 服务 '{server_name}' 失败：{error}");
+                                    let state = McpStateView::Degraded {
+                                        reason: message.clone(),
                                         allowed_tools: Vec::new(),
                                         missing_whitelist: Vec::new(),
-                                    },
-                                    message: format!("连接 MCP 服务 '{server_name}' 失败：{error}"),
-                                },
-                            };
-                            service.disconnect().await;
-                            report
+                                    };
+                                    McpTestReport {
+                                        request_id,
+                                        ok: false,
+                                        server_name: server_name.clone(),
+                                        elapsed_ms: elapsed_ms(started),
+                                        state,
+                                        message,
+                                        catalog: Vec::new(),
+                                    }
+                                }
+                            }
                         }
                     };
+                    let next_state = report.state.clone();
+                    let updated = {
+                        let mut runtime = lock(&inner.runtime);
+                        if let Some(entry) = runtime.mcp.servers.get_mut(&key)
+                            && entry.generation == generation
+                            && Arc::ptr_eq(&entry.service, &service)
+                        {
+                            entry.view = next_state;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if updated {
+                        inner.emit_snapshot();
+                    } else {
+                        service.disconnect().await;
+                    }
                     let _ = inner.event_tx.send(BackendEvent::McpTest(report));
                 });
+                return;
             }
         }
+
+        // Isolated temporary connection: never touches config, live runtime or
+        // shared credentials.
+        let mut test_config = AppConfig::default();
+        test_config.mcp_servers.push(McpServerConfig {
+            name: name.clone(),
+            endpoint: Some(endpoint.clone()),
+            command: None,
+            credential_ref: None,
+            allowed_tools: tools,
+            enabled: true,
+        });
+        let policy = build_policy(&test_config);
+        let service = Arc::new(McpService::new(policy).with_call_timeout(MCP_CONNECT_TIMEOUT));
+        let mut agent_config = AgentMcpServerConfig::http(name.clone(), endpoint)
+            .with_call_timeout(MCP_CONNECT_TIMEOUT);
+        if let Some(token) = token {
+            agent_config = agent_config.with_bearer_token(token);
+        }
+        let inner = self.inner.clone();
+        self.inner.handle.spawn(async move {
+            let started = Instant::now();
+            let result = service.connect(agent_config).await;
+            let catalog = service.discovered_tools().await;
+            let report = match result {
+                Ok(connection_report) => {
+                    report_to_mcp_test(request_id, &connection_report, started.elapsed(), catalog)
+                }
+                Err(error) => {
+                    let message = format!("连接 MCP 服务 '{name}' 失败：{error}");
+                    McpTestReport {
+                        request_id,
+                        ok: false,
+                        server_name: name.clone(),
+                        elapsed_ms: elapsed_ms(started),
+                        state: McpStateView::Degraded {
+                            reason: message.clone(),
+                            allowed_tools: Vec::new(),
+                            missing_whitelist: Vec::new(),
+                        },
+                        message,
+                        catalog,
+                    }
+                }
+            };
+            service.disconnect().await;
+            let _ = inner.event_tx.send(BackendEvent::McpTest(report));
+        });
+    }
+
+    /// Legacy single-server test entry point (request id 0).
+    pub fn test_mcp_settings(&self, input: McpSettingsInput) {
+        let target_name = normalize_mcp_server_name(&input.server_name);
+        let config = self.config();
+        let original = mcp_server_index(&config.mcp_servers, &target_name)
+            .map(|index| config.mcp_servers[index].name.clone())
+            .or_else(|| config.mcp_servers.first().map(|server| server.name.clone()));
+        self.test_mcp_server(0, original, input);
+    }
+
+    fn emit_mcp_test_report(&self, report: McpTestReport) {
+        let _ = self.inner.event_tx.send(BackendEvent::McpTest(report));
     }
 
     // ---- hotkey -----------------------------------------------------------
@@ -2924,21 +3339,32 @@ impl Backend {
 }
 
 // ---------------------------------------------------------------------------
-// MCP test planning
+// MCP test planning and shared helpers
 // ---------------------------------------------------------------------------
 
-enum McpTestPlan {
-    Refresh {
-        service: Arc<McpService>,
-    },
-    Connect {
-        config: AgentMcpServerConfig,
-        service: Arc<McpService>,
-        server_name: String,
-    },
+fn mcp_degraded_reason_summary(
+    server_name: &str,
+    reason: &str,
+    missing_whitelist: &[String],
+) -> String {
+    if missing_whitelist.is_empty() {
+        // Empty-whitelist degradations are already compact; keep the original
+        // explanation without listing any tools.
+        reason.to_string()
+    } else {
+        format!(
+            "白名单失效：服务 '{server_name}' 上有 {} 个白名单工具缺失（可能已改名或下线，请重新核对授权）",
+            missing_whitelist.len()
+        )
+    }
 }
 
-fn report_to_mcp_test(report: &metis_agent::ConnectionReport, elapsed: Duration) -> McpTestReport {
+fn report_to_mcp_test(
+    request_id: u64,
+    report: &metis_agent::ConnectionReport,
+    elapsed: Duration,
+    catalog: Vec<(String, String)>,
+) -> McpTestReport {
     let state = match &report.status {
         McpStatus::Connected => McpStateView::Connected {
             tool_count: report.allowed_tools.len(),
@@ -2947,35 +3373,261 @@ fn report_to_mcp_test(report: &metis_agent::ConnectionReport, elapsed: Duration)
             missing_whitelist: report.missing_whitelist.clone(),
         },
         McpStatus::Degraded { reason } => McpStateView::Degraded {
-            reason: reason.clone(),
+            reason: mcp_degraded_reason_summary(
+                &report.server_name,
+                reason,
+                &report.missing_whitelist,
+            ),
             allowed_tools: report.allowed_tools.clone(),
             missing_whitelist: report.missing_whitelist.clone(),
         },
         McpStatus::Disconnected => McpStateView::Disconnected,
     };
-    let ok = report.status.is_connected();
-    let message = if ok {
-        format!(
-            "已连接 {}，可用工具：{}",
+    // Any ConnectionReport status other than Disconnected means the transport
+    // itself is reachable and `catalog` holds the latest full `tools/list`
+    // directory. Settings needs that catalog even when the whitelist is empty
+    // or partially stale, so report transport success and let `state` carry
+    // the degraded/empty-whitelist nuance.
+    let ok = !matches!(report.status, McpStatus::Disconnected);
+    let message = match &report.status {
+        McpStatus::Connected => format!(
+            "已连接 {}，可用工具 {} 个",
             report.server_name,
-            if report.allowed_tools.is_empty() {
-                "无".to_string()
-            } else {
-                report.allowed_tools.join(", ")
-            }
-        )
-    } else if let McpStatus::Degraded { reason } = &report.status {
-        format!("已连接但处于降级状态：{reason}")
-    } else {
-        format!("连接 {} 失败", report.server_name)
+            report.allowed_tools.len()
+        ),
+        McpStatus::Degraded { .. } if report.missing_whitelist.is_empty() => format!(
+            "已连接 {}，尚未授权工具（发现 {} 个）",
+            report.server_name, report.advertised_count
+        ),
+        McpStatus::Degraded { .. } => format!(
+            "已连接 {}，可用工具 {} 个，{} 个白名单工具缺失",
+            report.server_name,
+            report.allowed_tools.len(),
+            report.missing_whitelist.len()
+        ),
+        McpStatus::Disconnected => format!("连接 {} 失败", report.server_name),
     };
     McpTestReport {
+        request_id,
         ok,
         server_name: report.server_name.clone(),
         elapsed_ms: duration_ms(elapsed),
         state,
         message,
+        catalog,
     }
+}
+
+/// Trim a server name; an empty field keeps the legacy `magpie` default.
+fn normalize_mcp_server_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_MCP_SERVER_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Reject names that could collide with builtin tools, the `server__tool`
+/// display separator, credential targets or path-like targets.
+fn validate_mcp_server_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("请填写 MCP 服务器名".to_string());
+    }
+    if name.chars().count() > 64 {
+        return Err("MCP 服务器名过长（最多 64 个字符）".to_string());
+    }
+    if name.eq_ignore_ascii_case("builtin") {
+        return Err("MCP 服务器名不能使用保留名 builtin".to_string());
+    }
+    if name.contains("__") {
+        return Err("MCP 服务器名不能包含双下划线 __".to_string());
+    }
+    if name.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || !name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(
+            "MCP 服务器名只能包含字母、数字、连字符、下划线和点，不能包含空白或特殊字符"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_mcp_config_names(servers: &[McpServerConfig]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for server in servers {
+        let name = server.name.trim();
+        validate_mcp_server_name(name)?;
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(format!("MCP 服务器名重复（不区分大小写）：{name}"));
+        }
+    }
+    Ok(())
+}
+
+fn mcp_server_index(servers: &[McpServerConfig], name: &str) -> Option<usize> {
+    let target = name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    servers
+        .iter()
+        .position(|server| server.name.trim().eq_ignore_ascii_case(target))
+}
+
+fn mcp_credential_ref_in_use(config: &AppConfig, reference: &str) -> bool {
+    config
+        .mcp_servers
+        .iter()
+        .any(|server| server.credential_ref.as_deref() == Some(reference))
+}
+
+fn mcp_credential_ref_in_use_except(
+    config: &AppConfig,
+    reference: &str,
+    skip_index: Option<usize>,
+) -> bool {
+    config
+        .mcp_servers
+        .iter()
+        .enumerate()
+        .any(|(index, server)| {
+            Some(index) != skip_index && server.credential_ref.as_deref() == Some(reference)
+        })
+}
+
+fn is_mcp_credential_target(reference: &str) -> bool {
+    reference.trim().starts_with("metis/mcp/")
+}
+
+/// Pick a credential target for a newly typed token without overwriting a ref
+/// shared with another configured server. The canonical name is preferred;
+/// suffix targets are used only on collision.
+fn allocate_mcp_credential_ref(
+    config: &AppConfig,
+    name: &str,
+    skip_index: Option<usize>,
+) -> String {
+    let base = mcp_credential_ref(name);
+    if !mcp_credential_ref_in_use_except(config, &base, skip_index) {
+        return base;
+    }
+    for suffix in 2u32..=1000 {
+        let candidate = format!("{base}-{suffix}");
+        if !mcp_credential_ref_in_use_except(config, &candidate, skip_index) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", Uuid::new_v4().simple())
+}
+
+fn mcp_server_config_key(server: &McpServerConfig) -> String {
+    server.name.trim().to_ascii_lowercase()
+}
+
+/// Errors for existing config entries that must never be connected or
+/// authorized: case-insensitive duplicate names, reserved/dangerous names and
+/// invalid MCP endpoints. Ordinary non-conflicting servers remain runnable.
+fn mcp_config_issue_map(servers: &[McpServerConfig]) -> HashMap<String, String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for server in servers {
+        *counts.entry(mcp_server_config_key(server)).or_default() += 1;
+    }
+    let mut issues = HashMap::new();
+    for server in servers {
+        let name = server.name.trim();
+        let key = mcp_server_config_key(server);
+        if let Err(message) = validate_mcp_server_name(name) {
+            issues
+                .entry(key)
+                .or_insert_with(|| format!("MCP 服务配置无效，已拒绝执行：{message}"));
+            continue;
+        }
+        if counts.get(&key).copied().unwrap_or(0) > 1 {
+            issues.entry(key).or_insert_with(|| {
+                format!("MCP 服务名冲突（不区分大小写重复）：{name}，已拒绝执行")
+            });
+            continue;
+        }
+        if server.enabled {
+            let endpoint = server
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            if endpoint.is_empty() {
+                continue;
+            }
+            if let Err(message) = validate_mcp_endpoint(endpoint, "MCP Endpoint URL") {
+                issues.entry(key).or_insert(message);
+            }
+        }
+    }
+    issues
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Fingerprint of everything that requires reconnecting a server: exact name,
+/// endpoint, enabled flag, tool list and resolved token. Used only for
+/// change detection so unrelated servers are never restarted.
+fn mcp_server_signature(server: &McpServerConfig, token: Option<&str>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = fnv1a_update(hash, server.name.trim().as_bytes());
+    hash = fnv1a_update(hash, &[0]);
+    hash = fnv1a_update(
+        hash,
+        server
+            .endpoint
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .as_bytes(),
+    );
+    hash = fnv1a_update(hash, &[0, u8::from(server.enabled)]);
+    for tool in &server.allowed_tools {
+        hash = fnv1a_update(hash, tool.trim().as_bytes());
+        hash = fnv1a_update(hash, &[0]);
+    }
+    hash = fnv1a_update(hash, &[0xff]);
+    hash = fnv1a_update(hash, token.unwrap_or_default().as_bytes());
+    hash
+}
+
+fn mcp_tool_name_is_web_search(tool: &str) -> bool {
+    // External tools may arrive already qualified as `server__tool`; only the
+    // tool segment after the last `__` identifies the tool itself.
+    let raw = tool.rsplit("__").next().unwrap_or(tool).trim();
+    let normalized = raw.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        normalized.as_str(),
+        "web_search"
+            | "websearch"
+            | "search_web"
+            | "internet_search"
+            | "google_search"
+            | "bing_search"
+            | "brave_search"
+            | "tavily_search"
+            | "exa_search"
+    ) || normalized.ends_with("_web_search")
+        || normalized.starts_with("web_search_")
+}
+
+fn mcp_state_has_search_tool(view: &McpStateView) -> bool {
+    view.available_tools()
+        .iter()
+        .any(|tool| mcp_tool_name_is_web_search(tool))
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -3132,7 +3784,11 @@ impl BackendInner {
         let config = lock(&self.config).clone();
         let recovery = lock(&self.recovery).clone();
         let model = self.model_view(&config);
-        let mcp = self.mcp_view(&config);
+        let mcp_servers = self.mcp_views(&config);
+        let mcp = mcp_servers
+            .first()
+            .cloned()
+            .unwrap_or_else(default_mcp_view);
         let active_session_id = self.coordinator.active_session_id();
         let (mut sessions, messages, runs) = self.snapshot_history(active_session_id.as_deref());
         self.overlay_queue_lengths(&mut sessions);
@@ -3150,6 +3806,7 @@ impl BackendInner {
             current,
             model,
             mcp,
+            mcp_servers,
             hotkey: HotkeyView {
                 primary: config.hotkey.primary,
                 alternatives: config.hotkey.alternatives,
@@ -3511,36 +4168,71 @@ impl BackendInner {
         }
     }
 
-    fn mcp_view(&self, config: &AppConfig) -> McpView {
-        let server = config.mcp_servers.first();
-        let server_name = server
-            .map(|server| server.name.clone())
-            .unwrap_or_else(|| DEFAULT_MCP_SERVER_NAME.to_string());
-        let enabled = server.map(|server| server.enabled).unwrap_or(true);
-        let endpoint = server
-            .and_then(|server| server.endpoint.clone())
-            .unwrap_or_default();
+    fn mcp_views(&self, config: &AppConfig) -> Vec<McpView> {
+        let runtime = lock(&self.runtime);
+        let issues = mcp_config_issue_map(&config.mcp_servers);
+        config
+            .mcp_servers
+            .iter()
+            .map(|server| {
+                let issue = issues
+                    .get(&mcp_server_config_key(server))
+                    .map(String::as_str);
+                self.mcp_view_for_server(server, &runtime, issue)
+            })
+            .collect()
+    }
+
+    fn mcp_view_for_server(
+        &self,
+        server: &McpServerConfig,
+        runtime: &RuntimeState,
+        issue: Option<&str>,
+    ) -> McpView {
+        let enabled = server.enabled;
+        let status = if !enabled {
+            McpStateView::Disconnected
+        } else if let Some(reason) = issue {
+            McpStateView::Degraded {
+                reason: reason.to_string(),
+                allowed_tools: Vec::new(),
+                missing_whitelist: Vec::new(),
+            }
+        } else {
+            runtime
+                .mcp
+                .servers
+                .get(&mcp_server_config_key(server))
+                .map(|entry| entry.view.clone())
+                .unwrap_or(McpStateView::Disconnected)
+        };
         let has_token = server
-            .and_then(|server| server.credential_ref.as_deref())
+            .credential_ref
+            .as_deref()
             .and_then(|reference| self.credentials.get(reference).ok().flatten())
             .is_some_and(|secret| !secret.trim().is_empty());
-        let allowed_tools = server
-            .map(|server| server.allowed_tools.clone())
-            .unwrap_or_else(|| {
-                DEFAULT_MCP_ALLOWED_TOOLS
-                    .iter()
-                    .map(|tool| (*tool).to_string())
-                    .collect()
-            });
-        let status = lock(&self.runtime).mcp.view.clone();
         McpView {
-            configured: server.is_some(),
+            configured: true,
             enabled,
-            server_name,
-            endpoint,
+            server_name: server.name.clone(),
+            endpoint: server.endpoint.clone().unwrap_or_default(),
             has_token,
-            allowed_tools,
+            allowed_tools: server.allowed_tools.clone(),
             status,
+        }
+    }
+
+    fn restore_mcp_credential(&self, reference: &str, previous: Option<&str>, wrote: bool) {
+        if !wrote {
+            return;
+        }
+        match previous {
+            Some(value) => {
+                let _ = self.credentials.set(reference, value);
+            }
+            None => {
+                let _ = self.credentials.delete(reference);
+            }
         }
     }
 
@@ -3629,42 +4321,119 @@ impl BackendInner {
 
     // ---- MCP runtime ------------------------------------------------------
 
-    fn apply_mcp_runtime(self: &Arc<Self>, config: &AppConfig) {
-        let policy = build_policy(config);
-        let service =
-            Arc::new(McpService::new(policy.clone()).with_call_timeout(MCP_CONNECT_TIMEOUT));
-        let enabled_server = config.mcp_servers.iter().find(|server| {
-            server.enabled
-                && server
-                    .endpoint
-                    .as_deref()
-                    .is_some_and(|endpoint| !endpoint.trim().is_empty())
-        });
-        if let Some(server) = enabled_server {
-            let server_name = server.name.trim().to_string();
-            let endpoint = server.endpoint.clone().unwrap_or_default();
+    /// Reconcile live MCP connections with the saved config. Only servers
+    /// whose connection identity changed are disconnected/reconnected; all
+    /// other servers keep their independent connection untouched.
+    fn reconcile_mcp_runtime(self: &Arc<Self>, config: &AppConfig) {
+        struct DesiredServer {
+            key: String,
+            server: McpServerConfig,
+            endpoint: String,
+            token: Option<String>,
+            signature: u64,
+        }
+        let mut desired: Vec<DesiredServer> = Vec::new();
+        let issues = mcp_config_issue_map(&config.mcp_servers);
+        for server in &config.mcp_servers {
+            if !server.enabled {
+                continue;
+            }
+            let name = server.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let key = mcp_server_config_key(server);
+            if issues.contains_key(&key) {
+                // Existing conflicting/reserved/invalid entries are never
+                // executed or connected; ordinary servers still run.
+                continue;
+            }
+            let Some(endpoint) = server
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|endpoint| !endpoint.is_empty())
+            else {
+                continue;
+            };
             let token = server
                 .credential_ref
                 .as_deref()
                 .and_then(|reference| self.credentials.get(reference).ok().flatten())
-                .filter(|secret| !secret.trim().is_empty());
-            let mut agent_config = AgentMcpServerConfig::http(server_name.clone(), endpoint.trim())
-                .with_call_timeout(MCP_CONNECT_TIMEOUT);
-            if let Some(token) = token {
+                .map(|secret| secret.trim().to_string())
+                .filter(|secret| !secret.is_empty());
+            let signature = mcp_server_signature(server, token.as_deref());
+            desired.push(DesiredServer {
+                key,
+                server: server.clone(),
+                endpoint: endpoint.to_string(),
+                token,
+                signature,
+            });
+        }
+
+        let mut to_disconnect: Vec<Arc<McpService>> = Vec::new();
+        let mut to_start: Vec<(DesiredServer, Arc<McpService>, u64)> = Vec::new();
+        {
+            let mut runtime = lock(&self.runtime);
+            let keep_keys: BTreeSet<String> = desired
+                .iter()
+                .filter(|desired| {
+                    runtime
+                        .mcp
+                        .servers
+                        .get(&desired.key)
+                        .is_some_and(|entry| entry.signature == desired.signature)
+                })
+                .map(|desired| desired.key.clone())
+                .collect();
+            let existing_keys: Vec<String> = runtime.mcp.servers.keys().cloned().collect();
+            for key in existing_keys {
+                if keep_keys.contains(&key) {
+                    continue;
+                }
+                if let Some(old) = runtime.mcp.servers.remove(&key) {
+                    to_disconnect.push(old.service);
+                }
+            }
+            for desired in desired {
+                if runtime.mcp.servers.contains_key(&desired.key) {
+                    continue;
+                }
+                let policy = build_policy_for_server(&desired.server);
+                let service =
+                    Arc::new(McpService::new(policy).with_call_timeout(MCP_CONNECT_TIMEOUT));
+                runtime.mcp_generation = runtime.mcp_generation.saturating_add(1);
+                let generation = runtime.mcp_generation;
+                runtime.mcp.servers.insert(
+                    desired.key.clone(),
+                    McpServerRuntime {
+                        service: Arc::clone(&service),
+                        view: McpStateView::Connecting,
+                        generation,
+                        signature: desired.signature,
+                    },
+                );
+                to_start.push((desired, service, generation));
+            }
+        }
+
+        for service in to_disconnect {
+            self.handle.spawn(async move {
+                service.disconnect().await;
+            });
+        }
+
+        for (desired, service, generation) in to_start {
+            let server_name = desired.server.name.trim().to_string();
+            let mut agent_config =
+                AgentMcpServerConfig::http(server_name.clone(), desired.endpoint)
+                    .with_call_timeout(MCP_CONNECT_TIMEOUT);
+            if let Some(token) = desired.token {
                 agent_config = agent_config.with_bearer_token(token);
             }
-            let generation = {
-                let mut runtime = lock(&self.runtime);
-                runtime.mcp = McpRuntime {
-                    service: service.clone(),
-                    policy,
-                    view: McpStateView::Connecting,
-                    server_name: Some(server_name.clone()),
-                };
-                runtime.mcp_generation = runtime.mcp_generation.saturating_add(1);
-                runtime.mcp_generation
-            };
-            let inner = self.clone();
+            let key = desired.key;
+            let inner = Arc::clone(self);
             self.handle.spawn(async move {
                 let result = service.connect(agent_config).await;
                 let view = match result {
@@ -3676,115 +4445,19 @@ impl BackendInner {
                     },
                 };
                 let mut runtime = lock(&inner.runtime);
-                if runtime.mcp_generation != generation
-                    || !Arc::ptr_eq(&runtime.mcp.service, &service)
-                {
+                let current = runtime.mcp.servers.get(&key).is_some_and(|entry| {
+                    entry.generation == generation && Arc::ptr_eq(&entry.service, &service)
+                });
+                if !current {
                     return;
                 }
-                runtime.mcp.view = view;
+                if let Some(entry) = runtime.mcp.servers.get_mut(&key) {
+                    entry.view = view;
+                }
                 drop(runtime);
                 inner.emit_snapshot();
             });
-        } else {
-            let view = if config.mcp_servers.is_empty() {
-                McpStateView::NotConfigured
-            } else {
-                McpStateView::Disconnected
-            };
-            let mut runtime = lock(&self.runtime);
-            runtime.mcp = McpRuntime {
-                service,
-                policy,
-                view,
-                server_name: None,
-            };
-            runtime.mcp_generation = runtime.mcp_generation.saturating_add(1);
         }
-    }
-
-    fn prepare_mcp_test(
-        &self,
-        input: &McpSettingsInput,
-    ) -> Result<McpTestPlan, Box<McpTestReport>> {
-        let name = if input.server_name.trim().is_empty() {
-            DEFAULT_MCP_SERVER_NAME.to_string()
-        } else {
-            input.server_name.trim().to_string()
-        };
-        let endpoint = match validate_endpoint(&input.endpoint, "MCP Endpoint URL") {
-            Ok(endpoint) => endpoint,
-            Err(message) => {
-                return Err(Box::new(McpTestReport {
-                    ok: false,
-                    server_name: name,
-                    elapsed_ms: 0,
-                    state: McpStateView::NotConfigured,
-                    message,
-                }));
-            }
-        };
-        let tools = parse_tool_list(&input.allowed_tools);
-        let token = if input.clear_token {
-            None
-        } else if !input.bearer_token.trim().is_empty() {
-            Some(input.bearer_token.trim().to_string())
-        } else {
-            let config = lock(&self.config);
-            config
-                .mcp_servers
-                .first()
-                .and_then(|server| server.credential_ref.as_deref())
-                .and_then(|reference| self.credentials.get(reference).ok().flatten())
-                .filter(|secret| !secret.trim().is_empty())
-        };
-
-        // Refresh the live service when the typed values match the saved
-        // configuration and it is already connected.
-        {
-            let config = lock(&self.config).clone();
-            let saved = config.mcp_servers.first();
-            let matches = saved.is_some_and(|server| {
-                server.name.trim() == name
-                    && server.endpoint.as_deref().map(str::trim) == Some(endpoint.as_str())
-                    && server.allowed_tools == tools
-                    && server.enabled == input.enabled
-                    && input.bearer_token.trim().is_empty()
-                    && !input.clear_token
-            });
-            if matches {
-                let runtime = lock(&self.runtime);
-                let connected = matches!(
-                    runtime.mcp.view,
-                    McpStateView::Connected { .. } | McpStateView::Degraded { .. }
-                );
-                if connected && runtime.mcp.server_name.as_deref() == Some(name.as_str()) {
-                    let service = runtime.mcp.service.clone();
-                    return Ok(McpTestPlan::Refresh { service });
-                }
-            }
-        }
-
-        let mut test_config = metis_core::AppConfig::default();
-        test_config.mcp_servers.push(metis_core::McpServerConfig {
-            name: name.clone(),
-            endpoint: Some(endpoint.clone()),
-            command: None,
-            credential_ref: None,
-            allowed_tools: tools,
-            enabled: true,
-        });
-        let policy = build_policy(&test_config);
-        let service = Arc::new(McpService::new(policy).with_call_timeout(MCP_CONNECT_TIMEOUT));
-        let mut agent_config = AgentMcpServerConfig::http(name.clone(), endpoint)
-            .with_call_timeout(MCP_CONNECT_TIMEOUT);
-        if let Some(token) = token {
-            agent_config = agent_config.with_bearer_token(token);
-        }
-        Ok(McpTestPlan::Connect {
-            config: agent_config,
-            service,
-            server_name: name,
-        })
     }
 
     // ---- sessions and runs ------------------------------------------------
@@ -4137,13 +4810,20 @@ impl BackendInner {
         catalog: &SkillCatalog,
         workspace_paths: &AppPaths,
     ) -> Result<Arc<AgentAdapter>, String> {
-        let (mcp_policy, service, mcp_connected) = {
+        let (mcp_policy, mcp_services, mcp_search_connected) = {
             let runtime = lock(&self.runtime);
-            (
-                runtime.mcp.policy.clone(),
-                runtime.mcp.service.clone(),
-                runtime.mcp.view.is_connected(),
-            )
+            let services: Vec<Arc<McpService>> = runtime
+                .mcp
+                .servers
+                .values()
+                .map(|entry| Arc::clone(&entry.service))
+                .collect();
+            let search_connected = runtime
+                .mcp
+                .servers
+                .values()
+                .any(|entry| mcp_state_has_search_tool(&entry.view));
+            (build_policy(config), services, search_connected)
         };
         let active_model = config
             .resolved_active_model()
@@ -4160,7 +4840,7 @@ impl BackendInner {
             workspace_paths,
             catalog,
             self.access_mode(),
-            mcp_connected,
+            mcp_search_connected,
             Some(&active_model),
         ));
         let policy: Arc<dyn ToolPolicy> = Arc::new(
@@ -4191,8 +4871,10 @@ impl BackendInner {
         }
         let mut adapter_config = AdapterConfig::new(provider, policy)
             .with_run_timeout(RUN_TIMEOUT)
-            .with_mcp_service(service)
             .with_approval_handler(Arc::new(DesktopApprovalHandler::new(self, session_id)));
+        for service in mcp_services {
+            adapter_config = adapter_config.with_mcp_service(service);
+        }
         for registration in builtin_tool_registrations_with_secrets(
             workspace_paths,
             Arc::new(RwLock::new(active_secrets)),
@@ -4684,6 +5366,87 @@ fn validate_endpoint(value: &str, label: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn mcp_url_param_is_sensitive(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase().replace('-', "_");
+    if normalized.is_empty() {
+        return false;
+    }
+    const SENSITIVE: &[&str] = &[
+        "token",
+        "secret",
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "credential",
+        "signature",
+        "authorization",
+        "bearer",
+        "auth",
+    ];
+    normalized == "key"
+        || normalized == "sig"
+        || SENSITIVE.iter().any(|part| normalized.contains(part))
+}
+
+/// MCP-specific endpoint validation. Keeps URL userinfo and obvious
+/// credential/token query parameters out of plaintext `config.toml`, and is
+/// intentionally separate from the generic provider endpoint validator.
+fn validate_mcp_endpoint(value: &str, label: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("请填写 {label}"));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(format!("{label} 不能包含空白或控制字符"));
+    }
+    let rest = if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else {
+        return Err(format!("{label} 必须以 http:// 或 https:// 开头"));
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(format!("{label} 缺少主机名"));
+    }
+    if authority.contains('@') {
+        return Err(format!("{label} 不能包含用户名/密码等 URL userinfo 凭据"));
+    }
+    let after_authority = &rest[authority_end..];
+    let without_fragment = after_authority
+        .split_once('#')
+        .map(|(before, _)| before)
+        .unwrap_or(after_authority);
+    if let Some((_, query)) = without_fragment.split_once('?') {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let name = pair.split_once('=').map(|(name, _)| name).unwrap_or(pair);
+            if mcp_url_param_is_sensitive(name) {
+                return Err(format!(
+                    "{label} 不能包含 token、密钥等敏感查询参数，请改用 Bearer Token 字段"
+                ));
+            }
+        }
+    }
+    if let Some((_, fragment)) = after_authority.split_once('#') {
+        for pair in fragment.split('&') {
+            let name = pair.split_once('=').map(|(name, _)| name).unwrap_or(pair);
+            if mcp_url_param_is_sensitive(name) {
+                return Err(format!("{label} 不能包含 token、密钥等敏感片段"));
+            }
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Parse a comma / newline / whitespace separated tool whitelist.
 pub fn parse_tool_list(input: &str) -> Vec<String> {
     let mut tools = Vec::new();
@@ -5026,49 +5789,81 @@ fn derive_title(seed: &str) -> String {
 
 fn build_policy(config: &AppConfig) -> Arc<dyn ToolPolicy> {
     let mut policy = ReadOnlyToolPolicy::empty();
+    let issues = mcp_config_issue_map(&config.mcp_servers);
     for server in config.mcp_servers.iter().filter(|server| server.enabled) {
-        let server_name = server.name.trim();
-        if server_name.is_empty() {
+        if issues.contains_key(&mcp_server_config_key(server)) {
             continue;
         }
-        for tool in &server.allowed_tools {
-            let tool_name = tool.trim();
-            if tool_name.is_empty() {
-                continue;
-            }
-            let lower_server = server_name.to_ascii_lowercase();
-            let lower_tool = tool_name.to_ascii_lowercase();
-            policy = match (lower_server.as_str(), lower_tool.as_str()) {
-                ("magpie", "web_search") => policy.with_tool_schema(
-                    server_name,
-                    tool_name,
-                    serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "minLength": 1},
-                            "max_results": {"type": "integer", "minimum": 1, "maximum": 50}
-                        },
-                        "required": ["query"],
-                        "additionalProperties": true
-                    }),
-                ),
-                ("magpie", "web_fetch") => policy.with_tool_schema(
-                    server_name,
-                    tool_name,
-                    serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "url": {"type": "string", "minLength": 1}
-                        },
-                        "required": ["url"],
-                        "additionalProperties": true
-                    }),
-                ),
-                _ => policy.with_tool(server_name, tool_name),
-            };
-        }
+        policy = apply_server_policy(policy, server);
     }
     Arc::new(policy)
+}
+
+fn build_policy_for_server(server: &McpServerConfig) -> Arc<dyn ToolPolicy> {
+    let policy = apply_server_policy(ReadOnlyToolPolicy::empty(), server);
+    Arc::new(policy)
+}
+
+fn apply_server_policy(
+    mut policy: ReadOnlyToolPolicy,
+    server: &McpServerConfig,
+) -> ReadOnlyToolPolicy {
+    let server_name = server.name.trim();
+    if server_name.is_empty() {
+        return policy;
+    }
+    for tool in &server.allowed_tools {
+        let tool_name = tool.trim();
+        if tool_name.is_empty() {
+            continue;
+        }
+        let lower_server = server_name.to_ascii_lowercase();
+        let lower_tool = tool_name.to_ascii_lowercase();
+        policy = match (lower_server.as_str(), lower_tool.as_str()) {
+            ("magpie", "web_search") => policy.with_tool_schema(
+                server_name,
+                tool_name,
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "minLength": 1},
+                        "max_results": {"type": "integer", "minimum": 1, "maximum": 50}
+                    },
+                    "required": ["query"],
+                    "additionalProperties": true
+                }),
+            ),
+            ("magpie", "web_fetch") => policy.with_tool_schema(
+                server_name,
+                tool_name,
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "minLength": 1}
+                    },
+                    "required": ["url"],
+                    "additionalProperties": true
+                }),
+            ),
+            _ => policy.with_tool(server_name, tool_name),
+        };
+    }
+    policy
+}
+
+fn default_mcp_view() -> McpView {
+    McpView {
+        configured: false,
+        enabled: true,
+        server_name: DEFAULT_MCP_SERVER_NAME.to_string(),
+        endpoint: String::new(),
+        has_token: false,
+        allowed_tools: DEFAULT_MCP_ALLOWED_TOOLS
+            .iter()
+            .map(|tool| (*tool).to_string())
+            .collect(),
+        status: McpStateView::NotConfigured,
+    }
 }
 
 fn view_from_report(report: &metis_agent::ConnectionReport) -> McpStateView {
@@ -5141,6 +5936,59 @@ mod tests {
             vec!["web_search", "web_fetch", "foo"]
         );
         assert!(parse_tool_list("  , ").is_empty());
+    }
+
+    #[test]
+    fn search_hint_only_matches_real_web_search_tool_names() {
+        let view = |tools: &[&str]| McpStateView::Connected {
+            tool_count: tools.len(),
+            allowed_tools: tools.iter().map(|tool| (*tool).to_string()).collect(),
+            advertised_count: tools.len(),
+            missing_whitelist: Vec::new(),
+        };
+        assert!(mcp_state_has_search_tool(&view(&["web_search"])));
+        assert!(mcp_state_has_search_tool(&view(&["websearch"])));
+        assert!(mcp_state_has_search_tool(&view(&["bailian_web_search"])));
+        assert!(mcp_state_has_search_tool(&view(&["web_search_exa"])));
+        assert!(mcp_state_has_search_tool(&view(&[
+            "magpie-web-search__web_search"
+        ])));
+        assert!(!mcp_state_has_search_tool(&view(&["search_notes"])));
+        assert!(!mcp_state_has_search_tool(&view(&["search"])));
+        assert!(!mcp_state_has_search_tool(&view(&[
+            "magpie-web-search__web_fetch"
+        ])));
+        assert!(!mcp_state_has_search_tool(&view(&["web_fetch"])));
+        assert!(!mcp_state_has_search_tool(&view(&[])));
+    }
+
+    #[test]
+    fn mcp_endpoint_validation_rejects_userinfo_and_obvious_tokens() {
+        let label = "MCP Endpoint URL";
+        assert!(validate_mcp_endpoint("http://127.0.0.1:8787/mcp", label).is_ok());
+        assert!(
+            validate_mcp_endpoint("https://example.com/mcp?api-version=1&mode=stream", label)
+                .is_ok()
+        );
+        for rejected in [
+            "https://user:pass@example.com/mcp",
+            "https://user@example.com/mcp",
+            "http://user:p%40ss@127.0.0.1:8787/mcp",
+            "https://example.com/mcp?token=secret",
+            "https://example.com/mcp?access_token=secret",
+            "https://example.com/mcp?api-key=secret",
+            "https://example.com/mcp?key=secret",
+            "https://example.com/mcp?auth_token=secret",
+            "https://example.com/mcp?x=1#access_token=secret",
+            "https://example.com/mcp with space",
+            "ftp://example.com/mcp",
+            "https:///mcp",
+        ] {
+            assert!(
+                validate_mcp_endpoint(rejected, label).is_err(),
+                "expected rejection: {rejected}"
+            );
+        }
     }
 
     #[test]

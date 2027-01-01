@@ -14,7 +14,7 @@
 - **4 原语内核 + 双轨扩展**：
   - 内置工具固定为 4 个通用原语：`read_file`、`write_file`、`edit_file`、`shell`。
   - **知识与流程扩展（Skills）**：基于标准 `SKILL.md` 渐进披露；内置 `find-skills` 与 `create-skill` 两个种子技能（首次启动落盘至 `~/.metis/skills`），`/` 菜单仅展示内置命令与专属技能，同时后台自动兼容 `~/.agents/skills` 公共技能库（支持 `/skills` 原地检索）。
-  - **外部服务扩展（MCP）**：支持 HTTP/SSE 与 stdio MCP 服务，具备工具白名单、凭据隔离与子进程生命周期清理。
+  - **外部服务扩展（MCP）**：桌面端仅支持 Streamable HTTP，可管理多个 MCP 服务、独立凭据引用与工具白名单；发现目录仅用于勾选，保存后只授权白名单内工具。推荐使用 [Magpie](https://usemagpie.ai/docs/zh/mcp-router) 作为可选 Hub 服务，非强制依赖。
 - **文件优先的长期记忆**：`SOUL.md`、`MEMORY.md`、`memory/<topic>.md` 与 `memory/journal/YYYY-MM.md` 全部以人类可直接阅读编辑的纯 Markdown 存储，配合宿主侧防泄密、防误删护栏与行级撤销历史。
 - **原生轻量桌面体验**：G5 **Obsidian（石墨黑曜石）** / **Ceramic（银白陶瓷）** 双主题与矢量图标体系，完整 GFM Markdown 渲染与 CJK 避头尾排版，零 Electron / Node / Python 宿主依赖。
 
@@ -77,6 +77,14 @@ cargo build --release -p metis-desktop --locked
 4. 点击「保存」。如需验证连接，先在详情页点选测试目标，再点击「测试连接」。测试成功后仍需保存更改。
 
 日常切换模型可用输入框右下角的模型菜单、`/model` 或设置首页的「当前模型」。服务商详情中的「测试目标」只用于连接测试。
+
+### 配置 MCP 服务
+
+1. 打开「设置 → MCP」，点击「添加服务器」，填写服务名与 Streamable HTTP Endpoint URL，可选填写 Bearer Token；Token 仅保存在 Windows Credential Manager。推荐使用 [Magpie](https://usemagpie.ai/docs/zh/mcp-router) 作为可选 Hub，也可改用其他名称或添加多个服务。
+2. 点击「测试连接 / 刷新工具」获取工具目录；发现工具不会自动授权。
+3. 按需勾选允许 AI 调用的工具，高权限工具请谨慎确认后再勾选。点击「保存」后仅白名单内工具生效；刷新后可移除已改名或下线的已选项。
+
+桌面端仅支持 Streamable HTTP，不提供 stdio 配置入口。
 
 ## 文档导航
 

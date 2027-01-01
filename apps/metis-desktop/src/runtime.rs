@@ -143,8 +143,24 @@ pub enum UiCommand {
     SaveMcpSettings {
         input: McpSettingsInput,
     },
+    SaveMcpServer {
+        original: Option<String>,
+        input: McpSettingsInput,
+    },
+    DeleteMcpServer {
+        name: String,
+    },
+    SetMcpEnabled {
+        name: String,
+        enabled: bool,
+    },
     ClearMcpToken,
     TestMcpSettings {
+        input: McpSettingsInput,
+    },
+    TestMcpServer {
+        request_id: u64,
+        original: Option<String>,
         input: McpSettingsInput,
     },
     SaveHotkeyConfig {
@@ -1017,12 +1033,41 @@ impl RuntimeBridge {
         self.enqueue(UiCommand::SaveMcpSettings { input })
     }
 
+    pub fn save_mcp_server(
+        &self,
+        original: Option<String>,
+        input: McpSettingsInput,
+    ) -> Result<(), String> {
+        self.enqueue(UiCommand::SaveMcpServer { original, input })
+    }
+
+    pub fn delete_mcp_server(&self, name: String) -> Result<(), String> {
+        self.enqueue(UiCommand::DeleteMcpServer { name })
+    }
+
+    pub fn set_mcp_enabled(&self, name: String, enabled: bool) -> Result<(), String> {
+        self.enqueue(UiCommand::SetMcpEnabled { name, enabled })
+    }
+
     pub fn clear_mcp_token(&self) -> Result<(), String> {
         self.enqueue(UiCommand::ClearMcpToken)
     }
 
     pub fn test_mcp_settings(&self, input: McpSettingsInput) -> Result<(), String> {
         self.enqueue(UiCommand::TestMcpSettings { input })
+    }
+
+    pub fn test_mcp_server(
+        &self,
+        request_id: u64,
+        original: Option<String>,
+        input: McpSettingsInput,
+    ) -> Result<(), String> {
+        self.enqueue(UiCommand::TestMcpServer {
+            request_id,
+            original,
+            input,
+        })
     }
 
     pub fn save_hotkey_config(
@@ -1626,6 +1671,39 @@ async fn handle_command(
                 },
             );
         }
+        UiCommand::SaveMcpServer { original, input } => {
+            let backend = backend.clone();
+            let result = flatten(blocking(move || backend.save_mcp_server(original, input)).await);
+            send_ui(
+                event_tx,
+                UiEvent::Settings {
+                    action: SettingsApply::SaveMcp,
+                    result,
+                },
+            );
+        }
+        UiCommand::DeleteMcpServer { name } => {
+            let backend = backend.clone();
+            let result = flatten(blocking(move || backend.delete_mcp_server(name)).await);
+            send_ui(
+                event_tx,
+                UiEvent::Settings {
+                    action: SettingsApply::SaveMcp,
+                    result,
+                },
+            );
+        }
+        UiCommand::SetMcpEnabled { name, enabled } => {
+            let backend = backend.clone();
+            let result = flatten(blocking(move || backend.set_mcp_enabled(name, enabled)).await);
+            send_ui(
+                event_tx,
+                UiEvent::Settings {
+                    action: SettingsApply::SaveMcp,
+                    result,
+                },
+            );
+        }
         UiCommand::ClearMcpToken => {
             let backend = backend.clone();
             let result = flatten(blocking(move || backend.clear_mcp_token()).await);
@@ -1640,6 +1718,18 @@ async fn handle_command(
         UiCommand::TestMcpSettings { input } => {
             let backend = backend.clone();
             let result = blocking(move || backend.test_mcp_settings(input)).await;
+            if let Err(error) = result {
+                tracing::warn!(%error, "MCP connection test dispatch failed");
+            }
+        }
+        UiCommand::TestMcpServer {
+            request_id,
+            original,
+            input,
+        } => {
+            let backend = backend.clone();
+            let result =
+                blocking(move || backend.test_mcp_server(request_id, original, input)).await;
             if let Err(error) = result {
                 tracing::warn!(%error, "MCP connection test dispatch failed");
             }

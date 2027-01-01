@@ -1585,3 +1585,1365 @@ async fn failed_run_surfaces_step_reason_and_retry_last_recovers() {
                 && message.content.contains("retry-succeeded-answer"))
     );
 }
+
+// ---------------------------------------------------------------------------
+// 15. Multi-server MCP: two real mock servers coexist, dispatch same-name
+//     tools to the owning server, and isolate credentials / search hints.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_multi_servers_coexist_dispatch_same_name_tools_and_isolate_credentials() {
+    let model = MockModelServer::start(vec![
+        MockModelResponse::tool_calls(vec![MockToolCall::new(
+            "call_dual_alpha",
+            "alpha__echo",
+            json!({"value": "from-alpha"}),
+        )]),
+        MockModelResponse::tool_calls(vec![MockToolCall::new(
+            "call_dual_beta",
+            "beta__echo",
+            json!({"value": "from-beta"}),
+        )]),
+        MockModelResponse::text("双服务工具派发完成"),
+    ])
+    .await;
+    let alpha = MockMcpServer::start().await;
+    let beta = MockMcpServer::start().await;
+    alpha.set_catalog(&["echo", "web_search"]);
+    beta.set_catalog(&["echo"]);
+    alpha.set_required_bearer(Some("token-alpha"));
+    beta.set_required_bearer(Some("token-beta"));
+
+    let ctx = open_context();
+    let Context {
+        _dir,
+        paths,
+        creds,
+        backend,
+        rx: _rx,
+    } = ctx;
+    configure_model(&backend, &model.base_url());
+
+    backend
+        .save_mcp_server(
+            None,
+            McpSettingsInput {
+                enabled: true,
+                server_name: "alpha".to_string(),
+                endpoint: alpha.base_url(),
+                bearer_token: "token-alpha".to_string(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("save alpha");
+    backend
+        .save_mcp_server(
+            None,
+            McpSettingsInput {
+                enabled: true,
+                server_name: "beta".to_string(),
+                endpoint: beta.base_url(),
+                bearer_token: "token-beta".to_string(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("save beta");
+
+    let snap = wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.len() == 2
+            && snap
+                .mcp_servers
+                .iter()
+                .all(|view| matches!(view.status, McpStateView::Connected { .. }))
+    })
+    .await;
+    assert_eq!(snap.mcp.server_name, "alpha");
+    assert!(snap.mcp.has_token);
+    assert!(snap.mcp_servers.iter().all(|view| view.has_token));
+    for view in &snap.mcp_servers {
+        assert_eq!(view.allowed_tools, vec!["echo".to_string()]);
+    }
+    assert_eq!(
+        creds
+            .get(&mcp_credential_ref("alpha"))
+            .expect("read alpha credential")
+            .as_deref(),
+        Some("token-alpha")
+    );
+    assert_eq!(
+        creds
+            .get(&mcp_credential_ref("beta"))
+            .expect("read beta credential")
+            .as_deref(),
+        Some("token-beta")
+    );
+    let saved_config = config_file(&paths);
+    assert!(!saved_config.contains("token-alpha"));
+    assert!(!saved_config.contains("token-beta"));
+    assert!(saved_config.contains(&mcp_credential_ref("alpha")));
+    assert!(saved_config.contains(&mcp_credential_ref("beta")));
+
+    backend
+        .submit_message("同时调用两个服务的 echo".to_string())
+        .expect("submit dual mcp run");
+    wait_run_succeeded(&backend, "双服务工具派发完成").await;
+    assert_eq!(model.request_count(), 3);
+
+    let first_tools = model.request_tool_names(0);
+    assert!(first_tools.contains(&"alpha__echo".to_string()));
+    assert!(first_tools.contains(&"beta__echo".to_string()));
+    assert!(
+        !first_tools
+            .iter()
+            .any(|name| name == &"alpha__web_search".to_string()),
+        "unlisted alpha tool must not be advertised: {first_tools:?}"
+    );
+    assert!(
+        !model.request_contains_text(0, "MCP 联网搜索工具已连接"),
+        "echo-only servers must not claim a connected search tool"
+    );
+    assert!(
+        model.request_contains_text(0, "未连接专用 MCP 联网搜索工具"),
+        "search hint should be based on actually authorized search tools"
+    );
+
+    assert_eq!(alpha.calls_count("echo"), 1);
+    assert_eq!(beta.calls_count("echo"), 1);
+    assert_eq!(alpha.calls_count("web_search"), 0);
+    assert_eq!(beta.calls_count("web_search"), 0);
+    assert_eq!(alpha.calls_for("echo")[0].arguments["value"], "from-alpha");
+    assert_eq!(beta.calls_for("echo")[0].arguments["value"], "from-beta");
+    assert_eq!(
+        alpha.calls_for("echo")[0].header("authorization"),
+        Some("Bearer token-alpha")
+    );
+    assert_eq!(
+        beta.calls_for("echo")[0].header("authorization"),
+        Some("Bearer token-beta")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 16. Toggling/deleting one server keeps other connections untouched; backend
+//     restart restores every saved server.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_server_toggle_delete_and_restart_isolate_other_servers() {
+    let model = MockModelServer::start(vec![
+        MockModelResponse::text("disabled-run-answer"),
+        MockModelResponse::text("deleted-run-answer"),
+    ])
+    .await;
+    let alpha = MockMcpServer::start().await;
+    let beta = MockMcpServer::start().await;
+    alpha.set_catalog(&["echo"]);
+    beta.set_catalog(&["echo"]);
+    alpha.set_required_bearer(Some("token-alpha"));
+    beta.set_required_bearer(Some("token-beta"));
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = AppPaths::from_home(dir.path());
+    let creds = Arc::new(MemoryCredentialStore::new());
+    let (tx, _rx) = unbounded_channel();
+    let backend = Backend::open(paths.clone(), creds.clone() as Arc<dyn CredentialStore>, tx)
+        .expect("open backend");
+    configure_model(&backend, &model.base_url());
+
+    backend
+        .save_mcp_server(
+            None,
+            McpSettingsInput {
+                enabled: true,
+                server_name: "alpha".to_string(),
+                endpoint: alpha.base_url(),
+                bearer_token: "token-alpha".to_string(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("save alpha");
+    backend
+        .save_mcp_server(
+            None,
+            McpSettingsInput {
+                enabled: true,
+                server_name: "beta".to_string(),
+                endpoint: beta.base_url(),
+                bearer_token: "token-beta".to_string(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("save beta");
+    wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.len() == 2
+            && snap
+                .mcp_servers
+                .iter()
+                .all(|view| matches!(view.status, McpStateView::Connected { .. }))
+    })
+    .await;
+    let beta_requests_before = beta.request_count();
+
+    backend
+        .set_mcp_enabled("alpha".to_string(), false)
+        .expect("disable alpha");
+    wait_snapshot(&backend, Duration::from_secs(5), |snap| {
+        snap.mcp_servers.len() == 2
+            && snap.mcp_servers.iter().any(|view| {
+                view.server_name == "alpha"
+                    && !view.enabled
+                    && matches!(view.status, McpStateView::Disconnected)
+            })
+            && snap.mcp_servers.iter().any(|view| {
+                view.server_name == "beta" && matches!(view.status, McpStateView::Connected { .. })
+            })
+    })
+    .await;
+    assert_eq!(
+        beta.request_count(),
+        beta_requests_before,
+        "disabling alpha must not reconnect beta"
+    );
+
+    backend
+        .submit_message("禁用 alpha 后继续聊天".to_string())
+        .expect("submit after disable");
+    wait_run_succeeded(&backend, "disabled-run-answer").await;
+    let tools_after_disable = model.request_tool_names(0);
+    assert!(tools_after_disable.contains(&"beta__echo".to_string()));
+    assert!(!tools_after_disable.contains(&"alpha__echo".to_string()));
+    assert_eq!(beta.request_count(), beta_requests_before);
+
+    backend
+        .set_mcp_enabled("alpha".to_string(), true)
+        .expect("re-enable alpha");
+    wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.len() == 2
+            && snap
+                .mcp_servers
+                .iter()
+                .all(|view| matches!(view.status, McpStateView::Connected { .. }))
+    })
+    .await;
+    assert_eq!(
+        beta.request_count(),
+        beta_requests_before,
+        "re-enabling alpha must not reconnect beta"
+    );
+
+    // Restart: a fresh backend on the same config/credentials reconnects all
+    // saved servers independently.
+    drop(backend);
+    let (tx2, _rx2) = unbounded_channel();
+    let backend = Backend::open(
+        paths.clone(),
+        creds.clone() as Arc<dyn CredentialStore>,
+        tx2,
+    )
+    .expect("reopen backend");
+    wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.len() == 2
+            && snap
+                .mcp_servers
+                .iter()
+                .all(|view| matches!(view.status, McpStateView::Connected { .. }))
+    })
+    .await;
+    assert!(beta.request_count() > beta_requests_before);
+    let beta_before_delete = beta.request_count();
+
+    backend
+        .delete_mcp_server("alpha".to_string())
+        .expect("delete alpha");
+    let snap = wait_snapshot(&backend, Duration::from_secs(5), |snap| {
+        snap.mcp_servers.len() == 1
+            && snap.mcp_servers[0].server_name == "beta"
+            && matches!(snap.mcp_servers[0].status, McpStateView::Connected { .. })
+    })
+    .await;
+    assert_eq!(snap.mcp.server_name, "beta");
+    assert_eq!(
+        beta.request_count(),
+        beta_before_delete,
+        "deleting alpha must not reconnect beta"
+    );
+    assert!(
+        creds
+            .get(&mcp_credential_ref("alpha"))
+            .expect("read alpha credential")
+            .is_none()
+    );
+    assert_eq!(
+        creds
+            .get(&mcp_credential_ref("beta"))
+            .expect("read beta credential")
+            .as_deref(),
+        Some("token-beta")
+    );
+    let saved_config = config_file(&paths);
+    assert!(!saved_config.contains("token-beta"));
+    assert!(!saved_config.contains("name = \"alpha\""));
+    assert!(saved_config.contains("name = \"beta\""));
+
+    backend
+        .submit_message("删除 alpha 后继续聊天".to_string())
+        .expect("submit after delete");
+    wait_run_succeeded(&backend, "deleted-run-answer").await;
+    let tools_after_delete = model.request_tool_names(1);
+    assert!(tools_after_delete.contains(&"beta__echo".to_string()));
+    assert!(!tools_after_delete.contains(&"alpha__echo".to_string()));
+}
+
+// ---------------------------------------------------------------------------
+// 17. Credential isolation: reuse only for the same original server and same
+//     endpoint; unsaved test drafts never mutate online config; empty
+//     whitelist still returns discovered tools; duplicate/dangerous names are
+//     rejected without touching config or credentials.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
+    let alpha = MockMcpServer::start().await;
+    let beta = MockMcpServer::start().await;
+    alpha.set_required_bearer(Some("token-alpha"));
+    beta.set_required_bearer(Some("token-beta"));
+
+    let ctx = open_context();
+    let Context {
+        _dir,
+        paths,
+        creds,
+        backend,
+        mut rx,
+    } = ctx;
+
+    backend
+        .save_mcp_server(
+            None,
+            McpSettingsInput {
+                enabled: true,
+                server_name: "alpha".to_string(),
+                endpoint: alpha.base_url(),
+                bearer_token: "token-alpha".to_string(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("save alpha");
+    backend
+        .save_mcp_server(
+            None,
+            McpSettingsInput {
+                enabled: true,
+                server_name: "beta".to_string(),
+                endpoint: beta.base_url(),
+                bearer_token: "token-beta".to_string(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("save beta");
+    wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.len() == 2
+            && snap
+                .mcp_servers
+                .iter()
+                .all(|view| matches!(view.status, McpStateView::Connected { .. }))
+    })
+    .await;
+    let saved_config_before = config_file(&paths);
+
+    // 1. New-server draft pointing at alpha without a typed token must NOT
+    //    reuse alpha's stored credential.
+    backend.test_mcp_server(
+        7,
+        None,
+        McpSettingsInput {
+            enabled: true,
+            server_name: "gamma".to_string(),
+            endpoint: alpha.base_url(),
+            bearer_token: String::new(),
+            clear_token: false,
+            allowed_tools: String::new(),
+        },
+    );
+    let event = wait_event(
+        &mut rx,
+        Duration::from_secs(10),
+        |event| matches!(event, BackendEvent::McpTest(report) if report.request_id == 7),
+    )
+    .await;
+    match event {
+        BackendEvent::McpTest(report) => {
+            assert!(!report.ok, "new draft must not borrow alpha token");
+            assert!(report.catalog.is_empty());
+            assert_eq!(report.server_name, "gamma");
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(
+        config_file(&paths),
+        saved_config_before,
+        "testing an unsaved draft must not mutate config.toml"
+    );
+
+    // 2. Editing alpha draft with same original + same endpoint reuses alpha's
+    //    token; an empty whitelist still discovers the full catalog, but the
+    //    online saved configuration stays untouched.
+    backend.test_mcp_server(
+        8,
+        Some("alpha".to_string()),
+        McpSettingsInput {
+            enabled: true,
+            server_name: "alpha".to_string(),
+            endpoint: alpha.base_url(),
+            bearer_token: String::new(),
+            clear_token: false,
+            allowed_tools: String::new(),
+        },
+    );
+    let event = wait_event(
+        &mut rx,
+        Duration::from_secs(10),
+        |event| matches!(event, BackendEvent::McpTest(report) if report.request_id == 8),
+    )
+    .await;
+    match event {
+        BackendEvent::McpTest(report) => {
+            assert!(
+                report.ok,
+                "empty whitelist on a healthy connection must discover: {}",
+                report.message
+            );
+            let (_, description) = report
+                .catalog
+                .iter()
+                .find(|(tool, _)| tool == "web_search")
+                .expect("catalog must include discovered web_search");
+            assert_eq!(description, "Mock MCP tool web_search");
+            assert!(report.catalog.iter().any(|(tool, _)| tool == "echo"));
+            assert_eq!(report.server_name, "alpha");
+        }
+        _ => unreachable!(),
+    }
+    let snap = backend.snapshot();
+    let alpha_view = snap
+        .mcp_servers
+        .iter()
+        .find(|view| view.server_name == "alpha")
+        .expect("alpha view");
+    assert_eq!(alpha_view.allowed_tools, vec!["echo".to_string()]);
+    assert!(alpha_view.has_token);
+    assert!(matches!(alpha_view.status, McpStateView::Connected { .. }));
+    assert_eq!(snap.mcp_servers.len(), 2);
+    assert_eq!(config_file(&paths), saved_config_before);
+
+    // 3. Same original but a changed endpoint must NOT reuse alpha's token.
+    backend.test_mcp_server(
+        9,
+        Some("alpha".to_string()),
+        McpSettingsInput {
+            enabled: true,
+            server_name: "alpha".to_string(),
+            endpoint: beta.base_url(),
+            bearer_token: String::new(),
+            clear_token: false,
+            allowed_tools: String::new(),
+        },
+    );
+    let event = wait_event(
+        &mut rx,
+        Duration::from_secs(10),
+        |event| matches!(event, BackendEvent::McpTest(report) if report.request_id == 9),
+    )
+    .await;
+    match event {
+        BackendEvent::McpTest(report) => {
+            assert!(!report.ok, "changed endpoint must not reuse alpha token");
+            assert!(report.catalog.is_empty());
+        }
+        _ => unreachable!(),
+    }
+
+    // 4. New draft with a typed token works in isolation and never stores it.
+    backend.test_mcp_server(
+        10,
+        None,
+        McpSettingsInput {
+            enabled: true,
+            server_name: "gamma".to_string(),
+            endpoint: alpha.base_url(),
+            bearer_token: "token-alpha".to_string(),
+            clear_token: false,
+            allowed_tools: String::new(),
+        },
+    );
+    let event = wait_event(
+        &mut rx,
+        Duration::from_secs(10),
+        |event| matches!(event, BackendEvent::McpTest(report) if report.request_id == 10),
+    )
+    .await;
+    match event {
+        BackendEvent::McpTest(report) => {
+            assert!(
+                report.ok,
+                "typed draft token should connect: {}",
+                report.message
+            );
+            assert!(report.catalog.iter().any(|(tool, _)| tool == "echo"));
+        }
+        _ => unreachable!(),
+    }
+    assert!(
+        creds
+            .get(&mcp_credential_ref("gamma"))
+            .expect("read gamma credential")
+            .is_none(),
+        "test drafts must never persist credentials"
+    );
+    assert_eq!(config_file(&paths), saved_config_before);
+
+    // 5. Renaming through save reuses the token for same original + endpoint
+    //    and cleans up the old credential ref.
+    backend
+        .save_mcp_server(
+            Some("alpha".to_string()),
+            McpSettingsInput {
+                enabled: true,
+                server_name: "alpha-renamed".to_string(),
+                endpoint: alpha.base_url(),
+                bearer_token: String::new(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("rename alpha");
+    wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.len() == 2
+            && snap.mcp_servers.iter().any(|view| {
+                view.server_name == "alpha-renamed"
+                    && matches!(view.status, McpStateView::Connected { .. })
+            })
+    })
+    .await;
+    assert!(
+        creds
+            .get(&mcp_credential_ref("alpha"))
+            .expect("read old alpha credential")
+            .is_none(),
+        "old credential ref must not leak after rename"
+    );
+    assert_eq!(
+        creds
+            .get(&mcp_credential_ref("alpha-renamed"))
+            .expect("read renamed credential")
+            .as_deref(),
+        Some("token-alpha")
+    );
+    assert_eq!(
+        creds
+            .get(&mcp_credential_ref("beta"))
+            .expect("read beta credential")
+            .as_deref(),
+        Some("token-beta")
+    );
+
+    // 6. Saving an edit to a changed endpoint drops the old token instead of
+    //    reusing it, and does not disturb beta.
+    backend
+        .save_mcp_server(
+            Some("alpha-renamed".to_string()),
+            McpSettingsInput {
+                enabled: true,
+                server_name: "alpha-renamed".to_string(),
+                endpoint: beta.base_url(),
+                bearer_token: String::new(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("save changed endpoint");
+    let snap = wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.iter().any(|view| {
+            view.server_name == "alpha-renamed"
+                && !view.has_token
+                && matches!(view.status, McpStateView::Degraded { .. })
+        }) && snap.mcp_servers.iter().any(|view| {
+            view.server_name == "beta" && matches!(view.status, McpStateView::Connected { .. })
+        })
+    })
+    .await;
+    let renamed_view = snap
+        .mcp_servers
+        .iter()
+        .find(|view| view.server_name == "alpha-renamed")
+        .expect("renamed view");
+    assert!(!renamed_view.has_token);
+    assert_eq!(renamed_view.endpoint, beta.base_url());
+    assert!(
+        creds
+            .get(&mcp_credential_ref("alpha-renamed"))
+            .expect("read changed credential")
+            .is_none()
+    );
+    assert_eq!(
+        creds
+            .get(&mcp_credential_ref("beta"))
+            .expect("read beta credential")
+            .as_deref(),
+        Some("token-beta")
+    );
+
+    // 7. input.clear_token clears the stored token on save (same endpoint).
+    backend
+        .save_mcp_server(
+            Some("alpha-renamed".to_string()),
+            McpSettingsInput {
+                enabled: true,
+                server_name: "alpha-renamed".to_string(),
+                endpoint: alpha.base_url(),
+                bearer_token: "token-alpha".to_string(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("restore alpha token");
+    wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.iter().any(|view| {
+            view.server_name == "alpha-renamed"
+                && view.has_token
+                && matches!(view.status, McpStateView::Connected { .. })
+        })
+    })
+    .await;
+    backend
+        .save_mcp_server(
+            Some("alpha-renamed".to_string()),
+            McpSettingsInput {
+                enabled: true,
+                server_name: "alpha-renamed".to_string(),
+                endpoint: alpha.base_url(),
+                bearer_token: String::new(),
+                clear_token: true,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("clear alpha token via save");
+    wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers
+            .iter()
+            .any(|view| view.server_name == "alpha-renamed" && !view.has_token)
+    })
+    .await;
+    assert!(
+        creds
+            .get(&mcp_credential_ref("alpha-renamed"))
+            .expect("read cleared credential")
+            .is_none()
+    );
+
+    // 8. Duplicate (case-insensitive) and dangerous names are rejected without
+    //    modifying config or touching another server's credential.
+    let config_before_reject = config_file(&paths);
+    for (name, reason) in [
+        ("beta", "duplicate lowercase"),
+        ("BETA", "duplicate uppercase"),
+        ("bad name", "whitespace"),
+        ("builtin", "reserved builtin"),
+        ("a__b", "double underscore"),
+        ("bad/name", "path separator"),
+        ("../escape", "path traversal"),
+    ] {
+        let result = backend.save_mcp_server(
+            None,
+            McpSettingsInput {
+                enabled: true,
+                server_name: name.to_string(),
+                endpoint: alpha.base_url(),
+                bearer_token: "token-evil".to_string(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        );
+        assert!(result.is_err(), "name {name:?} ({reason}) must be rejected");
+    }
+    let rename_to_existing = backend.save_mcp_server(
+        Some("alpha-renamed".to_string()),
+        McpSettingsInput {
+            enabled: true,
+            server_name: "beta".to_string(),
+            endpoint: alpha.base_url(),
+            bearer_token: "token-evil".to_string(),
+            clear_token: false,
+            allowed_tools: "echo".to_string(),
+        },
+    );
+    assert!(
+        rename_to_existing.is_err(),
+        "renaming onto an existing server name must fail"
+    );
+    assert_eq!(config_file(&paths), config_before_reject);
+    assert_eq!(
+        creds
+            .get(&mcp_credential_ref("beta"))
+            .expect("read beta credential")
+            .as_deref(),
+        Some("token-beta")
+    );
+    let snap = backend.snapshot();
+    assert_eq!(snap.mcp_servers.len(), 2);
+    assert!(
+        snap.mcp_servers
+            .iter()
+            .any(|view| view.server_name == "beta")
+    );
+    assert!(
+        snap.mcp_servers
+            .iter()
+            .any(|view| view.server_name == "alpha-renamed")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 18. Shared credential refs are never deleted while another server still
+//     references them.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_shared_credential_ref_is_kept_until_last_reference_is_deleted() {
+    let alpha = MockMcpServer::start().await;
+    let beta = MockMcpServer::start().await;
+    alpha.set_catalog(&["echo"]);
+    beta.set_catalog(&["echo"]);
+    alpha.set_required_bearer(Some("shared-secret"));
+    beta.set_required_bearer(Some("shared-secret"));
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = AppPaths::from_home(dir.path());
+    std::fs::create_dir_all(paths.home_dir.as_path()).expect("create metis home");
+    let shared_ref = "metis/mcp/shared/token";
+    let config = format!(
+        r#"schema_version = 1
+
+[[mcp_servers]]
+name = "alpha"
+endpoint = "{}"
+credential_ref = "{}"
+allowed_tools = ["echo"]
+enabled = true
+
+[[mcp_servers]]
+name = "beta"
+endpoint = "{}"
+credential_ref = "{}"
+allowed_tools = ["echo"]
+enabled = true
+"#,
+        alpha.base_url(),
+        shared_ref,
+        beta.base_url(),
+        shared_ref
+    );
+    std::fs::write(paths.config_path(), config).expect("write shared-ref config");
+    let creds = Arc::new(MemoryCredentialStore::new());
+    creds
+        .seed(shared_ref, "shared-secret")
+        .expect("seed shared credential");
+    let (tx, _rx) = unbounded_channel();
+    let backend = Backend::open(paths.clone(), creds.clone() as Arc<dyn CredentialStore>, tx)
+        .expect("open backend with shared ref");
+    wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.len() == 2
+            && snap
+                .mcp_servers
+                .iter()
+                .all(|view| matches!(view.status, McpStateView::Connected { .. }))
+    })
+    .await;
+
+    backend
+        .delete_mcp_server("alpha".to_string())
+        .expect("delete alpha");
+    wait_snapshot(&backend, Duration::from_secs(5), |snap| {
+        snap.mcp_servers.len() == 1 && snap.mcp_servers[0].server_name == "beta"
+    })
+    .await;
+    assert_eq!(
+        creds
+            .get(shared_ref)
+            .expect("read shared credential")
+            .as_deref(),
+        Some("shared-secret"),
+        "shared credential ref must survive while beta still references it"
+    );
+
+    backend
+        .delete_mcp_server("beta".to_string())
+        .expect("delete beta");
+    wait_snapshot(&backend, Duration::from_secs(5), |snap| {
+        snap.mcp_servers.is_empty()
+    })
+    .await;
+    assert!(
+        creds
+            .get(shared_ref)
+            .expect("read shared credential")
+            .is_none(),
+        "shared credential ref should be removed once no server references it"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 19. Testing an unchanged saved server must reconnect it after a failed
+//     startup or failed refresh, and refresh failures must replace stale
+//     Connected snapshots.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_saved_server_test_reconnects_after_failed_start_and_clears_stale_state() {
+    let alpha = MockMcpServer::start().await;
+    alpha.set_catalog(&["echo"]);
+    alpha.set_required_bearer(Some("token-alpha"));
+    alpha.set_status_override(Some(500));
+
+    let ctx = open_context();
+    let Context {
+        _dir,
+        paths,
+        creds,
+        backend,
+        mut rx,
+    } = ctx;
+    backend
+        .save_mcp_server(
+            None,
+            McpSettingsInput {
+                enabled: true,
+                server_name: "alpha".to_string(),
+                endpoint: alpha.base_url(),
+                bearer_token: "token-alpha".to_string(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("save alpha");
+    wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.iter().any(|view| {
+            view.server_name == "alpha" && matches!(view.status, McpStateView::Degraded { .. })
+        })
+    })
+    .await;
+    let config_after_save = config_file(&paths);
+
+    // The server becomes available without any config change; testing the
+    // unchanged saved config must reconnect the failed live service.
+    alpha.set_status_override(None);
+    let saved_input = || McpSettingsInput {
+        enabled: true,
+        server_name: "alpha".to_string(),
+        endpoint: alpha.base_url(),
+        bearer_token: String::new(),
+        clear_token: false,
+        allowed_tools: "echo".to_string(),
+    };
+    backend.test_mcp_server(101, Some("alpha".to_string()), saved_input());
+    let event = wait_event(
+        &mut rx,
+        Duration::from_secs(10),
+        |event| matches!(event, BackendEvent::McpTest(report) if report.request_id == 101),
+    )
+    .await;
+    match event {
+        BackendEvent::McpTest(report) => {
+            assert!(
+                report.ok,
+                "reconnect after failed start: {}",
+                report.message
+            );
+            assert!(matches!(report.state, McpStateView::Connected { .. }));
+            assert!(report.catalog.iter().any(|(tool, _)| tool == "echo"));
+        }
+        _ => unreachable!(),
+    }
+    let snap = backend.snapshot();
+    assert!(matches!(
+        snap.mcp_servers[0].status,
+        McpStateView::Connected { .. }
+    ));
+
+    // Once connected, a failed refresh/reconnect must not leave the old
+    // Connected snapshot behind.
+    alpha.set_status_override(Some(500));
+    backend.test_mcp_server(102, Some("alpha".to_string()), saved_input());
+    let event = wait_event(
+        &mut rx,
+        Duration::from_secs(10),
+        |event| matches!(event, BackendEvent::McpTest(report) if report.request_id == 102),
+    )
+    .await;
+    match event {
+        BackendEvent::McpTest(report) => {
+            assert!(!report.ok);
+            assert!(matches!(report.state, McpStateView::Degraded { .. }));
+        }
+        _ => unreachable!(),
+    }
+    let snap = backend.snapshot();
+    assert!(
+        matches!(snap.mcp_servers[0].status, McpStateView::Degraded { .. }),
+        "stale Connected state survived refresh failure: {:?}",
+        snap.mcp_servers[0].status
+    );
+
+    // And a later test can recover again.
+    alpha.set_status_override(None);
+    backend.test_mcp_server(103, Some("alpha".to_string()), saved_input());
+    let event = wait_event(
+        &mut rx,
+        Duration::from_secs(10),
+        |event| matches!(event, BackendEvent::McpTest(report) if report.request_id == 103),
+    )
+    .await;
+    match event {
+        BackendEvent::McpTest(report) => {
+            assert!(
+                report.ok,
+                "recovery after failed refresh: {}",
+                report.message
+            );
+        }
+        _ => unreachable!(),
+    }
+    assert!(matches!(
+        backend.snapshot().mcp_servers[0].status,
+        McpStateView::Connected { .. }
+    ));
+    assert_eq!(config_file(&paths), config_after_save);
+    assert_eq!(
+        creds
+            .get(&mcp_credential_ref("alpha"))
+            .expect("read alpha credential")
+            .as_deref(),
+        Some("token-alpha")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 20. Empty or partially stale whitelists still publish the discovered
+//     catalog to settings; report text uses counts instead of tool lists.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_partial_whitelist_report_returns_catalog_with_counts_only() {
+    let alpha = MockMcpServer::start().await;
+    alpha.set_catalog(&["echo", "web_search", "web_fetch"]);
+
+    let ctx = open_context();
+    let Context {
+        _dir,
+        paths,
+        creds: _,
+        backend,
+        mut rx,
+    } = ctx;
+    let input = || McpSettingsInput {
+        enabled: true,
+        server_name: "alpha".to_string(),
+        endpoint: alpha.base_url(),
+        bearer_token: String::new(),
+        clear_token: false,
+        allowed_tools: "echo, ghost_tool".to_string(),
+    };
+    backend
+        .save_mcp_server(None, input())
+        .expect("save partial whitelist");
+    wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.iter().any(|view| {
+            view.server_name == "alpha" && matches!(view.status, McpStateView::Degraded { .. })
+        })
+    })
+    .await;
+    let saved_config = config_file(&paths);
+
+    backend.test_mcp_server(201, Some("alpha".to_string()), input());
+    let event = wait_event(
+        &mut rx,
+        Duration::from_secs(10),
+        |event| matches!(event, BackendEvent::McpTest(report) if report.request_id == 201),
+    )
+    .await;
+    match event {
+        BackendEvent::McpTest(report) => {
+            assert!(
+                report.ok,
+                "partial whitelist must still give settings the catalog: {}",
+                report.message
+            );
+            assert!(report.catalog.iter().any(|(tool, _)| tool == "echo"));
+            assert!(report.catalog.iter().any(|(tool, _)| tool == "web_search"));
+            assert!(report.catalog.iter().any(|(tool, _)| tool == "web_fetch"));
+            match &report.state {
+                McpStateView::Degraded {
+                    reason,
+                    missing_whitelist,
+                    ..
+                } => {
+                    assert_eq!(missing_whitelist, &vec!["ghost_tool".to_string()]);
+                    assert!(
+                        !reason.contains("ghost_tool"),
+                        "degraded reason should count missing tools: {reason}"
+                    );
+                }
+                other => panic!("expected degraded state, got {other:?}"),
+            }
+            assert!(report.message.contains("1 个白名单工具缺失"));
+            assert!(!report.message.contains("ghost_tool"));
+            assert!(!report.message.contains("web_search"));
+            assert!(!report.message.contains("web_fetch"));
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(config_file(&paths), saved_config);
+    let snap = backend.snapshot();
+    match &snap.mcp_servers[0].status {
+        McpStateView::Degraded { reason, .. } => {
+            assert!(!reason.contains("ghost_tool"));
+        }
+        other => panic!("expected degraded snapshot state, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 21. Unrelated same-named credentials are never probed, overwritten or
+//     deleted when adding/deleting servers without a credential config.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_servers_without_credentials_leave_unrelated_secrets_untouched() {
+    let mock = MockMcpServer::start().await;
+    mock.set_catalog(&["echo"]);
+    let ctx = open_context();
+    let Context {
+        _dir,
+        paths: _,
+        creds,
+        backend,
+        rx: _rx,
+    } = ctx;
+    let orphan_ref = mcp_credential_ref("orphan");
+    let ghost_ref = mcp_credential_ref("ghost");
+    creds
+        .seed(&orphan_ref, "keep-orphan-secret")
+        .expect("seed orphan secret");
+    creds
+        .seed(&ghost_ref, "keep-ghost-secret")
+        .expect("seed ghost secret");
+
+    for (name, reference, secret) in [
+        ("orphan", &orphan_ref, "keep-orphan-secret"),
+        ("ghost", &ghost_ref, "keep-ghost-secret"),
+    ] {
+        backend
+            .save_mcp_server(
+                None,
+                McpSettingsInput {
+                    enabled: true,
+                    server_name: name.to_string(),
+                    endpoint: mock.base_url(),
+                    bearer_token: String::new(),
+                    clear_token: false,
+                    allowed_tools: "echo".to_string(),
+                },
+            )
+            .expect("save credential-less server");
+        wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+            snap.mcp_servers.iter().any(|view| {
+                view.server_name == name
+                    && !view.has_token
+                    && matches!(view.status, McpStateView::Connected { .. })
+            })
+        })
+        .await;
+        assert_eq!(
+            creds
+                .get(reference)
+                .expect("read unrelated secret")
+                .as_deref(),
+            Some(secret),
+            "saving a server without a token must not touch an unrelated credential"
+        );
+        backend
+            .delete_mcp_server(name.to_string())
+            .expect("delete credential-less server");
+        assert_eq!(
+            creds
+                .get(reference)
+                .expect("read unrelated secret")
+                .as_deref(),
+            Some(secret),
+            "deleting a credential-less server must not delete a same-named unrelated credential"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 22. A shared credential ref is never overwritten by editing one server.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_shared_credential_is_not_overwritten_by_one_server_edit() {
+    let alpha = MockMcpServer::start().await;
+    let beta = MockMcpServer::start().await;
+    alpha.set_catalog(&["echo"]);
+    beta.set_catalog(&["echo"]);
+    alpha.set_required_bearer(Some("shared-secret"));
+    beta.set_required_bearer(Some("shared-secret"));
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = AppPaths::from_home(dir.path());
+    std::fs::create_dir_all(paths.home_dir.as_path()).expect("create metis home");
+    let shared_ref = "metis/mcp/shared/token";
+    let config = format!(
+        r#"schema_version = 1
+
+[[mcp_servers]]
+name = "alpha"
+endpoint = "{}"
+credential_ref = "{}"
+allowed_tools = ["echo"]
+enabled = true
+
+[[mcp_servers]]
+name = "beta"
+endpoint = "{}"
+credential_ref = "{}"
+allowed_tools = ["echo"]
+enabled = true
+"#,
+        alpha.base_url(),
+        shared_ref,
+        beta.base_url(),
+        shared_ref
+    );
+    std::fs::write(paths.config_path(), config).expect("write shared-ref config");
+    let creds = Arc::new(MemoryCredentialStore::new());
+    creds
+        .seed(shared_ref, "shared-secret")
+        .expect("seed shared credential");
+    let (tx, _rx) = unbounded_channel();
+    let backend = Backend::open(paths.clone(), creds.clone() as Arc<dyn CredentialStore>, tx)
+        .expect("open backend with shared ref");
+    wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.len() == 2
+            && snap
+                .mcp_servers
+                .iter()
+                .all(|view| matches!(view.status, McpStateView::Connected { .. }))
+    })
+    .await;
+    let beta_requests = beta.request_count();
+
+    // Editing beta with an empty token on the same endpoint keeps its old
+    // shared reference untouched.
+    backend
+        .save_mcp_server(
+            Some("beta".to_string()),
+            McpSettingsInput {
+                enabled: true,
+                server_name: "beta".to_string(),
+                endpoint: beta.base_url(),
+                bearer_token: String::new(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("save beta with empty token");
+    assert_eq!(
+        creds
+            .get(shared_ref)
+            .expect("read shared credential")
+            .as_deref(),
+        Some("shared-secret")
+    );
+    assert!(
+        config_file(&paths).matches(shared_ref).count() >= 2,
+        "beta must keep the shared credential ref"
+    );
+    assert_eq!(beta.request_count(), beta_requests);
+
+    // Typing a new token for alpha must not overwrite the shared secret;
+    // alpha gets its own target and beta keeps working.
+    backend
+        .save_mcp_server(
+            Some("alpha".to_string()),
+            McpSettingsInput {
+                enabled: true,
+                server_name: "alpha".to_string(),
+                endpoint: alpha.base_url(),
+                bearer_token: "new-alpha-token".to_string(),
+                clear_token: false,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("save alpha with new token");
+    assert_eq!(
+        creds
+            .get(shared_ref)
+            .expect("read shared credential")
+            .as_deref(),
+        Some("shared-secret"),
+        "shared credential must never be overwritten"
+    );
+    assert_eq!(
+        creds
+            .get(&mcp_credential_ref("alpha"))
+            .expect("read new alpha credential")
+            .as_deref(),
+        Some("new-alpha-token")
+    );
+    assert_eq!(beta.request_count(), beta_requests);
+    let snap = backend.snapshot();
+    let beta_view = snap
+        .mcp_servers
+        .iter()
+        .find(|view| view.server_name == "beta")
+        .expect("beta view");
+    assert!(matches!(beta_view.status, McpStateView::Connected { .. }));
+    assert!(config_file(&paths).contains(shared_ref));
+
+    // Clearing alpha's newly allocated token removes only alpha's target.
+    backend
+        .save_mcp_server(
+            Some("alpha".to_string()),
+            McpSettingsInput {
+                enabled: true,
+                server_name: "alpha".to_string(),
+                endpoint: alpha.base_url(),
+                bearer_token: String::new(),
+                clear_token: true,
+                allowed_tools: "echo".to_string(),
+            },
+        )
+        .expect("clear alpha token");
+    assert!(
+        creds
+            .get(&mcp_credential_ref("alpha"))
+            .expect("read alpha credential")
+            .is_none()
+    );
+    assert_eq!(
+        creds
+            .get(shared_ref)
+            .expect("read shared credential")
+            .as_deref(),
+        Some("shared-secret")
+    );
+    assert!(matches!(
+        backend
+            .snapshot()
+            .mcp_servers
+            .iter()
+            .find(|view| view.server_name == "beta")
+            .expect("beta view")
+            .status,
+        McpStateView::Connected { .. }
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// 23. Legacy/existing config conflicts (case-insensitive duplicates, reserved
+//     names) are refused execution while ordinary servers keep working.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_existing_config_conflicts_are_refused_while_ordinary_server_runs() {
+    let model = MockModelServer::start(vec![MockModelResponse::text("conflict-safe-answer")]).await;
+    let mock = MockMcpServer::start().await;
+    mock.set_catalog(&["echo"]);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let paths = AppPaths::from_home(dir.path());
+    std::fs::create_dir_all(paths.home_dir.as_path()).expect("create metis home");
+    let config = format!(
+        r#"schema_version = 1
+
+[[mcp_servers]]
+name = "alpha"
+endpoint = "{}"
+allowed_tools = ["echo"]
+enabled = true
+
+[[mcp_servers]]
+name = "ALPHA"
+endpoint = "{}"
+allowed_tools = ["echo"]
+enabled = true
+
+[[mcp_servers]]
+name = "builtin"
+endpoint = "{}"
+allowed_tools = ["echo"]
+enabled = true
+
+[[mcp_servers]]
+name = "good"
+endpoint = "{}"
+allowed_tools = ["echo"]
+enabled = true
+"#,
+        mock.base_url(),
+        mock.base_url(),
+        mock.base_url(),
+        mock.base_url()
+    );
+    std::fs::write(paths.config_path(), config).expect("write conflict config");
+    let creds = Arc::new(MemoryCredentialStore::new());
+    let (tx, _rx) = unbounded_channel();
+    let backend = Backend::open(paths.clone(), creds.clone() as Arc<dyn CredentialStore>, tx)
+        .expect("open backend with conflicting config");
+    configure_model(&backend, &model.base_url());
+    let snap = wait_snapshot(&backend, Duration::from_secs(10), |snap| {
+        snap.mcp_servers.len() == 4
+            && snap.mcp_servers.iter().any(|view| {
+                view.server_name == "good" && matches!(view.status, McpStateView::Connected { .. })
+            })
+    })
+    .await;
+    for conflict in ["alpha", "ALPHA", "builtin"] {
+        let view = snap
+            .mcp_servers
+            .iter()
+            .find(|view| view.server_name == conflict)
+            .expect("conflict view");
+        assert!(
+            !matches!(view.status, McpStateView::Connected { .. }),
+            "conflicting server {conflict} must not connect: {:?}",
+            view.status
+        );
+        match &view.status {
+            McpStateView::Degraded { reason, .. } => {
+                assert!(
+                    reason.contains("拒绝") || reason.contains("无效"),
+                    "conflict reason should explain refusal: {reason}"
+                );
+            }
+            other => panic!("conflicting server {conflict} status: {other:?}"),
+        }
+    }
+
+    backend
+        .submit_message("只有普通服务可用".to_string())
+        .expect("submit after conflict config");
+    wait_run_succeeded(&backend, "conflict-safe-answer").await;
+    let tools = model.request_tool_names(0);
+    assert!(tools.contains(&"good__echo".to_string()));
+    assert!(!tools.contains(&"alpha__echo".to_string()));
+    assert!(!tools.contains(&"builtin__echo".to_string()));
+    assert!(!tools.contains(&"ALPHA__echo".to_string()));
+    assert!(tools.contains(&"builtin__read_file".to_string()));
+}

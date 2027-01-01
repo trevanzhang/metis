@@ -19,7 +19,7 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 | Crate | 核心模块 | 职责边界 |
 | --- | --- | --- |
 | `crates/metis-core` | `contracts`, `paths`, `config`, `command`, `session`, `run`, `queue`, `events`, `store`, `skills`, `memory` | 稳定跨 crate 契约、目录解析与硬保护分类、TOML 配置、SQLite + FTS5 持久化与崩溃恢复、标准 `SKILL.md` 多目录扫描、分层 Markdown 记忆与行级审计撤销。严禁引入 `gpui` 或 `yoagent`。 |
-| `crates/metis-agent` | `adapter`, `provider`, `policy`, `builtin_tools`, `receipt`, `mcp`, `search`, `connection`, `redact`, `secret` | `yoagent 0.28.4` 封装、OpenAI Compatible 流式适配、4 个内置原语工具（复用 `yoagent` 3 文件工具 + 跨平台宿主 `shell`）、`MetisToolPolicy` 双模式门禁、记忆写保护钩子、HTTP/SSE 与 stdio MCP 隔离、敏感信息脱敏。 |
+| `crates/metis-agent` | `adapter`, `provider`, `policy`, `builtin_tools`, `receipt`, `mcp`, `search`, `connection`, `redact`, `secret` | `yoagent 0.28.4` 封装、OpenAI Compatible 流式适配、4 个内置原语工具（复用 `yoagent` 3 文件工具 + 跨平台宿主 `shell`）、`MetisToolPolicy` 双模式门禁、记忆写保护钩子、MCP Streamable HTTP 连接、完整发现目录与工具白名单过滤、既有 stdio 子进程隔离、敏感信息脱敏。 |
 | `apps/metis-desktop` | `backend`, `runtime`, `credentials`, `settings`, `state`, `markdown`, `platform/windows/*`, `ui/*` | Tokio 后台运行时与 `RuntimeBridge`、Windows Credential Manager 凭据存取、单实例唤醒、全局热键、系统托盘、G5 双主题与矢量图标、`pulldown-cmark` 渲染与 CJK 避头尾排版。 |
 
 ## 2. 运行时数据流与并发模型
@@ -85,6 +85,12 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 4. **子进程生命周期治理**：`builtin__shell` 与 stdio MCP 子进程启动前剥离敏感环境变量，并挂载至 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）或 Unix 进程组，确保超时、取消或主进程异常退出时整棵子进程树被回收，不留孤儿进程。
 5. **工具回执防重放**：`ToolReceipt` 按 `tool_call_id` 跟踪 `NotDispatched -> WaitingApproval -> Dispatched -> Completed / Denied / Failed / Unknown`，丢回执或中断时标记为 `Unknown / verifiable = false` 并保留原 ID，防止盲目重放外部副作用。
 
+### 3.4 MCP 多服务隔离与授权模型
+
+- **入口与隔离**：`McpServerConfig` 以 `mcp_servers` 保存多个服务；桌面端仅支持 Streamable HTTP，不提供 stdio 配置入口。服务名不区分大小写查重；每个服务独立持有 `credential_ref`，Token 仅存 Windows Credential Manager，保存失败回滚凭据写入，改名或删除服务时只清理未被其他服务使用的凭据。运行时各启用服务独立维护连接与目录，单个服务切换、刷新失败或断开只清理自身状态；跨域重定向不转发凭据。推荐 [Magpie](https://usemagpie.ai/docs/zh/mcp-router) 作为可选 Hub 服务，非强制依赖。
+- **发现与授权分离**：`McpService::discovered_tools()` 返回最近一次成功发现的全量工具（原始名称与描述），仅经 `McpTestReport.catalog` 供设置展示；模型可见目录仍由 `ToolPolicy` 按该服务 `allowed_tools` 过滤。测试连接/刷新不写配置、不改授权；保存时后端按逗号/分号/空白解析并去重 `allowed_tools`，仅为启用服务构建白名单策略。白名单即模型可调用的 MCP 工具范围，高权限工具应按需勾选并确认风险。
+- **目录选择与防御**：`ui/mcp_tools.rs` 拒绝含空白、分隔符或控制字符的工具名，以及与同批发现中其他工具仅 ASCII 大小写不同或完全重复的名称（与 `ReadOnlyToolPolicy` 的小写匹配一致），保证选中项 `join(", ")` 经后端解析完整往返且不扩权；取消勾选与移除始终允许，过滤后的批量选择只作用于当前可见条目。目录只显示短描述预览，完整名称与描述保留在悬停提示中。
+
 ## 4. 桌面 UI 架构（G5 Shell）
 
 - **双主题 Token（`ui/theme.rs` + `ui/appearance.rs`）**：通过 `ResolvedTheme::{Obsidian, Ceramic}` 驱动全局 `ThemePalette`，支持 `System / Ceramic / Obsidian` 持久化偏好与 `METIS_THEME` 环境变量覆盖。
@@ -94,6 +100,7 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 - **输入框工具栏与工作区菜单（`ui/mod.rs` + `state.rs`）**：左侧控件顺序固定为加号、仅图标访问模式盾牌（受限为 `Shield`、完全访问为琥珀色带感叹号的 `ShieldAlert`，均取 `ThemePalette` 对应色板）、文件夹图标与工作区名称；工作区与模型标签按可用宽度预算截断，`ToolbarFocusState` 管理 `Tab`/`Shift + Tab` 与方向键 roving focus；工作区菜单在输入框上方渲染，展示折行完整路径、选择文件夹、恢复默认（默认时禁用）及不可用时的「重新定位原工作区…」（原根不可用且无活动运行才可用，运行中禁用），支持 `↑`/`↓`/`Enter`/`Space`/`Esc`，不可用时切换为警告色；`Esc` 优先级保持输入法组字 -> 命令菜单 -> 输入框弹出菜单 -> 临时卡片 -> 隐藏窗口。
 
 - **模型设置（`ui/mod.rs`、`ui/model_settings.rs`）**：`MetisView` 在设置打开时单独渲染设置页。`Panel` 管理详情、浮层、待添加模型及请求状态。模型编辑字段与 MCP 表单分别同步，后台快照不会重置模型草稿。测试、拉取和保存通过 `RuntimeBridge` 交给 `Backend`。复用密钥须匹配已有服务商及其端点。测试目标变化后丢弃迟到的旧测试结果，关闭添加浮层后丢弃未完成的拉取结果。
+- **MCP 设置（`ui/mcp_settings.rs`、`ui/mcp_tools.rs`）**：列表通过「添加服务器」新建，详情用「测试连接 / 刷新工具」按 `request_id` 归属测试结果；刷新只更新发现目录，不清空已选草稿。工具目录复用 `FieldId::McpAllowedTools` 搜索，支持仅看已选、分组折叠与当前可见项批量勾选，已选但未发现的工具可移除；目录行只显示短描述预览，完整名称与描述保留在悬停提示中。
 
 ## 5. 架构决策记录（ADR）
 

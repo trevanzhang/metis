@@ -272,6 +272,11 @@ struct ServiceState {
     client: Option<Arc<AsyncMutex<McpClient>>>,
     server_info: Option<ServerInfo>,
     catalog: Vec<CatalogTool>,
+    /// Full `tools/list` directory (raw name + description) exposed only to
+    /// settings for browsing/selection. It is never consulted for model
+    /// advertisement, authorization or dispatch, and is cleared whenever the
+    /// connection is torn down or its catalog refresh fails.
+    discovered_tools: Vec<(String, String)>,
     missing_whitelist: Vec<String>,
     status: McpStatus,
 }
@@ -283,10 +288,26 @@ impl ServiceState {
             client: None,
             server_info: None,
             catalog: Vec::new(),
+            discovered_tools: Vec::new(),
             missing_whitelist: Vec::new(),
             status: McpStatus::Disconnected,
         }
     }
+}
+
+/// Project the raw discovery result into the settings-only directory. Names
+/// and descriptions are preserved verbatim (missing descriptions become empty
+/// strings); nothing here feeds authorization.
+fn discovered_entries(discovered: &[McpToolInfo]) -> Vec<(String, String)> {
+    discovered
+        .iter()
+        .map(|tool| {
+            (
+                tool.name.clone(),
+                tool.description.clone().unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
 /// Manages one active MCP server connection, its discovered/filtered catalog
@@ -349,6 +370,16 @@ impl McpService {
         }
     }
 
+    /// Full set of tools advertised by the connected server (raw name and
+    /// description, including unlisted tools), as discovered by the last
+    /// successful `tools/list` (`yoagent` follows `nextCursor` through every
+    /// page). Exposed strictly for settings browsing; using it never grants
+    /// model authorization. Empty while disconnected or degraded after a
+    /// failed refresh.
+    pub async fn discovered_tools(&self) -> Vec<(String, String)> {
+        self.state.lock().await.discovered_tools.clone()
+    }
+
     pub async fn connect(
         &self,
         config: McpServerConfig,
@@ -366,6 +397,7 @@ impl McpService {
             state.config = None;
             state.server_info = None;
             state.catalog.clear();
+            state.discovered_tools.clear();
             state.missing_whitelist.clear();
             state.status = McpStatus::Disconnected;
             old
@@ -415,6 +447,7 @@ impl McpService {
         match connected {
             Ok((client, info, discovered)) => {
                 let advertised_count = discovered.len();
+                let discovered_tools = discovered_entries(&discovered);
                 let (catalog, missing, status) =
                     filter_catalog(self.policy.as_ref(), &server_name, discovered);
                 let allowed_tools = catalog
@@ -433,6 +466,7 @@ impl McpService {
                 state.client = Some(client);
                 state.server_info = info;
                 state.catalog = catalog;
+                state.discovered_tools = discovered_tools;
                 state.missing_whitelist = missing;
                 state.status = status;
                 Ok(report)
@@ -487,6 +521,7 @@ impl McpService {
         match listed {
             Ok(discovered) => {
                 let advertised_count = discovered.len();
+                let discovered_tools = discovered_entries(&discovered);
                 let (catalog, missing, status) =
                     filter_catalog(self.policy.as_ref(), &server_name, discovered);
                 let allowed_tools = catalog
@@ -502,6 +537,7 @@ impl McpService {
                     generation: self.bump_generation(),
                 };
                 state.catalog = catalog;
+                state.discovered_tools = discovered_tools;
                 state.missing_whitelist = missing;
                 state.status = status;
                 Ok(report)
@@ -509,6 +545,7 @@ impl McpService {
             Err(err) => {
                 let mapped = map_connect_error(err);
                 state.catalog.clear();
+                state.discovered_tools.clear();
                 state.missing_whitelist = self.policy.whitelist_for(&server_name);
                 state.status = McpStatus::Degraded {
                     reason: format!("工具目录刷新失败：{mapped}"),
@@ -528,6 +565,7 @@ impl McpService {
         state.config = None;
         state.server_info = None;
         state.catalog.clear();
+        state.discovered_tools.clear();
         state.missing_whitelist.clear();
         state.status = McpStatus::Disconnected;
         self.bump_generation();
@@ -626,23 +664,38 @@ fn filter_catalog(
     discovered: Vec<McpToolInfo>,
 ) -> (Vec<CatalogTool>, Vec<String>, McpStatus) {
     let advertised_count = discovered.len();
-    let allowed_names: HashSet<String> = discovered
-        .iter()
-        .filter(|tool| policy.is_allowed_for_model(server_name, &tool.name))
-        .map(|tool| tool.name.clone())
-        .collect();
+    // Policy matching lowercases tool names, so a batch with exact duplicates
+    // or ASCII case variants is ambiguous: reject every spelling in that
+    // group instead of exposing one and accidentally widening an existing
+    // whitelist. Count the raw advertised list before filtering.
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for tool in &discovered {
+        *name_counts
+            .entry(tool.name.to_ascii_lowercase())
+            .or_default() += 1;
+    }
+    let mut allowed_keys: HashSet<String> = HashSet::new();
     let catalog: Vec<CatalogTool> = discovered
         .into_iter()
-        .filter(|tool| allowed_names.contains(&tool.name))
-        .map(|tool| CatalogTool {
-            server_name: server_name.to_string(),
-            tool,
+        .filter_map(|tool| {
+            let key = tool.name.to_ascii_lowercase();
+            if name_counts.get(&key) != Some(&1) {
+                return None;
+            }
+            if !policy.is_allowed_for_model(server_name, &tool.name) {
+                return None;
+            }
+            allowed_keys.insert(key);
+            Some(CatalogTool {
+                server_name: server_name.to_string(),
+                tool,
+            })
         })
         .collect();
     let expected = policy.whitelist_for(server_name);
     let mut missing: Vec<String> = expected
         .iter()
-        .filter(|name| !allowed_names.contains(name.as_str()))
+        .filter(|name| !allowed_keys.contains(&name.to_ascii_lowercase()))
         .cloned()
         .collect();
     missing.sort();
@@ -654,9 +707,9 @@ fn filter_catalog(
     } else if !missing.is_empty() {
         McpStatus::Degraded {
             reason: format!(
-                "白名单失效：服务 '{server_name}' 上缺少工具 {}（可能已改名或下线，请重新核对授权）；已跳过 {} 个未授权工具",
+                "白名单失效：服务 '{server_name}' 上缺少工具 {}（可能已改名或下线，请重新核对授权）；已跳过 {} 个未授权或名称冲突工具",
                 missing.join(", "),
-                advertised_count.saturating_sub(allowed_names.len())
+                advertised_count.saturating_sub(allowed_keys.len())
             ),
         }
     } else {
@@ -1264,6 +1317,83 @@ mod tests {
         let reason = status.reason().unwrap();
         assert!(reason.contains("web_fetch"));
         assert!(reason.contains("改名") || reason.contains("下线"));
+    }
+
+    #[test]
+    fn filter_catalog_rejects_duplicate_and_case_conflicting_names_entirely() {
+        let policy = ReadOnlyToolPolicy::empty()
+            .with_tool("magpie", "web_search")
+            .with_tool("magpie", "web_fetch");
+
+        // Both case variants and both exact duplicates are rejected in full,
+        // so an existing lowercase whitelist cannot expose an extra spelling.
+        let (catalog, missing, status) = filter_catalog(
+            &policy,
+            "magpie",
+            vec![
+                tool("web_search"),
+                tool("WEB_SEARCH"),
+                tool("web_fetch"),
+                tool("web_fetch"),
+            ],
+        );
+        assert!(catalog.is_empty());
+        assert_eq!(
+            missing,
+            vec!["web_fetch".to_string(), "web_search".to_string()]
+        );
+        assert!(status.is_degraded());
+        let reason = status.reason().unwrap();
+        assert!(reason.contains("web_fetch"));
+        assert!(reason.contains("web_search"));
+
+        // A non-conflicting unique whitelisted tool still survives.
+        let (catalog, missing, status) = filter_catalog(
+            &policy,
+            "magpie",
+            vec![tool("web_search"), tool("WEB_SEARCH"), tool("web_fetch")],
+        );
+        let names: Vec<String> = catalog.into_iter().map(|entry| entry.tool.name).collect();
+        assert_eq!(names, vec!["web_fetch"]);
+        assert_eq!(missing, vec!["web_search".to_string()]);
+        assert!(status.is_degraded());
+    }
+
+    #[test]
+    fn filter_catalog_matches_case_consistent_whitelist_without_false_missing() {
+        let policy = ReadOnlyToolPolicy::empty()
+            .with_tool("magpie", "Web_Search")
+            .with_tool("magpie", "web_fetch");
+        // whitelist_for returns lowercase keys even when the whitelist/config
+        // spelling used mixed case.
+        assert_eq!(
+            policy.whitelist_for("magpie"),
+            vec!["web_fetch".to_string(), "web_search".to_string()]
+        );
+
+        let (catalog, missing, status) = filter_catalog(
+            &policy,
+            "magpie",
+            vec![tool("Web_Search"), tool("WEB_FETCH")],
+        );
+        let names: Vec<String> = catalog.into_iter().map(|entry| entry.tool.name).collect();
+        assert_eq!(names, vec!["Web_Search", "WEB_FETCH"]);
+        assert!(missing.is_empty());
+        assert_eq!(status, McpStatus::Connected);
+    }
+
+    #[test]
+    fn discovered_entries_preserve_names_and_fill_missing_descriptions() {
+        let mut described = tool("web_search");
+        described.description = Some("Search the web".to_string());
+        let entries = discovered_entries(&[described, tool("hidden_admin")]);
+        assert_eq!(
+            entries,
+            vec![
+                ("web_search".to_string(), "Search the web".to_string()),
+                ("hidden_admin".to_string(), String::new()),
+            ]
+        );
     }
 
     #[test]

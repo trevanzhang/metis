@@ -139,6 +139,103 @@ async fn discovery_filters_unlisted_tools_and_blocking_direct_calls() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovered_tools_lists_full_catalog_for_settings_without_authorizing() {
+    let mcp = MockMcpServer::start().await;
+    let service = McpService::new(default_policy());
+    assert!(service.discovered_tools().await.is_empty());
+
+    service
+        .connect(McpServerConfig::http("magpie", mcp.base_url()))
+        .await
+        .expect("connect");
+    let discovered = service.discovered_tools().await;
+    assert_eq!(discovered.len(), MockMcpServer::DEFAULT_TOOLS.len());
+    for (name, description) in &discovered {
+        assert_eq!(description, &format!("Mock MCP tool {name}"));
+    }
+    let discovered_names: BTreeSet<&str> =
+        discovered.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        discovered_names,
+        MockMcpServer::DEFAULT_TOOLS.iter().copied().collect()
+    );
+
+    // Discovery is settings-only: the unlisted tools it exposes stay absent
+    // from the model snapshot and can never be dispatched.
+    let snapshot = service.snapshot().await;
+    let allowed: Vec<String> = snapshot.allowed_tools.clone();
+    assert!(allowed.contains(&"web_search".to_string()));
+    assert!(allowed.contains(&"web_fetch".to_string()));
+    assert!(!allowed.contains(&"hidden_admin".to_string()));
+    assert!(!allowed.contains(&"bash".to_string()));
+    assert!(!service.is_tool_authorized("magpie", "hidden_admin").await);
+    let denied = service
+        .call_authorized_tool(
+            Some("magpie"),
+            "hidden_admin",
+            json!({}),
+            Duration::from_secs(1),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("unlisted discovered tool must stay unauthorized");
+    assert_eq!(
+        denied,
+        McpServiceError::NotAuthorized {
+            tool: "hidden_admin".to_string()
+        }
+    );
+    assert_eq!(mcp.total_calls(), 0);
+
+    // Refresh replaces the directory, including new names and descriptions.
+    mcp.set_catalog(&["notion__search", "web_search"]);
+    let refreshed = service.refresh().await.expect("refresh");
+    assert_eq!(refreshed.allowed_tools, vec!["web_search".to_string()]);
+    assert_eq!(
+        service.discovered_tools().await,
+        vec![
+            (
+                "notion__search".to_string(),
+                "Mock MCP tool notion__search".to_string()
+            ),
+            (
+                "web_search".to_string(),
+                "Mock MCP tool web_search".to_string()
+            ),
+        ]
+    );
+    assert!(!service.is_tool_authorized("magpie", "notion__search").await);
+
+    // A failed refresh withdraws both authorization and the settings directory.
+    mcp.set_status_override(Some(503));
+    assert!(service.refresh().await.is_err());
+    assert!(service.discovered_tools().await.is_empty());
+    assert!(service.snapshot().await.allowed_tools.is_empty());
+    assert!(!service.is_tool_authorized("magpie", "web_search").await);
+
+    // Recovering the connection restores the directory; disconnect clears it.
+    mcp.set_status_override(None);
+    service.refresh().await.expect("refresh restores");
+    assert!(!service.discovered_tools().await.is_empty());
+    service.disconnect().await;
+    assert!(service.discovered_tools().await.is_empty());
+
+    // Switching to a server that fails auth also leaves no stale directory.
+    service
+        .connect(McpServerConfig::http("magpie", mcp.base_url()))
+        .await
+        .expect("reconnect");
+    let other = MockMcpServer::start().await;
+    other.set_required_bearer(Some("token-required"));
+    let err = service
+        .connect(McpServerConfig::http("magpie", other.base_url()))
+        .await
+        .expect_err("auth failure");
+    assert_eq!(err, McpServiceError::AuthFailed);
+    assert!(service.discovered_tools().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refresh_detects_renamed_or_removed_whitelist_tool_and_revokes_it() {
     let mcp = MockMcpServer::start().await;
     let service = McpService::new(default_policy());
@@ -199,6 +296,75 @@ async fn refresh_detects_renamed_or_removed_whitelist_tool_and_revokes_it() {
     assert_eq!(restored.status, McpStatus::Connected);
     assert!(restored.missing_whitelist.is_empty());
     assert!(service.is_tool_authorized("magpie", "web_fetch").await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_or_case_conflicting_discovery_is_withheld_without_widening_whitelist() {
+    let mcp = MockMcpServer::start().await;
+    mcp.set_catalog(&["Web_Search", "web_fetch"]);
+    let policy: Arc<dyn ToolPolicy> = Arc::new(
+        ReadOnlyToolPolicy::empty()
+            .with_tool("magpie", "Web_Search")
+            .with_tool("magpie", "web_fetch"),
+    );
+    let service = McpService::new(policy);
+
+    // Unambiguous mixed-case discovery matches the lowercase policy key and
+    // must not report the whitelist as missing.
+    let report = service
+        .connect(McpServerConfig::http("magpie", mcp.base_url()))
+        .await
+        .expect("connect");
+    assert_eq!(report.status, McpStatus::Connected);
+    assert_eq!(
+        report.allowed_tools,
+        vec!["Web_Search".to_string(), "web_fetch".to_string()]
+    );
+    assert!(report.missing_whitelist.is_empty());
+    assert!(service.is_tool_authorized("magpie", "Web_Search").await);
+    assert!(service.is_tool_authorized("magpie", "web_fetch").await);
+
+    // A case variant or exact duplicate makes the whole collided group
+    // non-exposable, even though both names would match the policy lookup.
+    mcp.set_catalog(&["Web_Search", "web_search", "web_fetch", "web_fetch"]);
+    let refreshed = service.refresh().await.expect("refresh succeeds");
+    assert_eq!(refreshed.advertised_count, 4);
+    assert!(refreshed.allowed_tools.is_empty());
+    assert_eq!(
+        refreshed.missing_whitelist,
+        vec!["web_fetch".to_string(), "web_search".to_string()]
+    );
+    assert!(refreshed.status.is_degraded());
+    for name in ["Web_Search", "web_search", "web_fetch"] {
+        assert!(!service.is_tool_authorized("magpie", name).await);
+    }
+    let err = service
+        .call_authorized_tool(
+            None,
+            "web_search",
+            json!({"query": "test"}),
+            Duration::from_secs(1),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("conflicting advertised name must not dispatch");
+    assert_eq!(
+        err,
+        McpServiceError::NotAuthorized {
+            tool: "web_search".to_string()
+        }
+    );
+    assert_eq!(mcp.total_calls(), 0);
+
+    // Restoring a single spelling per key recovers without false missing.
+    mcp.set_catalog(&["Web_Search", "web_fetch"]);
+    let restored = service.refresh().await.expect("refresh restores");
+    assert_eq!(restored.status, McpStatus::Connected);
+    assert!(restored.missing_whitelist.is_empty());
+    assert_eq!(
+        restored.allowed_tools,
+        vec!["Web_Search".to_string(), "web_fetch".to_string()]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

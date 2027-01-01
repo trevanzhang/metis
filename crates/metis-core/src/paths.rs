@@ -35,6 +35,37 @@ const MEMORY_HISTORY_FILE_NAME: &str = "memory-history.json";
 const SHARED_AGENTS_DIR_NAME: &str = ".agents";
 const SHARED_SKILLS_DIR_NAME: &str = "skills";
 
+/// A resolved per-session workspace root. `is_default` is true when the
+/// session uses the built-in `~/.metis/workspace` directory (stored as `None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRoot {
+    pub path: PathBuf,
+    pub is_default: bool,
+}
+
+/// Availability snapshot for a session workspace root. A missing custom root
+/// is reported as unavailable and never silently maps back to the default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRootStatus {
+    pub root: PathBuf,
+    pub is_default: bool,
+    pub available: bool,
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum WorkspaceRootError {
+    #[error("工作区路径无效")]
+    Invalid,
+    #[error("工作区不存在：{0}")]
+    NotFound(String),
+    #[error("工作区不是文件夹：{0}")]
+    NotDirectory(String),
+    #[error("不能将受保护的目录设为工作区：{0}")]
+    Protected(String),
+    #[error("无法访问工作区：{0}")]
+    Inaccessible(String),
+}
+
 #[derive(Debug, Error)]
 pub enum PathError {
     #[error("failed to create directory {path}: {source}")]
@@ -254,6 +285,166 @@ impl AppPaths {
         false
     }
 
+    /// Built-in default workspace root (`<home>/workspace`), independent of any
+    /// per-session override applied with [`AppPaths::with_workspace_root`].
+    pub fn default_workspace_root(&self) -> PathBuf {
+        self.home_dir.join(WORKSPACE_DIR_NAME)
+    }
+
+    /// Effective root for a session whose persisted `workspace_root` is
+    /// `stored` (`None` means the built-in default). Pure and lexical; use
+    /// [`AppPaths::workspace_status`] when filesystem availability is needed.
+    pub fn workspace_root(&self, stored: Option<&Path>) -> WorkspaceRoot {
+        let default = self.default_workspace_root();
+        match stored {
+            None => WorkspaceRoot {
+                path: normalize_path(&default),
+                is_default: true,
+            },
+            Some(path) if path_eq_absolute(&normalize_path(path), &normalize_path(&default)) => {
+                WorkspaceRoot {
+                    path: normalize_path(&default),
+                    is_default: true,
+                }
+            }
+            Some(path) => WorkspaceRoot {
+                path: normalize_path(path),
+                is_default: false,
+            },
+        }
+    }
+
+    /// Describe whether the effective root currently exists as a directory.
+    /// Checks the filesystem, so callers must stay off the GPUI main thread.
+    pub fn workspace_status(&self, stored: Option<&Path>) -> WorkspaceRootStatus {
+        let root = self.workspace_root(stored);
+        let available = root.path.is_dir();
+        WorkspaceRootStatus {
+            root: root.path,
+            is_default: root.is_default,
+            available,
+        }
+    }
+
+    /// Clone these paths with `workspace_dir` replaced by the effective root
+    /// for `stored` (`None` keeps the default workspace).
+    pub fn with_workspace_root(&self, stored: Option<&Path>) -> AppPaths {
+        let mut paths = self.clone();
+        paths.workspace_dir = self.workspace_root(stored).path;
+        paths
+    }
+
+    /// Validate a user-selected folder as a session workspace root.
+    ///
+    /// The folder must already exist and be a directory. Canonical paths are
+    /// compared so symlinks cannot smuggle protected locations in:
+    /// - the built-in `~/.metis/workspace` (and subdirectories) resolves as the
+    ///   default root;
+    /// - anything else under `~/.metis`, the runtime data directory, the
+    ///   Metis skills/memory directories, or an optional shared skills root is
+    ///   rejected;
+    /// - filesystem roots and ancestors of any protected directory are
+    ///   rejected so workspace privileges are never widened over config, data
+    ///   or existing workspace files.
+    pub fn validate_workspace_root(
+        &self,
+        requested: &Path,
+        shared_skills_dir: Option<&Path>,
+    ) -> Result<WorkspaceRoot, WorkspaceRootError> {
+        if requested.as_os_str().is_empty() || !requested.is_absolute() {
+            return Err(WorkspaceRootError::Invalid);
+        }
+        let display_request = normalize_path(requested);
+        let candidate = canonicalize_existing_dir(requested).map_err(|kind| match kind {
+            CandidateError::NotFound => {
+                WorkspaceRootError::NotFound(display_request.display().to_string())
+            }
+            CandidateError::NotDirectory => {
+                WorkspaceRootError::NotDirectory(display_request.display().to_string())
+            }
+            CandidateError::Inaccessible => {
+                WorkspaceRootError::Inaccessible(display_request.display().to_string())
+            }
+        })?;
+        let protected = |path: &Path| WorkspaceRootError::Protected(path.display().to_string());
+        if candidate
+            .components()
+            .all(|component| !matches!(component, Component::Normal(_)))
+        {
+            return Err(protected(&candidate));
+        }
+
+        let home = canonicalize_best_effort(&self.home_dir);
+        let data = canonicalize_best_effort(&self.data_dir);
+        let skills = canonicalize_best_effort(&self.skills_dir());
+        let memory = canonicalize_best_effort(&self.memory_dir());
+        let shared = shared_skills_dir.map(canonicalize_best_effort);
+        let default_lexical = normalize_path(&self.default_workspace_root());
+        let default_root = canonicalize_best_effort(&default_lexical);
+        let protected_roots = [&home, &data, &skills, &memory];
+        // The default workspace is only trusted when it is the real
+        // `<home>/workspace` directory or an external directory that is not a
+        // protected location (or an ancestor of one). A symlink that redirects
+        // `~/.metis/workspace` into config/data/skills must not grant workspace
+        // privileges over protected paths.
+        let default_points_into_protected = protected_roots
+            .iter()
+            .any(|root| path_within_absolute(&default_root, root))
+            || shared
+                .as_ref()
+                .is_some_and(|root| path_within_absolute(&default_root, root))
+            || protected_roots
+                .iter()
+                .any(|root| path_within_absolute(root, &default_root))
+            || shared
+                .as_ref()
+                .is_some_and(|root| path_within_absolute(root, &default_root));
+        let default_is_canonical = path_eq_absolute(&default_root, &home.join(WORKSPACE_DIR_NAME));
+        let default_safe = default_is_canonical || !default_points_into_protected;
+        if default_safe && path_within_absolute(&candidate, &default_root) {
+            if path_eq_absolute(&candidate, &default_root) {
+                return Ok(WorkspaceRoot {
+                    path: default_lexical,
+                    is_default: true,
+                });
+            }
+            return Ok(WorkspaceRoot {
+                path: candidate,
+                is_default: false,
+            });
+        }
+
+        if path_within_absolute(&candidate, &home)
+            || path_within_absolute(&candidate, &data)
+            || path_within_absolute(&candidate, &skills)
+            || path_within_absolute(&candidate, &memory)
+            || shared
+                .as_ref()
+                .is_some_and(|root| path_within_absolute(&candidate, root))
+        {
+            return Err(protected(&candidate));
+        }
+        let ancestors = [
+            Some(home),
+            Some(data),
+            Some(default_root),
+            Some(skills),
+            Some(memory),
+            shared,
+        ];
+        if ancestors
+            .iter()
+            .flatten()
+            .any(|root| path_within_absolute(root, &candidate))
+        {
+            return Err(protected(&candidate));
+        }
+        Ok(WorkspaceRoot {
+            path: candidate,
+            is_default: false,
+        })
+    }
+
     /// Create the home, workspace, and data directories when missing.
     pub fn ensure_directories(&self) -> Result<(), PathError> {
         for dir in [&self.home_dir, &self.workspace_dir, &self.data_dir] {
@@ -323,6 +514,72 @@ fn normalize_under(base: &Path, path: &Path) -> PathBuf {
         normalize_absolute(&base.join(path))
     } else {
         normalize_absolute(&normalize_path(base).join(path))
+    }
+}
+
+enum CandidateError {
+    NotFound,
+    NotDirectory,
+    Inaccessible,
+}
+
+fn canonicalize_existing_dir(path: &Path) -> Result<PathBuf, CandidateError> {
+    match std::fs::canonicalize(path) {
+        Ok(real) => match std::fs::metadata(&real) {
+            Ok(metadata) if metadata.is_dir() => Ok(strip_verbatim_prefix(real)),
+            Ok(_) => Err(CandidateError::NotDirectory),
+            Err(_) => Err(CandidateError::Inaccessible),
+        },
+        Err(_) => match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => Err(CandidateError::Inaccessible),
+            Ok(_) => Err(CandidateError::NotDirectory),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(CandidateError::NotFound)
+            }
+            Err(_) => Err(CandidateError::Inaccessible),
+        },
+    }
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.len() >= 2
+            && rest.as_bytes()[..1].iter().all(u8::is_ascii_alphabetic)
+            && rest.as_bytes()[1] == b':'
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return strip_verbatim_prefix(real);
+    }
+    let mut suffix = Vec::new();
+    let mut current = normalize_path(path);
+    loop {
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) if parent != current => {
+                suffix.push(name.to_os_string());
+                current = parent.to_path_buf();
+            }
+            _ => return normalize_path(path),
+        }
+        if let Ok(real) = std::fs::canonicalize(&current) {
+            let mut resolved = strip_verbatim_prefix(real);
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
     }
 }
 
@@ -648,6 +905,171 @@ mod tests {
             AppPaths::resolve_shared_skills_dir_with_env(empty_env),
             None
         );
+    }
+
+    #[cfg(windows)]
+    fn link_dir(source: &Path, link: &Path) -> bool {
+        std::os::windows::fs::symlink_dir(source, link).is_ok()
+    }
+
+    #[cfg(unix)]
+    fn link_dir(source: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(source, link).is_ok()
+    }
+
+    #[test]
+    fn workspace_status_reports_missing_custom_root_without_falling_back() {
+        let root = std::env::temp_dir().join(format!("metis-ws-{}", uuid::Uuid::new_v4()));
+        let outer = std::env::temp_dir().join(format!("metis-ws-ext-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_home(&root);
+        let custom = outer.join("project");
+        std::fs::create_dir_all(&custom).unwrap();
+
+        let default_root = normalize_path(&paths.default_workspace_root());
+        assert_eq!(paths.workspace_root(None).path, default_root);
+        assert!(paths.workspace_root(None).is_default);
+        let status = paths.workspace_status(None);
+        assert_eq!(status.root, default_root);
+        assert!(
+            !status.available,
+            "missing default workspace is unavailable"
+        );
+        std::fs::create_dir_all(&default_root).unwrap();
+        assert!(paths.workspace_status(None).available);
+
+        let custom_status = paths.workspace_status(Some(&custom));
+        assert_eq!(custom_status.root, normalize_path(&custom));
+        assert!(!custom_status.is_default);
+        assert!(custom_status.available);
+
+        std::fs::remove_dir_all(&custom).unwrap();
+        let missing = paths.workspace_status(Some(&custom));
+        assert_eq!(missing.root, normalize_path(&custom));
+        assert!(!missing.is_default);
+        assert!(!missing.available);
+        assert_eq!(
+            paths.with_workspace_root(Some(&custom)).workspace_dir,
+            normalize_path(&custom),
+            "missing custom roots must not silently fall back to the default"
+        );
+
+        let scoped = paths.with_workspace_root(Some(&custom));
+        assert_eq!(scoped.home_dir, paths.home_dir);
+        assert_eq!(scoped.data_dir, paths.data_dir);
+        assert_eq!(
+            paths
+                .with_workspace_root(Some(&paths.default_workspace_root()))
+                .workspace_dir,
+            default_root
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn validate_workspace_root_accepts_safe_folders_and_rejects_protected_paths() {
+        let root = std::env::temp_dir().join(format!("metis-ws-val-{}", uuid::Uuid::new_v4()));
+        let outer = std::env::temp_dir().join(format!("metis-ws-val-ext-{}", uuid::Uuid::new_v4()));
+        let shared = outer.join("shared-skills");
+        let custom = outer.join("project");
+        let default_subdir = root.join("workspace").join("nested");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::create_dir_all(&default_subdir).unwrap();
+        std::fs::create_dir_all(root.join("skills")).unwrap();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(outer.join("not-a-dir.txt"), "file").unwrap();
+        let paths = AppPaths::from_home(&root);
+
+        let safe = paths
+            .validate_workspace_root(&custom, Some(&shared))
+            .expect("external folder is allowed");
+        assert!(!safe.is_default);
+        assert_eq!(safe.path, normalize_path(&custom));
+
+        let default = paths
+            .validate_workspace_root(&paths.default_workspace_root(), Some(&shared))
+            .expect("default workspace is allowed");
+        assert!(default.is_default);
+        assert_eq!(
+            default.path,
+            normalize_path(&paths.default_workspace_root())
+        );
+        assert_eq!(
+            paths
+                .validate_workspace_root(&default_subdir, Some(&shared))
+                .unwrap()
+                .path,
+            normalize_path(&default_subdir)
+        );
+
+        assert!(matches!(
+            paths.validate_workspace_root(Path::new("relative/folder"), None),
+            Err(WorkspaceRootError::Invalid)
+        ));
+        assert!(matches!(
+            paths.validate_workspace_root(&outer.join("missing"), None),
+            Err(WorkspaceRootError::NotFound(_))
+        ));
+        assert!(matches!(
+            paths.validate_workspace_root(&outer.join("not-a-dir.txt"), None),
+            Err(WorkspaceRootError::NotDirectory(_))
+        ));
+        for protected in [
+            root.clone(),
+            root.join("config.toml").parent().unwrap().to_path_buf(),
+            paths.data_dir.clone(),
+            paths.skills_dir(),
+            paths.memory_dir(),
+            shared.clone(),
+            root.join("other"),
+            outer.clone(), // ancestor of the Metis home directory
+        ] {
+            assert!(
+                matches!(
+                    paths.validate_workspace_root(&protected, Some(&shared)),
+                    Err(WorkspaceRootError::Protected(_))
+                ),
+                "expected protected rejection for {}",
+                protected.display()
+            );
+        }
+
+        // Symlinks pointing into protected locations must be rejected.
+        let link = outer.join("sneaky-link");
+        if link_dir(&root, &link) {
+            assert!(matches!(
+                paths.validate_workspace_root(&link, Some(&shared)),
+                Err(WorkspaceRootError::Protected(_))
+            ));
+            let _ = std::fs::remove_dir(&link);
+        }
+        let data_link = outer.join("data-link");
+        if link_dir(&paths.data_dir, &data_link) {
+            assert!(matches!(
+                paths.validate_workspace_root(&data_link, Some(&shared)),
+                Err(WorkspaceRootError::Protected(_))
+            ));
+            let _ = std::fs::remove_dir(&data_link);
+        }
+
+        // A default-workspace symlink redirecting into Metis home must not be
+        // trusted as a safe workspace root.
+        let default_link = root.join("workspace");
+        let _ = std::fs::remove_dir_all(&default_link);
+        if link_dir(&root, &default_link) {
+            assert!(matches!(
+                paths.validate_workspace_root(&default_link, Some(&shared)),
+                Err(WorkspaceRootError::Protected(_))
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outer);
     }
 
     #[test]

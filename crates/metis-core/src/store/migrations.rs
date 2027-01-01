@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use super::StoreError;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 2;
+pub const LATEST_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Migration {
@@ -130,6 +130,12 @@ CREATE INDEX idx_draft_attachments_session
     ON draft_attachments(session_id, position);
 "#;
 
+/// Version 3: per-session workspace root. Existing rows keep `NULL`, which
+/// resolves to the built-in default `~/.metis/workspace`.
+pub const SESSION_WORKSPACE_SCHEMA: &str = r#"
+ALTER TABLE sessions ADD COLUMN workspace_root TEXT;
+"#;
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -140,6 +146,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "image_attachments",
         sql: IMAGE_ATTACHMENTS_SCHEMA,
+    },
+    Migration {
+        version: 3,
+        name: "session_workspace",
+        sql: SESSION_WORKSPACE_SCHEMA,
     },
 ];
 
@@ -213,9 +224,9 @@ mod tests {
     fn applies_initial_schema_and_is_idempotent() {
         let mut conn = Connection::open_in_memory().unwrap();
         assert_eq!(current_version(&conn).unwrap(), 0);
-        assert_eq!(apply_migrations(&mut conn).unwrap(), 2);
-        assert_eq!(current_version(&conn).unwrap(), 2);
-        assert_eq!(apply_migrations(&mut conn).unwrap(), 2);
+        assert_eq!(apply_migrations(&mut conn).unwrap(), 3);
+        assert_eq!(current_version(&conn).unwrap(), 3);
+        assert_eq!(apply_migrations(&mut conn).unwrap(), 3);
         assert_eq!(
             table_names(&conn),
             vec![
@@ -241,7 +252,7 @@ mod tests {
             error,
             StoreError::UnsupportedSchemaVersion {
                 found: 99,
-                latest: 2
+                latest: 3
             }
         ));
     }

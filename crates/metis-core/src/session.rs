@@ -2,6 +2,7 @@
 //! run/queue coordinator.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
@@ -27,6 +28,10 @@ pub struct SessionInfo {
     pub scroll_anchor: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Per-session workspace root. `None` means the built-in default
+    /// (`<home>/workspace`); legacy rows deserialize to `None`.
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
 }
 
 impl SessionInfo {
@@ -41,6 +46,7 @@ impl SessionInfo {
             scroll_anchor: None,
             created_at: now,
             updated_at: now,
+            workspace_root: None,
         }
     }
 }
@@ -376,6 +382,23 @@ impl SessionCoordinator {
         if let Some(session) = inner.sessions.get_mut(session_id) {
             session.title = title.into();
         }
+    }
+
+    /// Update the persisted workspace root metadata of a registered session.
+    /// `None` restores the built-in default workspace.
+    pub fn set_session_workspace(
+        &self,
+        session_id: &str,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<SessionInfo, CoordinatorError> {
+        let mut inner = self.lock();
+        inner.ensure_session(session_id)?;
+        let session = inner
+            .sessions
+            .get_mut(session_id)
+            .expect("session exists after ensure");
+        session.workspace_root = workspace_root;
+        Ok(session.clone())
     }
 
     /// Drop all in-memory sessions, runs, queues and tool records. Used after
@@ -978,6 +1001,30 @@ mod tests {
             SubmitOutcome::RunStarted(run) => run,
             SubmitOutcome::Queued(item) => panic!("expected run start, got queued {item:?}"),
         }
+    }
+
+    #[test]
+    fn set_session_workspace_updates_only_metadata_and_defaults_to_none() {
+        let coordinator = SessionCoordinator::new();
+        let session = coordinator.create_session("workspace");
+        assert_eq!(session.workspace_root, None);
+        let custom = PathBuf::from(r"C:\Users\Example\Projects\demo");
+        let updated = coordinator
+            .set_session_workspace(&session.id, Some(custom.clone()))
+            .unwrap();
+        assert_eq!(updated.workspace_root, Some(custom.clone()));
+        assert_eq!(
+            coordinator.session(&session.id).unwrap().workspace_root,
+            Some(custom)
+        );
+        let restored = coordinator
+            .set_session_workspace(&session.id, None)
+            .unwrap();
+        assert_eq!(restored.workspace_root, None);
+        assert!(matches!(
+            coordinator.set_session_workspace("missing", None),
+            Err(CoordinatorError::SessionNotFound(_))
+        ));
     }
 
     #[test]

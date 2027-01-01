@@ -314,14 +314,18 @@ impl Store {
     pub fn insert_session(&self, session: &SessionInfo) -> Result<(), StoreError> {
         let conn = self.lock_conn();
         conn.execute(
-            "INSERT INTO sessions(id, title, scroll_anchor, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO sessions(id, title, scroll_anchor, created_at, updated_at, workspace_root)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 &session.id,
                 &session.title,
                 session.scroll_anchor.as_deref(),
                 format_ts(session.created_at),
-                format_ts(session.updated_at)
+                format_ts(session.updated_at),
+                session
+                    .workspace_root
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
             ],
         )
         .map_err(|source| db_err("insert session", source))?;
@@ -333,7 +337,7 @@ impl Store {
         let conn = self.lock_conn();
         let raw = conn
             .query_row(
-                "SELECT id, title, scroll_anchor, created_at, updated_at
+                "SELECT id, title, scroll_anchor, created_at, updated_at, workspace_root
                  FROM sessions WHERE id = ?1",
                 [session_id],
                 read_session_raw,
@@ -347,7 +351,7 @@ impl Store {
         let conn = self.lock_conn();
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, scroll_anchor, created_at, updated_at
+                "SELECT id, title, scroll_anchor, created_at, updated_at, workspace_root
                  FROM sessions ORDER BY updated_at DESC, id DESC",
             )
             .map_err(|source| db_err("prepare list sessions", source))?;
@@ -369,6 +373,27 @@ impl Store {
                 params![title, session_id],
             )
             .map_err(|source| db_err("update session title", source))?;
+        if changed == 0 {
+            return Err(StoreError::SessionNotFound(session_id.to_string()));
+        }
+        self.mark_history(session_id, false, false);
+        Ok(())
+    }
+
+    /// Persist the per-session workspace root (`None` restores the default).
+    pub fn update_session_workspace(
+        &self,
+        session_id: &str,
+        workspace_root: Option<&Path>,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_conn();
+        let value = workspace_root.map(|path| path.to_string_lossy().into_owned());
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET workspace_root = ?1 WHERE id = ?2",
+                params![value, session_id],
+            )
+            .map_err(|source| db_err("update session workspace", source))?;
         if changed == 0 {
             return Err(StoreError::SessionNotFound(session_id.to_string()));
         }
@@ -1196,7 +1221,7 @@ impl Store {
             )
         };
         let sql = format!(
-            "SELECT s.id, s.title, s.scroll_anchor, s.created_at, s.updated_at,
+            "SELECT s.id, s.title, s.scroll_anchor, s.created_at, s.updated_at, s.workspace_root,
                         (SELECT m.content FROM messages m
                           WHERE m.session_id = s.id ORDER BY m.seq DESC LIMIT 1),
                         (SELECT r.status FROM runs r
@@ -1212,8 +1237,8 @@ impl Store {
             .query_map(rusqlite::params_from_iter(ids), |row| {
                 Ok((
                     read_session_raw(row)?,
-                    row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })
             .map_err(|source| db_err("query history search", source))?
@@ -1247,7 +1272,7 @@ impl Store {
         let mut stmt = conn
             .prepare(
                 r#"
-                SELECT s.id, s.title, s.scroll_anchor, s.created_at, s.updated_at,
+                SELECT s.id, s.title, s.scroll_anchor, s.created_at, s.updated_at, s.workspace_root,
                        CASE WHEN s.title LIKE ?1 ESCAPE '\' THEN 1 ELSE 0 END,
                        (SELECT COUNT(*) FROM messages m
                          WHERE m.session_id = s.id
@@ -1274,10 +1299,10 @@ impl Store {
             .query_map([&pattern], |row| {
                 Ok((
                     read_session_raw(row)?,
-                    row.get::<_, i64>(5)?,
                     row.get::<_, i64>(6)?,
-                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             })
             .map_err(|source| db_err("query history search", source))?
@@ -1932,6 +1957,7 @@ struct SessionRaw {
     scroll_anchor: Option<String>,
     created_at: String,
     updated_at: String,
+    workspace_root: Option<String>,
 }
 
 fn read_session_raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRaw> {
@@ -1941,6 +1967,7 @@ fn read_session_raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRaw> {
         scroll_anchor: row.get(2)?,
         created_at: row.get(3)?,
         updated_at: row.get(4)?,
+        workspace_root: row.get(5)?,
     })
 }
 
@@ -1951,6 +1978,10 @@ fn parse_session_raw(raw: SessionRaw) -> Result<SessionInfo, StoreError> {
         scroll_anchor: raw.scroll_anchor,
         created_at: parse_ts(&raw.created_at, "sessions", "created_at")?,
         updated_at: parse_ts(&raw.updated_at, "sessions", "updated_at")?,
+        workspace_root: raw
+            .workspace_root
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty()),
     })
 }
 
@@ -3407,7 +3438,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_database_migrates_to_v2_preserving_existing_history() {
+    fn v1_database_migrates_to_v3_preserving_existing_history_and_default_workspace() {
         let dir = TempDir::new();
         let path = dir.path.join("v1.db");
         {
@@ -3435,5 +3466,95 @@ mod tests {
         assert_eq!(draft.content, "旧草稿");
         assert!(draft.attachments.is_empty());
         assert_eq!(draft.next_number, 0);
+        let session = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(
+            session.workspace_root, None,
+            "legacy sessions deserialize to the default workspace (NULL)"
+        );
+        let listed = store.list_sessions().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].workspace_root, None);
+        let hits = store.search_sessions("").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session.workspace_root, None);
+    }
+
+    #[test]
+    fn session_workspace_root_persists_updates_and_survives_reopen() {
+        let dir = TempDir::new();
+        let path = dir.path.join("data").join("metis.db");
+        let custom = dir.path.join("projects").join("alpha");
+        let other = dir.path.join("projects").join("beta");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let session_id;
+        {
+            let store = Store::open(&path).unwrap();
+            let mut session = SessionInfo::new("工作区持久化", ts("2026-01-01T00:00:00Z"));
+            session.workspace_root = Some(custom.clone());
+            session_id = session.id.clone();
+            store.insert_session(&session).unwrap();
+            assert_eq!(
+                store
+                    .get_session(&session_id)
+                    .unwrap()
+                    .unwrap()
+                    .workspace_root,
+                Some(custom.clone())
+            );
+            let listed = store.list_sessions().unwrap();
+            assert_eq!(listed[0].workspace_root, Some(custom.clone()));
+            assert_eq!(
+                store.history_hits(&[]).unwrap()[0].session.workspace_root,
+                Some(custom.clone())
+            );
+            store
+                .append_message(&user_message(
+                    &session_id,
+                    "m-ws",
+                    "工作区搜索词",
+                    ts("2026-01-01T00:01:00Z"),
+                ))
+                .unwrap();
+            let hits = store.search_sessions("工作区搜索词").unwrap();
+            assert_eq!(hits[0].session.workspace_root, Some(custom.clone()));
+
+            store
+                .update_session_workspace(&session_id, Some(&other))
+                .unwrap();
+            assert_eq!(
+                store
+                    .get_session(&session_id)
+                    .unwrap()
+                    .unwrap()
+                    .workspace_root,
+                Some(other.clone())
+            );
+            store.update_session_workspace(&session_id, None).unwrap();
+            assert_eq!(
+                store
+                    .get_session(&session_id)
+                    .unwrap()
+                    .unwrap()
+                    .workspace_root,
+                None
+            );
+            store
+                .update_session_workspace(&session_id, Some(&custom))
+                .unwrap();
+            assert!(matches!(
+                store.update_session_workspace("missing", Some(&custom)),
+                Err(StoreError::SessionNotFound(_))
+            ));
+        }
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .get_session(&session_id)
+                .unwrap()
+                .unwrap()
+                .workspace_root,
+            Some(custom)
+        );
     }
 }

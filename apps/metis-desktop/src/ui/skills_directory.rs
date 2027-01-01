@@ -5,9 +5,6 @@
 //! [`SkillsActionCallback`] so Wave 2 can wire it into `memory_skills.rs`
 //! without changing this layout.
 
-// Wave 2 wires these components into `memory_skills.rs` and `ui/mod.rs`.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use gpui::{AnyElement, App, ClickEvent, SharedString, Window, div, prelude::*, px};
@@ -105,7 +102,9 @@ pub fn effective_skill_enabled(
     toggle_pending: Option<&(String, bool)>,
 ) -> bool {
     match toggle_pending {
-        Some((name, enabled)) if name.eq_ignore_ascii_case(&skill.name) => *enabled,
+        Some((name, enabled)) if name.trim().to_lowercase() == skill.name.trim().to_lowercase() => {
+            *enabled
+        }
         _ => skill.enabled,
     }
 }
@@ -641,15 +640,30 @@ fn render_group_card(
     );
     if expanded {
         card = card.child(divider_line());
-        for (index, skill) in items.iter().enumerate() {
-            card = card.child(render_skill_row(
-                skill,
-                group_slug,
-                index,
-                index > 0,
-                view,
-                on_action,
-            ));
+        if items.is_empty() {
+            let hint = match filter_kind {
+                SkillSourceFilter::MetisHome => {
+                    "该分组暂无 Metis 专属技能。将包含 SKILL.md 的目录放入 ~/.metis/skills 后点击刷新。"
+                }
+                _ => "该分组暂无公共技能。将包含 SKILL.md 的目录放入 ~/.agents/skills 后点击刷新。",
+            };
+            card = card.child(
+                settings_ui::caption(hint)
+                    .px(px(12.))
+                    .py(px(14.))
+                    .text_color(text_muted()),
+            );
+        } else {
+            for (index, skill) in items.iter().enumerate() {
+                card = card.child(render_skill_row(
+                    skill,
+                    group_slug,
+                    index,
+                    index > 0,
+                    view,
+                    on_action,
+                ));
+            }
         }
     }
     card.into_any_element()
@@ -689,7 +703,6 @@ pub fn render_skills_detail(
     search_input: AnyElement,
     on_action: &SkillsActionCallback,
 ) -> AnyElement {
-    let counts = count_skills_by_source(view.skills, view.toggle_pending);
     let dir = build_skill_directory(
         view.skills,
         view.filter_query,
@@ -833,7 +846,9 @@ pub fn render_skills_detail(
         };
         body.push(render_centered_empty_card(None, None, message));
     } else {
-        if show_metis_group {
+        let hide_empty_when_filtering_all =
+            filtering && view.source_filter == SkillSourceFilter::All;
+        if show_metis_group && !(hide_empty_when_filtering_all && dir.metis.is_empty()) {
             body.push(render_group_card(
                 GroupCardSpec {
                     title: "Metis 专属技能",
@@ -847,7 +862,7 @@ pub fn render_skills_detail(
                 on_action,
             ));
         }
-        if show_public_group {
+        if show_public_group && !(hide_empty_when_filtering_all && dir.public.is_empty()) {
             body.push(render_group_card(
                 GroupCardSpec {
                     title: "公共技能库",
@@ -876,8 +891,7 @@ pub fn render_skills_detail(
                 .child(
                     settings_ui::caption(format!(
                         "已启用 {} / {}",
-                        counts.total_enabled(),
-                        counts.total()
+                        dir.enabled_count, dir.total_count
                     ))
                     .flex_none(),
                 )
@@ -1157,12 +1171,18 @@ mod tests {
 
         // Case-insensitive pending match overrides `skill.enabled` and
         // never touches other skills.
-        let pending = ("A".to_string(), false);
+        let pending = ("  a ".to_string(), false);
         let next = count_skills_by_source(&skills, Some(&pending));
         assert_eq!(next.metis_enabled, 0);
         assert_eq!(next.total_enabled(), 1);
         assert!(!effective_skill_enabled(&skills[0], Some(&pending)));
         assert!(effective_skill_enabled(&skills[2], Some(&pending)));
+        let unicode_pending = ("ÉDIT".to_string(), false);
+        let unicode_skill = skill("édit", "", SkillSourceKind::Custom, true);
+        assert!(!effective_skill_enabled(
+            &unicode_skill,
+            Some(&unicode_pending)
+        ));
     }
 
     #[test]

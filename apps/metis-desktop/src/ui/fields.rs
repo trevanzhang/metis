@@ -22,10 +22,12 @@ pub enum FieldId {
     McpAllowedTools,
     TranslateInput,
     MemoryFactInput,
+    MemoryFilter,
+    SkillFilter,
 }
 
 impl FieldId {
-    pub const SETTINGS_FIELDS: [FieldId; 10] = [
+    pub const SETTINGS_FIELDS: [FieldId; 12] = [
         FieldId::ModelProviderName,
         FieldId::ModelBaseUrl,
         FieldId::ModelName,
@@ -36,9 +38,11 @@ impl FieldId {
         FieldId::McpToken,
         FieldId::McpAllowedTools,
         FieldId::MemoryFactInput,
+        FieldId::MemoryFilter,
+        FieldId::SkillFilter,
     ];
 
-    pub const FORM_FIELDS: [FieldId; 12] = [
+    pub const FORM_FIELDS: [FieldId; 14] = [
         FieldId::MessageEdit,
         FieldId::ModelProviderName,
         FieldId::ModelBaseUrl,
@@ -51,6 +55,8 @@ impl FieldId {
         FieldId::McpAllowedTools,
         FieldId::TranslateInput,
         FieldId::MemoryFactInput,
+        FieldId::MemoryFilter,
+        FieldId::SkillFilter,
     ];
 
     pub fn is_masked(self) -> bool {
@@ -89,6 +95,8 @@ impl FieldId {
             FieldId::McpAllowedTools => "搜索工具名称或描述…",
             FieldId::TranslateInput => "输入要翻译的文本（不进入主会话历史）",
             FieldId::MemoryFactInput => "输入一条长期记忆",
+            FieldId::MemoryFilter => "筛选记忆内容或日期…",
+            FieldId::SkillFilter => "搜索技能名称或描述…",
         }
     }
 
@@ -107,6 +115,8 @@ impl FieldId {
             FieldId::McpAllowedTools => "field-mcp-allowed-tools",
             FieldId::TranslateInput => "field-translate-input",
             FieldId::MemoryFactInput => "field-memory-fact-input",
+            FieldId::MemoryFilter => "field-memory-filter",
+            FieldId::SkillFilter => "field-skill-filter",
         }
     }
 }
@@ -193,5 +203,29 @@ mod tests {
         assert!(FieldId::McpToken.is_masked());
         assert!(FieldId::ModelBaseUrl.is_single_line());
         assert!(!FieldId::McpEndpoint.is_masked());
+        for (field, placeholder, id) in [
+            (
+                FieldId::MemoryFilter,
+                "筛选记忆内容或日期…",
+                "field-memory-filter",
+            ),
+            (
+                FieldId::SkillFilter,
+                "搜索技能名称或描述…",
+                "field-skill-filter",
+            ),
+        ] {
+            assert!(field.is_single_line());
+            assert_eq!(field.max_lines(), 1);
+            assert!(!field.is_masked());
+            assert_eq!(field.placeholder(), placeholder);
+            assert_eq!(field.element_id(), id);
+        }
+        assert_eq!(FieldId::SETTINGS_FIELDS.len(), 12);
+        assert_eq!(FieldId::FORM_FIELDS.len(), 14);
+        assert!(FieldId::SETTINGS_FIELDS.contains(&FieldId::MemoryFilter));
+        assert!(FieldId::SETTINGS_FIELDS.contains(&FieldId::SkillFilter));
+        assert!(FieldId::FORM_FIELDS.contains(&FieldId::MemoryFilter));
+        assert!(FieldId::FORM_FIELDS.contains(&FieldId::SkillFilter));
     }
 }

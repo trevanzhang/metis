@@ -2,9 +2,6 @@
 //! topic notes and monthly journals), following the Home -> Detail G5 design
 //! of `model_settings.rs` and `mcp_settings.rs`.
 
-// Wired into `memory_skills.rs` and `ui/mod.rs` in Wave 2.
-#![allow(dead_code)]
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -498,7 +495,7 @@ pub fn render_memory_detail(
                     .id(SharedString::from(format!("memory-page-fact-{index}")))
                     .flex()
                     .flex_row()
-                    .items_center()
+                    .items_start()
                     .gap(px(8.))
                     .w_full()
                     .min_w(px(0.))
@@ -510,6 +507,7 @@ pub fn render_memory_detail(
                     fact_row = fact_row.child(
                         div()
                             .flex_none()
+                            .pt(px(1.))
                             .font_family(MONO_FONT)
                             .text_size(px(12.))
                             .text_color(text_muted())
@@ -532,6 +530,7 @@ pub fn render_memory_detail(
                             on_action,
                             MemoryPageAction::ForgetFact(raw_line),
                         )
+                        .pt(px(1.))
                         .tooltip(tooltip("忘记这条记忆"))
                         .child(render_ui_icon(
                             UiIcon::Close,

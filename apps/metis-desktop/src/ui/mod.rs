@@ -96,7 +96,6 @@ use input::{
     byte_offset_for_mouse, input_text_width, utf8_from_utf16, utf16_from_utf8,
 };
 use markdown_view::{plain_blocks_from_ast, render_parsed_blocks};
-use memory_skills::{ActionCallback, MemorySkillsAction};
 use theme::{
     COMPOSER_BOTTOM_PADDING, COMPOSER_CAPSULE_GAP, COMPOSER_CAPSULE_PADDING_BOTTOM,
     COMPOSER_CAPSULE_PADDING_TOP, COMPOSER_CAPSULE_PADDING_X, COMPOSER_INPUT_MIN_HEIGHT,
@@ -175,7 +174,7 @@ impl SettingsTab {
         match self {
             SettingsTab::General => FieldId::Composer,
             SettingsTab::Model => FieldId::Composer,
-            SettingsTab::MemorySkills => FieldId::MemoryFactInput,
+            SettingsTab::MemorySkills => FieldId::Composer,
             SettingsTab::Mcp => FieldId::McpEndpoint,
         }
     }
@@ -462,6 +461,7 @@ pub struct MetisView {
     settings_info: Option<String>,
     mcp_enabled_input: bool,
     mcp_panel: mcp_settings::Panel,
+    memory_skills_panel: memory_skills::Panel,
     mcp_original: Option<String>,
     mcp_catalog: Vec<(String, String)>,
     mcp_selected: Vec<String>,
@@ -598,6 +598,7 @@ impl MetisView {
             settings_info: None,
             mcp_enabled_input: true,
             mcp_panel: Default::default(),
+            memory_skills_panel: Default::default(),
             mcp_original: None,
             mcp_catalog: Vec::new(),
             mcp_selected: Vec::new(),
@@ -1026,15 +1027,17 @@ impl MetisView {
         self.model_test_result = None;
         self.editing_provider_is_new = false;
         if tab == SettingsTab::Mcp {
+            self.memory_skills_reset_inactive();
             self.open_mcp_home();
         } else {
             self.mcp_reset_inactive();
             self.sync_settings_fields_from_snapshot();
-            self.active_field = tab.active_field();
-        }
-        if tab == SettingsTab::MemorySkills {
-            self.set_field_text(FieldId::MemoryFactInput, "");
-            self.refresh_memory_skills_state();
+            if tab == SettingsTab::MemorySkills {
+                self.open_memory_skills_home();
+            } else {
+                self.memory_skills_reset_inactive();
+                self.active_field = tab.active_field();
+            }
         }
     }
 
@@ -1049,12 +1052,19 @@ impl MetisView {
         }
     }
 
-    fn open_memory_skills_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_memory_skills_direct_page(
+        &mut self,
+        page: memory_skills::Page,
+        source_filter: Option<skills_directory::SkillSourceFilter>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.input.set_content("");
         self.command_dismissed = false;
         self.command_selected = 0;
         self.sync_resume_search();
         self.open_settings_tab(SettingsTab::MemorySkills);
+        self.open_memory_skills_page(page, source_filter);
         window.focus(&self.focus_handle);
         cx.notify();
     }
@@ -2297,8 +2307,12 @@ impl MetisView {
                     self.settings_error = Some(error);
                 }
             },
-            UiEvent::SkillToggle { result, .. } => {
-                self.apply_memory_action_result(result, cx);
+            UiEvent::SkillToggle {
+                name,
+                enabled,
+                result,
+            } => {
+                self.handle_skill_toggle_result(name, enabled, result, cx);
             }
             UiEvent::TranslationStart {
                 request_id: _,
@@ -2433,7 +2447,11 @@ impl MetisView {
                     && self.settings_tab == SettingsTab::Mcp
                     && self.mcp_panel.accepts(field)
             }
-            FieldId::MemoryFactInput => self.temporary_card == Some(TemporaryCard::Settings),
+            FieldId::MemoryFactInput | FieldId::MemoryFilter | FieldId::SkillFilter => {
+                self.temporary_card == Some(TemporaryCard::Settings)
+                    && self.settings_tab == SettingsTab::MemorySkills
+                    && self.memory_skills_panel.accepts(field)
+            }
             FieldId::TranslateInput => false,
         }
     }
@@ -3613,7 +3631,12 @@ impl MetisView {
                     window.focus(&self.focus_handle);
                 }
                 "/memory" => {
-                    self.open_memory_skills_tab(window, cx);
+                    self.open_memory_skills_direct_page(
+                        memory_skills::Page::Memory,
+                        None,
+                        window,
+                        cx,
+                    );
                 }
                 _ => {}
             },
@@ -3644,7 +3667,12 @@ impl MetisView {
                 window.focus(&self.focus_handle);
             }
             SlashMenuEntry::OpenSkillsSettings => {
-                self.open_memory_skills_tab(window, cx);
+                self.open_memory_skills_direct_page(
+                    memory_skills::Page::Skills,
+                    Some(skills_directory::SkillSourceFilter::All),
+                    window,
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -3760,10 +3788,17 @@ impl MetisView {
         if text.is_empty() && !has_attachments {
             return;
         }
-        if !has_attachments
-            && (text.eq_ignore_ascii_case("/memory") || text.eq_ignore_ascii_case("/skills"))
-        {
-            self.open_memory_skills_tab(window, cx);
+        if !has_attachments && text.eq_ignore_ascii_case("/memory") {
+            self.open_memory_skills_direct_page(memory_skills::Page::Memory, None, window, cx);
+            return;
+        }
+        if !has_attachments && text.eq_ignore_ascii_case("/skills") {
+            self.open_memory_skills_direct_page(
+                memory_skills::Page::Skills,
+                Some(skills_directory::SkillSourceFilter::All),
+                window,
+                cx,
+            );
             return;
         }
         if !has_attachments && is_model_command_input(&text) {
@@ -4998,14 +5033,14 @@ impl MetisView {
     }
 
     fn settings_back_any(&mut self, exit: bool) {
-        if self.settings_tab == SettingsTab::Mcp {
-            self.mcp_settings_back(if exit {
+        match self.settings_tab {
+            SettingsTab::Mcp => self.mcp_settings_back(if exit {
                 mcp_settings::LeaveTo::Exit
             } else {
                 mcp_settings::LeaveTo::Home
-            });
-        } else {
-            self.settings_back(exit);
+            }),
+            SettingsTab::MemorySkills => self.memory_skills_back(exit),
+            _ => self.settings_back(exit),
         }
     }
 
@@ -5016,6 +5051,7 @@ impl MetisView {
         self.settings_error = None;
         self.settings_info = None;
         self.mcp_reset_inactive();
+        self.memory_skills_reset_inactive();
         if !self.demo_mode {
             self.active_field = FieldId::Composer;
         }
@@ -5379,7 +5415,11 @@ impl MetisView {
                     return;
                 }
                 if field == FieldId::MemoryFactInput {
-                    self.submit_memory_fact(window, cx);
+                    if self.memory_skills_panel.page == memory_skills::Page::Memory
+                        && self.memory_skills_panel.popup == memory_skills::Popup::None
+                    {
+                        self.submit_memory_fact(window, cx);
+                    }
                     return;
                 }
                 if matches!(field, FieldId::ModelName | FieldId::ModelRemoteFilter) {
@@ -9043,6 +9083,11 @@ impl MetisView {
                     if this.settings_tab == SettingsTab::Mcp {
                         if tab != SettingsTab::Mcp {
                             this.mcp_try_switch_tab(tab);
+                            if tab == SettingsTab::MemorySkills
+                                && this.settings_tab == SettingsTab::MemorySkills
+                            {
+                                this.open_memory_skills_home();
+                            }
                         } else {
                             this.settings_error = None;
                             this.settings_info = None;
@@ -9055,6 +9100,11 @@ impl MetisView {
                     this.hotkey_capture = false;
                     this.settings_error = None;
                     this.settings_info = None;
+                    if this.settings_tab == SettingsTab::MemorySkills
+                        && tab != SettingsTab::MemorySkills
+                    {
+                        this.memory_skills_reset_inactive();
+                    }
                     if tab == SettingsTab::Mcp {
                         this.settings_tab = SettingsTab::Mcp;
                         this.open_mcp_home();
@@ -9068,8 +9118,7 @@ impl MetisView {
                         this.sync_settings_fields_from_snapshot();
                     }
                     if tab == SettingsTab::MemorySkills {
-                        this.set_field_text(FieldId::MemoryFactInput, "");
-                        this.refresh_memory_skills_state();
+                        this.open_memory_skills_home();
                     }
                     window.focus(&this.focus_handle);
                     cx.notify();
@@ -9343,78 +9392,6 @@ impl MetisView {
             .into_any_element()
     }
 
-    fn render_memory_skills_settings(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let add_fact_input = self.render_field(FieldId::MemoryFactInput, window, cx);
-        let snapshot = self.snapshot.memory_skills.clone();
-        let info = self.settings_info.clone();
-        let error = self.settings_error.clone();
-        let weak = cx.entity().downgrade();
-        let on_action: ActionCallback = Arc::new(move |action, window, app_cx| {
-            let _ = weak.update(app_cx, |this, view_cx| {
-                this.handle_memory_skills_action(action, window, view_cx);
-            });
-        });
-        memory_skills::render_memory_skills_panel(
-            &snapshot,
-            add_fact_input,
-            info.as_deref(),
-            error.as_deref(),
-            on_action,
-        )
-    }
-
-    fn handle_memory_skills_action(
-        &mut self,
-        action: MemorySkillsAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match action {
-            MemorySkillsAction::Refresh => {
-                self.refresh_memory_skills_state();
-                self.settings_error = None;
-                self.settings_info = Some("已刷新记忆与技能".to_string());
-                cx.notify();
-            }
-            MemorySkillsAction::AddFact => self.submit_memory_fact(window, cx),
-            MemorySkillsAction::ForgetFact(target) => {
-                if let Err(error) = self.runtime.forget_memory_fact(target) {
-                    self.settings_info = None;
-                    self.settings_error = Some(error);
-                }
-                cx.notify();
-            }
-            MemorySkillsAction::UndoLast => {
-                if let Err(error) = self.runtime.undo_memory_change() {
-                    self.settings_info = None;
-                    self.settings_error = Some(error);
-                }
-                cx.notify();
-            }
-            MemorySkillsAction::OpenPath(path) => {
-                if let Err(error) = self.runtime.open_local_asset_path(path) {
-                    self.settings_info = None;
-                    self.settings_error = Some(error);
-                }
-                cx.notify();
-            }
-            MemorySkillsAction::UseSkill(name) => {
-                self.input.set_content(format!("/{} ", name));
-                self.command_dismissed = false;
-                self.command_selected = 0;
-                self.close_temporary_card();
-                self.active_field = FieldId::Composer;
-                self.after_field_changed(FieldId::Composer, window, cx);
-                window.focus(&self.focus_handle);
-                cx.notify();
-            }
-        }
-    }
-
     fn submit_memory_fact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let content = self
             .state(FieldId::MemoryFactInput)
@@ -9457,37 +9434,35 @@ impl MetisView {
     fn render_settings_card_body(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let mut children: Vec<AnyElement> = Vec::new();
         children.push(self.render_settings_tabs(cx));
-        let is_memory_skills = self.settings_tab == SettingsTab::MemorySkills;
         let content = match self.settings_tab {
             SettingsTab::General => self.render_general_settings(cx),
             SettingsTab::Model => self.render_model_settings(window, cx),
             SettingsTab::Mcp => self.render_mcp_panel(window, cx),
-            SettingsTab::MemorySkills => self.render_memory_skills_settings(window, cx),
+            SettingsTab::MemorySkills => self.render_memory_skills_panel(window, cx),
         };
-        if self.settings_tab == SettingsTab::Model || self.settings_tab == SettingsTab::Mcp {
+        if matches!(
+            self.settings_tab,
+            SettingsTab::Model | SettingsTab::Mcp | SettingsTab::MemorySkills
+        ) {
             children.push(content);
         } else {
             let body = settings_ui::scroll_body(SharedString::from(format!(
                 "settings-scroll-{}",
                 self.settings_tab.label()
             )));
-            if is_memory_skills {
-                children.push(body.child(content).into_any_element());
-            } else {
-                let mut page = div().flex().flex_col().gap(px(8.0)).w_full();
-                if let Some(error) = self.settings_error.clone() {
-                    page = page.child(
-                        settings_ui::notice_line(error, settings_ui::NoticeTone::Error).flex_none(),
-                    );
-                }
-                if let Some(info) = self.settings_info.clone() {
-                    page = page.child(
-                        settings_ui::notice_line(info, settings_ui::NoticeTone::Info).flex_none(),
-                    );
-                }
-                page = page.child(content);
-                children.push(body.child(page).into_any_element());
+            let mut page = div().flex().flex_col().gap(px(8.0)).w_full();
+            if let Some(error) = self.settings_error.clone() {
+                page = page.child(
+                    settings_ui::notice_line(error, settings_ui::NoticeTone::Error).flex_none(),
+                );
             }
+            if let Some(info) = self.settings_info.clone() {
+                page = page.child(
+                    settings_ui::notice_line(info, settings_ui::NoticeTone::Info).flex_none(),
+                );
+            }
+            page = page.child(content);
+            children.push(body.child(page).into_any_element());
         }
         div()
             .flex()
@@ -10410,6 +10385,7 @@ impl Render for MetisView {
                 .child(self.render_settings_card_body(window, cx))
                 .children(self.model_overlay(window, cx))
                 .children(self.mcp_overlay(window, cx))
+                .children(self.memory_skills_overlay(window, cx))
                 .children(self.render_about_overlay(window, cx))
                 .children(self.render_clear_history_overlays(cx));
         }
@@ -10520,7 +10496,9 @@ fn field_width(field: FieldId, window_width: f32) -> Pixels {
         | FieldId::McpServerName
         | FieldId::McpEndpoint
         | FieldId::McpToken
-        | FieldId::McpAllowedTools => px((window_width - 90.).max(120.)),
+        | FieldId::McpAllowedTools
+        | FieldId::MemoryFilter
+        | FieldId::SkillFilter => px((window_width - 90.).max(120.)),
         _ => form_field_text_width(window_width),
     }
 }
@@ -10957,10 +10935,7 @@ mod tests {
         assert_eq!(SettingsTab::ALL[0], SettingsTab::General);
         assert_eq!(SettingsTab::General.active_field(), FieldId::Composer);
         assert_eq!(SettingsTab::Model.active_field(), FieldId::Composer);
-        assert_eq!(
-            SettingsTab::MemorySkills.active_field(),
-            FieldId::MemoryFactInput
-        );
+        assert_eq!(SettingsTab::MemorySkills.active_field(), FieldId::Composer);
         assert_eq!(SettingsTab::Mcp.active_field(), FieldId::McpEndpoint);
     }
 

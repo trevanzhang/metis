@@ -5541,6 +5541,9 @@ impl MetisView {
             .items_center()
             .justify_center()
             .rounded_full()
+            .overflow_hidden()
+            .bg(tile_bg())
+            .pt(px(1.0))
             .border_1()
             .border_color(if self.about_open {
                 accent_border()
@@ -5548,7 +5551,7 @@ impl MetisView {
                 tile_border()
             })
             .cursor_pointer()
-            .hover(|s| s.border_color(border_strong()).bg(surface_hover()))
+            .hover(|s| s.bg(surface_hover()).border_color(border_strong()))
             .active(|s| s.opacity(0.85))
             .tooltip(tooltip("关于 Metis"))
             .on_click(
@@ -5561,12 +5564,7 @@ impl MetisView {
                     cx.notify();
                 }),
             )
-            .child(Self::brand_medallion(
-                self.resolved_theme,
-                24.0,
-                15.0,
-                false,
-            ));
+            .child(Self::render_brand_mark(self.resolved_theme, 15.0));
         let drag_area = div()
             .id("titlebar-drag-area")
             .when(!settings, |el| el.flex_1())

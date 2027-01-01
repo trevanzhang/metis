@@ -5,6 +5,7 @@
 //! also implements `EntityInputHandler` so the native Windows IME (Microsoft
 //! Pinyin, etc.) composes directly into the composer.
 
+pub mod about;
 pub mod appearance;
 pub mod composer_images;
 mod conversation;
@@ -345,6 +346,7 @@ fn top_bar_button_ids(settings: bool) -> &'static [&'static str] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EscapeLayer {
     ClearHistory,
+    About,
     Ime,
     Settings,
     WorkspaceMenu,
@@ -355,6 +357,7 @@ enum EscapeLayer {
 
 fn resolve_escape_layer(
     confirm_clear_history: bool,
+    about_open: bool,
     ime_active: bool,
     settings_open: bool,
     workspace_menu_open: bool,
@@ -363,6 +366,8 @@ fn resolve_escape_layer(
 ) -> EscapeLayer {
     if confirm_clear_history {
         EscapeLayer::ClearHistory
+    } else if about_open {
+        EscapeLayer::About
     } else if ime_active {
         EscapeLayer::Ime
     } else if settings_open {
@@ -465,6 +470,7 @@ pub struct MetisView {
     translation: TranslationUi,
     notice: Option<Notice>,
     confirm_clear_history: bool,
+    about_open: bool,
     tool_steps_expanded: bool,
 
     selection: Option<TextSelection>,
@@ -594,6 +600,7 @@ impl MetisView {
             translation: TranslationUi::default(),
             notice: None,
             confirm_clear_history: false,
+            about_open: false,
             tool_steps_expanded: false,
             selection: None,
             copied_code_key: None,
@@ -985,6 +992,7 @@ impl MetisView {
     }
 
     fn open_settings_tab(&mut self, tab: SettingsTab) {
+        self.about_open = false;
         self.clear_edit_message_state();
         self.panel.detail = false;
         self.panel.reveal = false;
@@ -3132,6 +3140,7 @@ impl MetisView {
         self.copied_code_key = None;
         self.command_dismissed = false;
         self.command_selected = 0;
+        self.about_open = false;
         self.close_composer_menus();
         self.toolbar_focus.clear();
         self.workspace_pick_pending = None;
@@ -3226,6 +3235,13 @@ impl MetisView {
                 self.session_id = format!("session-local-{}", self.session_counter);
                 self.session_title = None;
                 self.is_new_session = true;
+            }
+            DemoState::About => {
+                self.session_counter += 1;
+                self.session_id = format!("session-local-{}", self.session_counter);
+                self.session_title = None;
+                self.is_new_session = true;
+                self.about_open = true;
             }
             DemoState::Resume => {
                 self.session_id = "session-fof".into();
@@ -5073,6 +5089,7 @@ impl MetisView {
             let ime_active = composing || guard || self.state(self.active_field).is_composing();
             match resolve_escape_layer(
                 self.confirm_clear_history,
+                self.about_open,
                 // IME owns Escape while composing or right after a commit; menus
                 // and the hide shortcut must not steal it.
                 ime_active,
@@ -5083,6 +5100,11 @@ impl MetisView {
             ) {
                 EscapeLayer::ClearHistory => {
                     self.confirm_clear_history = false;
+                    cx.notify();
+                    return;
+                }
+                EscapeLayer::About => {
+                    self.about_open = false;
                     cx.notify();
                     return;
                 }
@@ -5508,6 +5530,43 @@ impl MetisView {
                 .child(elided)
                 .into_any_element()
         };
+        // Keep the brand medallion outside `WindowControlArea::Drag` so Win32
+        // `HTCAPTION` handling never swallows its click as a caption drag.
+        let brand_trigger = div()
+            .id("top-brand-about")
+            .flex_none()
+            .ml(px(16.0))
+            .size(px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(if self.about_open {
+                accent_border()
+            } else {
+                tile_border()
+            })
+            .cursor_pointer()
+            .hover(|s| s.border_color(border_strong()).bg(surface_hover()))
+            .active(|s| s.opacity(0.85))
+            .tooltip(tooltip("关于 Metis"))
+            .on_click(
+                cx.listener(|this, _event: &ClickEvent, window: &mut Window, cx| {
+                    this.about_open = !this.about_open;
+                    if this.about_open {
+                        this.close_composer_menus();
+                    }
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                }),
+            )
+            .child(Self::brand_medallion(
+                self.resolved_theme,
+                24.0,
+                15.0,
+                false,
+            ));
         let drag_area = div()
             .id("titlebar-drag-area")
             .when(!settings, |el| el.flex_1())
@@ -5515,16 +5574,9 @@ impl MetisView {
             .h_full()
             .flex()
             .items_center()
-            .gap(px(9.0))
-            .pl(px(16.0))
+            .pl(px(9.0))
             .pr(px(6.0))
             .window_control_area(WindowControlArea::Drag)
-            .child(Self::brand_medallion(
-                self.resolved_theme,
-                24.0,
-                15.0,
-                false,
-            ))
             .child(title_node)
             .into_any_element();
 
@@ -5637,6 +5689,7 @@ impl MetisView {
             .items_center()
             .border_b_1()
             .border_color(divider())
+            .child(brand_trigger)
             .child(drag_area)
             .when(settings, |el| {
                 el.child(div().h(px(16.)).w(px(1.)).mx(px(7.)).bg(border()))
@@ -9197,6 +9250,7 @@ impl MetisView {
                 |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
                     this.settings_error = None;
                     this.settings_info = None;
+                    this.about_open = false;
                     this.confirm_clear_history = true;
                     cx.notify();
                 },
@@ -10488,6 +10542,7 @@ impl MetisView {
             overlays.append(&mut image_overlays);
             return overlays;
         }
+        overlays.extend(self.render_about_overlay(window, cx));
         let any_overlay =
             self.model_menu_open || self.access_mode_toggle.menu_open() || self.workspace_menu_open;
         if any_overlay {
@@ -10799,6 +10854,7 @@ impl Render for MetisView {
                 .child(self.render_top_bar(window, cx))
                 .child(self.render_settings_card_body(window, cx))
                 .children(self.model_overlay(window, cx))
+                .children(self.render_about_overlay(window, cx))
                 .children(self.render_clear_history_overlays(cx));
         }
         let input_height = self
@@ -11323,7 +11379,7 @@ mod tests {
     }
 
     #[test]
-    fn demo_state_cycle_covers_all_four_states() {
+    fn demo_state_cycle_covers_all_states() {
         let mut state = DemoState::Empty;
         for expected in DemoState::ALL {
             assert_eq!(state, expected);
@@ -11386,27 +11442,60 @@ mod tests {
     #[test]
     fn escape_closes_clear_history_confirmation_before_settings_page() {
         assert_eq!(
-            resolve_escape_layer(true, false, true, false, false, false),
+            resolve_escape_layer(true, false, false, true, false, false, false),
             EscapeLayer::ClearHistory
         );
         assert_eq!(
-            resolve_escape_layer(false, false, true, false, false, false),
+            resolve_escape_layer(false, false, false, true, false, false, false),
             EscapeLayer::Settings
         );
         // Clear confirmation is dismissed first even while IME composition is
         // active in the underlying field; once closed, IME keeps its priority.
         assert_eq!(
-            resolve_escape_layer(true, true, true, false, false, false),
+            resolve_escape_layer(true, false, true, true, false, false, false),
             EscapeLayer::ClearHistory
         );
         assert_eq!(
-            resolve_escape_layer(false, true, true, false, false, false),
+            resolve_escape_layer(false, false, true, true, false, false, false),
             EscapeLayer::Ime
         );
         assert_eq!(
-            resolve_escape_layer(false, false, false, false, false, false),
+            resolve_escape_layer(false, false, false, false, false, false, false),
             EscapeLayer::ResolveEsc
         );
+        assert_eq!(
+            resolve_esc(EscContext {
+                temporary_card_open: true,
+                ..EscContext::default()
+            }),
+            EscOutcome::CloseTemporaryCard
+        );
+    }
+
+    #[test]
+    fn escape_about_layer_closes_only_about_even_over_settings() {
+        // Clear confirmation wins over About; About wins over IME and Settings
+        // so Esc dismisses the popover without closing the underlying page or
+        // hiding the floating window.
+        assert_eq!(
+            resolve_escape_layer(true, true, false, true, false, false, false),
+            EscapeLayer::ClearHistory
+        );
+        assert_eq!(
+            resolve_escape_layer(false, true, true, true, true, true, true),
+            EscapeLayer::About
+        );
+        assert_eq!(
+            resolve_escape_layer(false, true, false, true, false, false, false),
+            EscapeLayer::About
+        );
+        // Once About is closed the next Esc reaches Settings normally.
+        assert_eq!(
+            resolve_escape_layer(false, false, false, true, false, false, false),
+            EscapeLayer::Settings
+        );
+        // `About` itself resolves before `resolve_esc` and never maps to
+        // `EscOutcome::HideWindow` for window hiding.
         assert_eq!(
             resolve_esc(EscContext {
                 temporary_card_open: true,

@@ -36,6 +36,7 @@ pub enum UiIcon {
     Sun,
     Moon,
     Settings,
+    ExternalLink,
 }
 
 /// Build a scaled vector path centered within `bounds` using a 16×16 logical viewbox.
@@ -126,6 +127,13 @@ pub fn build_ui_icon_path(
             b.move_to(at(4.5, 8.8));
             b.line_to(at(8.0, 12.3));
             b.line_to(at(11.5, 8.8));
+        }
+        UiIcon::ExternalLink => {
+            b.move_to(at(4.5, 11.5));
+            b.line_to(at(11.5, 4.5));
+            b.move_to(at(6.2, 4.5));
+            b.line_to(at(11.5, 4.5));
+            b.line_to(at(11.5, 9.8));
         }
         UiIcon::Lock => {
             push_rounded_rect(&mut b, &at, 3.5, 7.0, 12.5, 13.5, 1.6);
@@ -424,7 +432,7 @@ mod tests {
     use super::*;
     use gpui::{Bounds, point, px, size};
 
-    const ALL_ICONS: [UiIcon; 27] = [
+    const ALL_ICONS: [UiIcon; 28] = [
         UiIcon::Plus,
         UiIcon::Pin,
         UiIcon::PinFilled,
@@ -452,6 +460,7 @@ mod tests {
         UiIcon::Sun,
         UiIcon::Moon,
         UiIcon::Settings,
+        UiIcon::ExternalLink,
     ];
 
     #[test]
@@ -488,6 +497,17 @@ mod tests {
                     "icon {kind:?} failed to build at {icon_size}px"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn external_link_icon_builds_at_compact_sizes() {
+        for icon_size in [11.0_f32, 12.0] {
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(12.0), px(12.0)));
+            assert!(
+                build_ui_icon_path(UiIcon::ExternalLink, bounds, icon_size).is_some(),
+                "external link icon failed to build at {icon_size}px"
+            );
         }
     }
 

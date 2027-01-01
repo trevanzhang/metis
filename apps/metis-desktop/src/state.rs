@@ -1063,15 +1063,17 @@ pub enum DemoState {
     LongDraft,
     Running,
     Images,
+    About,
 }
 
 impl DemoState {
-    pub const ALL: [DemoState; 5] = [
+    pub const ALL: [DemoState; 6] = [
         DemoState::Empty,
         DemoState::Resume,
         DemoState::LongDraft,
         DemoState::Running,
         DemoState::Images,
+        DemoState::About,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1081,6 +1083,7 @@ impl DemoState {
             DemoState::LongDraft => "长草稿",
             DemoState::Running => "运行中",
             DemoState::Images => "图片附件",
+            DemoState::About => "关于",
         }
     }
 
@@ -1090,7 +1093,8 @@ impl DemoState {
             DemoState::Resume => DemoState::LongDraft,
             DemoState::LongDraft => DemoState::Running,
             DemoState::Running => DemoState::Images,
-            DemoState::Images => DemoState::Empty,
+            DemoState::Images => DemoState::About,
+            DemoState::About => DemoState::Empty,
         }
     }
 
@@ -1101,6 +1105,7 @@ impl DemoState {
             "long-draft" | "longdraft" | "draft" | "2" => Some(DemoState::LongDraft),
             "running" | "streaming" | "3" => Some(DemoState::Running),
             "images" | "image" | "attachments" | "4" => Some(DemoState::Images),
+            "about" | "5" => Some(DemoState::About),
             _ => None,
         }
     }
@@ -2250,6 +2255,9 @@ mod tests {
             Some(DemoState::LongDraft)
         );
         assert_eq!(DemoState::from_cli_arg("running"), Some(DemoState::Running));
+        assert_eq!(DemoState::from_cli_arg("about"), Some(DemoState::About));
+        assert_eq!(DemoState::from_cli_arg("5"), Some(DemoState::About));
+        assert_eq!(DemoState::About.label(), "关于");
         assert_eq!(DemoState::from_cli_arg("nope"), None);
         assert_eq!(FICTIONAL_LONG_DRAFT.lines().count(), 11);
     }

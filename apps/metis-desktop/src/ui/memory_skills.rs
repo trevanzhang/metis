@@ -693,9 +693,7 @@ impl MetisView {
                 };
                 let pending = self.memory_skills_panel.toggle_pending.as_ref();
                 let effective = skills_directory::effective_skill_enabled(&item, pending);
-                let toggle_pending = pending.is_some_and(|(name, _)| {
-                    name.trim().to_lowercase() == item.name.trim().to_lowercase()
-                });
+                let toggle_pending = pending.is_some();
                 let skills_cb = self.skills_action_callback(cx);
                 let popover = skills_directory::render_skill_detail_popover(
                     &item,

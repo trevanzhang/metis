@@ -17,7 +17,7 @@ use super::theme::{
 };
 use crate::state::SkillSourceKind;
 
-const DESCRIPTION_PREVIEW_CHARS: usize = 72;
+const DESCRIPTION_PREVIEW_CHARS: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillViewItem {
@@ -512,10 +512,15 @@ fn render_skill_row(
                 .gap(px(2.))
                 .flex_1()
                 .min_w(px(0.))
+                .overflow_hidden()
                 .child(title_line)
                 .child(
                     div()
-                        .truncate()
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(px(12.))
                         .font_family(UI_FONT)
                         .text_color(desc_color)
@@ -754,7 +759,7 @@ pub fn render_skills_detail(
         )
     };
 
-    let controls = settings_ui::row()
+    let source_controls = settings_ui::row()
         .flex_wrap()
         .gap(px(6.))
         .child(source_button(
@@ -771,7 +776,10 @@ pub fn render_skills_detail(
             "skills-filter-public",
             "公共技能",
             SkillSourceFilter::Public,
-        ))
+        ));
+
+    let view_controls = settings_ui::row()
+        .gap(px(6.))
         .child(action_button(
             "skills-only-enabled",
             "仅看已启用",
@@ -784,6 +792,7 @@ pub fn render_skills_detail(
             on_action,
             SkillsDirectoryAction::ToggleOnlyEnabled,
         ))
+        .child(div().flex_1())
         .child(action_button(
             "skills-expand-all",
             "展开全部",
@@ -816,7 +825,8 @@ pub fn render_skills_detail(
                 ),
         )
         .child(search_input)
-        .child(controls)
+        .child(source_controls)
+        .child(view_controls)
         .child(
             settings_ui::notice_line(
                 "新发现的技能默认启用；停用后不再注入对话上下文与 / 菜单。",

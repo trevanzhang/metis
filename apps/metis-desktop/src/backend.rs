@@ -32,7 +32,7 @@ use metis_core::{
     MemoryStore, MessageRole, ModelProviderConfig, QueueState, QueuedMessage, RecoveryReport,
     ResolvedModel, RunState, RunStatus, SessionCoordinator, SessionInfo, SessionSearchHit,
     SkillCatalog, SkillEntry, SkillSource, SourceLink, Store, ToolCallRecord, ToolPhase,
-    TranslationContext, default_provider_display_name,
+    TranslationContext, WorkspaceRoot, default_provider_display_name,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
@@ -121,7 +121,7 @@ fn build_chat_system_prompt(
 
 fn workspace_unavailable_message(root: &Path) -> String {
     format!(
-        "工作区不可用：{}（文件夹不存在或无法访问）。请点击输入框下方的工具栏重新选择文件夹。",
+        "工作区不可用：{}（文件夹不存在或无法访问）。请打开输入框下方的工作区菜单重新定位原工作区。",
         root.display()
     )
 }
@@ -419,11 +419,13 @@ pub struct WorkspaceView {
 }
 
 /// Result of changing a session's workspace root (in place before the first
-/// message, or by creating a new session once history exists).
+/// message, by creating a new session once history exists, or repairing the
+/// original session in place through explicit relocation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceChangeView {
     pub session_id: String,
     pub created_new: bool,
+    pub relocated: bool,
     pub workspace: WorkspaceView,
 }
 
@@ -1172,23 +1174,10 @@ impl Backend {
         Ok(())
     }
 
-    /// Change the workspace root for a session.
-    ///
-    /// - Before the first message (including a draft-only session), the
-    ///   session is updated in place and its draft/history are untouched.
-    /// - Once the session has any message, active run, or queued message, a
-    ///   new session is created with the selected root and becomes active; the
-    ///   original session keeps its workspace, draft, history and runs.
-    /// - `folder = None` restores the built-in default workspace.
-    /// - Invalid, missing, or protected directories are rejected before any
-    ///   state mutation. A stored root that later disappears is never silently
-    ///   replaced by the default.
-    pub fn set_session_workspace(
+    fn resolve_workspace_selection(
         &self,
-        session_id: Option<&str>,
         folder: Option<&Path>,
-    ) -> Result<WorkspaceChangeView, String> {
-        let _lifecycle = lock(&self.inner.lifecycle_lock);
+    ) -> Result<(Option<PathBuf>, WorkspaceRoot), String> {
         let selected = match folder {
             Some(path) => self
                 .inner
@@ -1210,6 +1199,27 @@ impl Backend {
         } else {
             Some(selected.path.clone())
         };
+        Ok((stored, selected))
+    }
+
+    /// Change the workspace root for a session.
+    ///
+    /// - Before the first message (including a draft-only session), the
+    ///   session is updated in place and its draft/history are untouched.
+    /// - Once the session has any message, active run, or queued message, a
+    ///   new session is created with the selected root and becomes active; the
+    ///   original session keeps its workspace, draft, history and runs.
+    /// - `folder = None` restores the built-in default workspace.
+    /// - Invalid, missing, or protected directories are rejected before any
+    ///   state mutation. A stored root that later disappears is never silently
+    ///   replaced by the default.
+    pub fn set_session_workspace(
+        &self,
+        session_id: Option<&str>,
+        folder: Option<&Path>,
+    ) -> Result<WorkspaceChangeView, String> {
+        let _lifecycle = lock(&self.inner.lifecycle_lock);
+        let (stored, _selected) = self.resolve_workspace_selection(folder)?;
         let target_id = match session_id.filter(|id| !id.is_empty()) {
             Some(id) => {
                 if self.inner.coordinator.session(id).is_none() {
@@ -1280,6 +1290,113 @@ impl Backend {
         Ok(WorkspaceChangeView {
             session_id: result_session_id,
             created_new,
+            relocated: false,
+            workspace,
+        })
+    }
+
+    /// Explicitly repair the original session in place when its stored
+    /// workspace root is no longer usable.
+    ///
+    /// This is intentionally narrower than [`Self::set_session_workspace`]:
+    /// - only allowed when the current root is unavailable (a valid root still
+    ///   uses the normal picker, which creates a new session once history
+    ///   exists);
+    /// - rejected while the session has an active run;
+    /// - the replacement root must pass the same validation as normal selection
+    ///   (missing/protected roots are rejected without mutation);
+    /// - history, draft and queued items stay on the same session. A non-empty
+    ///   queue is forced to stay paused so repair never replays queued prompts
+    ///   implicitly; the user resumes it explicitly after reviewing the new
+    ///   root.
+    pub fn relocate_session_workspace(
+        &self,
+        session_id: Option<&str>,
+        folder: Option<&Path>,
+    ) -> Result<WorkspaceChangeView, String> {
+        let _lifecycle = lock(&self.inner.lifecycle_lock);
+        let target_id = match session_id.filter(|id| !id.is_empty()) {
+            Some(id) => {
+                if self.inner.coordinator.session(id).is_none() {
+                    match self.inner.store.get_session(id) {
+                        Ok(Some(session)) => self.inner.coordinator.register_session(session),
+                        Ok(None) => return Err(format!("会话不存在：{id}")),
+                        Err(error) => return Err(format!("读取会话失败：{error}")),
+                    }
+                }
+                id.to_string()
+            }
+            None => {
+                let id = self
+                    .inner
+                    .coordinator
+                    .active_session_id()
+                    .ok_or_else(|| "当前没有可重新定位工作区的会话".to_string())?;
+                if self.inner.coordinator.session(&id).is_none() {
+                    match self.inner.store.get_session(&id) {
+                        Ok(Some(session)) => self.inner.coordinator.register_session(session),
+                        Ok(None) => return Err(format!("会话不存在：{id}")),
+                        Err(error) => return Err(format!("读取会话失败：{error}")),
+                    }
+                }
+                id
+            }
+        };
+        let current = self
+            .inner
+            .coordinator
+            .session(&target_id)
+            .map(|session| self.inner.workspace_view(session.workspace_root.as_deref()))
+            .ok_or_else(|| format!("会话不存在：{target_id}"))?;
+        if current.available {
+            return Err(
+                "原工作区仍可用：请在菜单中选择“选择文件夹”更改工作区，重新定位仅用于修复失效的原工作区"
+                    .to_string(),
+            );
+        }
+        let coordinated_active = self
+            .inner
+            .coordinator
+            .active_run(&target_id)
+            .map_err(|error| format!("读取运行状态失败：{error}"))?
+            .is_some();
+        let runtime_active = {
+            let runtime = lock(&self.inner.runtime);
+            runtime.active_runs.contains_key(&target_id)
+        };
+        if coordinated_active || runtime_active {
+            return Err("当前会话仍在运行：请先等待任务完成或停止，再重新定位原工作区".to_string());
+        }
+        let (stored, _selected) = self.resolve_workspace_selection(folder)?;
+        self.inner
+            .store
+            .update_session_workspace(&target_id, stored.as_deref())
+            .map_err(|error| format!("保存工作区失败：{error}"))?;
+        self.inner
+            .coordinator
+            .set_session_workspace(&target_id, stored.clone())
+            .map_err(|error| format!("保存工作区失败：{error}"))?;
+        let queued = self
+            .inner
+            .coordinator
+            .queued_messages(&target_id)
+            .unwrap_or_default();
+        if !queued.is_empty() {
+            self.inner
+                .coordinator
+                .pause_queue(&target_id)
+                .map_err(|error| format!("暂停队列失败：{error}"))?;
+            self.inner
+                .store
+                .set_queue_paused(&target_id, true)
+                .map_err(|error| format!("保存队列状态失败：{error}"))?;
+        }
+        let workspace = self.inner.workspace_view(stored.as_deref());
+        self.inner.emit_snapshot();
+        Ok(WorkspaceChangeView {
+            session_id: target_id,
+            created_new: false,
+            relocated: true,
             workspace,
         })
     }
@@ -2734,7 +2851,7 @@ impl BackendInner {
             .validate_workspace_root(&status.root, self.shared_skills_dir.as_deref())
             .map_err(|error| {
                 format!(
-                    "工作区不可用：{}（{error}）。请点击输入框下方的工具栏重新选择文件夹。",
+                    "工作区不可用：{}（{error}）。请打开输入框下方的工作区菜单重新定位原工作区。",
                     status.root.display()
                 )
             })?;

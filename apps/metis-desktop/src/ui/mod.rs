@@ -425,6 +425,7 @@ pub struct MetisView {
     workspace_menu_selection: WorkspaceMenuAction,
     toolbar_focus: ToolbarFocusState,
     workspace_pick_pending: Option<u64>,
+    workspace_pick_relocate: bool,
     workspace_default_pending: bool,
     pending_workspace_draft_bind: bool,
     plus_menu_selection: usize,
@@ -549,6 +550,7 @@ impl MetisView {
             workspace_menu_selection: WorkspaceMenuAction::PickFolder,
             toolbar_focus: ToolbarFocusState::new(),
             workspace_pick_pending: None,
+            workspace_pick_relocate: false,
             workspace_default_pending: false,
             pending_workspace_draft_bind: false,
             plus_menu_selection: 0,
@@ -1006,6 +1008,21 @@ impl MetisView {
         })
     }
 
+    fn session_has_active_run(&self) -> bool {
+        self.snapshot
+            .current
+            .as_ref()
+            .is_some_and(|session| session.active_run.is_some())
+    }
+
+    /// Explicit in-place repair is only offered while the current root is
+    /// unavailable, no run is active, and no other workspace change is pending.
+    fn workspace_relocate_enabled(&self) -> bool {
+        !self.snapshot.workspace.available
+            && !self.session_has_active_run()
+            && !self.workspace_change_pending()
+    }
+
     fn open_workspace_menu(&mut self) {
         if self.workspace_change_pending() {
             return;
@@ -1015,7 +1032,11 @@ impl MetisView {
         self.model_menu_open = false;
         self.access_mode_toggle.close_menu();
         self.workspace_menu_open = true;
-        self.workspace_menu_selection = WorkspaceMenuAction::PickFolder;
+        self.workspace_menu_selection = if self.workspace_relocate_enabled() {
+            WorkspaceMenuAction::Relocate
+        } else {
+            WorkspaceMenuAction::PickFolder
+        };
         self.toolbar_focus.focus(ComposerToolbarControl::Workspace);
     }
 
@@ -1091,6 +1112,11 @@ impl MetisView {
             return;
         }
         match action {
+            WorkspaceMenuAction::Relocate => {
+                if self.workspace_relocate_enabled() {
+                    self.dispatch_workspace_relocate(window, cx);
+                }
+            }
             WorkspaceMenuAction::PickFolder => self.dispatch_workspace_pick(window, cx),
             WorkspaceMenuAction::RestoreDefault => {
                 if !self.snapshot.workspace.is_default {
@@ -1120,6 +1146,7 @@ impl MetisView {
         self.pending_workspace_draft_bind =
             session_id.is_none() && self.loaded_session_id.is_none();
         self.workspace_pick_pending = Some(request_id);
+        self.workspace_pick_relocate = false;
         let hwnd = self.hwnd;
         if let Err(error) = self
             .runtime
@@ -1127,6 +1154,44 @@ impl MetisView {
         {
             self.workspace_pick_pending = None;
             self.pending_workspace_draft_bind = false;
+            self.set_notice(NoticeLevel::Error, error, None);
+        }
+        cx.notify();
+    }
+
+    /// Open the native picker and explicitly repair the unavailable workspace
+    /// root in place on the current session (history, draft and queue stay).
+    fn dispatch_workspace_relocate(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_change_pending() {
+            return;
+        }
+        self.workspace_menu_open = false;
+        if self.demo_mode {
+            self.set_notice(
+                NoticeLevel::Info,
+                "演示模式不会打开系统文件夹选择对话框",
+                None,
+            );
+            cx.notify();
+            return;
+        }
+        if !self.workspace_relocate_enabled() {
+            cx.notify();
+            return;
+        }
+        self.save_composer_draft();
+        let request_id = self.next_request_id();
+        let session_id = self.snapshot.active_session_id.clone();
+        self.pending_workspace_draft_bind = false;
+        self.workspace_pick_pending = Some(request_id);
+        self.workspace_pick_relocate = true;
+        let hwnd = self.hwnd;
+        if let Err(error) = self
+            .runtime
+            .relocate_workspace_folder(request_id, session_id, hwnd)
+        {
+            self.workspace_pick_pending = None;
+            self.workspace_pick_relocate = false;
             self.set_notice(NoticeLevel::Error, error, None);
         }
         cx.notify();
@@ -1171,7 +1236,9 @@ impl MetisView {
                     change.workspace.is_default,
                     change.workspace.available,
                 );
-                let message = if change.created_new {
+                let message = if change.relocated {
+                    format!("已重新定位原会话工作区：{label}")
+                } else if change.created_new {
                     format!("已新建会话，当前工作区：{label}")
                 } else {
                     format!("当前会话工作区：{label}")
@@ -2200,11 +2267,13 @@ impl MetisView {
             },
             UiEvent::WorkspaceChanged { result } => {
                 self.workspace_default_pending = false;
+                self.workspace_pick_relocate = false;
                 self.apply_workspace_change(result, window, cx);
             }
             UiEvent::WorkspacePick { request_id, result } => {
                 if self.workspace_pick_pending == Some(request_id) {
                     self.workspace_pick_pending = None;
+                    self.workspace_pick_relocate = false;
                     match result {
                         Ok(Some(change)) => {
                             self.apply_workspace_change(Ok(change), window, cx);
@@ -2967,6 +3036,7 @@ impl MetisView {
         self.close_composer_menus();
         self.toolbar_focus.clear();
         self.workspace_pick_pending = None;
+        self.workspace_pick_relocate = false;
         self.workspace_default_pending = false;
         self.pending_workspace_draft_bind = false;
         self.temporary_card = None;
@@ -4568,11 +4638,14 @@ impl MetisView {
                 match key {
                     "up" | "down" => {
                         cx.stop_propagation();
+                        let relocate_enabled = self.workspace_relocate_enabled();
                         let restore_enabled = !self.snapshot.workspace.is_default;
                         self.workspace_menu_selection = if key == "down" {
-                            self.workspace_menu_selection.next(restore_enabled)
+                            self.workspace_menu_selection
+                                .next(relocate_enabled, restore_enabled)
                         } else {
-                            self.workspace_menu_selection.previous(restore_enabled)
+                            self.workspace_menu_selection
+                                .previous(relocate_enabled, restore_enabled)
                         };
                         cx.notify();
                         return;
@@ -6745,13 +6818,22 @@ impl MetisView {
         let workspace_pick_active = self.workspace_pick_pending.is_some();
         let workspace_label =
             workspace_display_label(&workspace.root, workspace.is_default, workspace.available);
+        let workspace_pick_relocate = self.workspace_pick_relocate;
         let workspace_label: String = if workspace_pick_active {
-            "选择文件夹…".to_string()
+            if workspace_pick_relocate {
+                "重新定位工作区…".to_string()
+            } else {
+                "选择文件夹…".to_string()
+            }
         } else {
             workspace_label
         };
         let workspace_tip = if workspace_pick_active {
-            "正在文件夹选择对话框中…".to_string()
+            if workspace_pick_relocate {
+                "正在选择文件夹以重新定位原工作区…".to_string()
+            } else {
+                "正在文件夹选择对话框中…".to_string()
+            }
         } else if workspace_pending {
             "正在切换工作区…".to_string()
         } else {
@@ -7600,6 +7682,7 @@ impl MetisView {
         let workspace = &self.snapshot.workspace;
         let pending = self.workspace_change_pending();
         let has_conversation = self.session_has_conversation();
+        let active_run = self.session_has_active_run();
         let width = (viewport_width - OUTER_PADDING * 2.0).clamp(220.0, WORKSPACE_MENU_WIDTH);
         let desired_left = OUTER_PADDING + 14.0 + 28.0 + 8.0 + 28.0 + 8.0;
         let left = desired_left
@@ -7613,9 +7696,16 @@ impl MetisView {
         };
         let path_chars = (((width - 24.0) / 7.2).floor() as usize).max(12);
         let wrapped_path = wrap_workspace_path(&path_text, path_chars);
+        let relocate_enabled = self.workspace_relocate_enabled();
+        let relocate_selected = self.workspace_menu_selection == WorkspaceMenuAction::Relocate;
         let pick_selected = self.workspace_menu_selection == WorkspaceMenuAction::PickFolder;
         let restore_selected = self.workspace_menu_selection == WorkspaceMenuAction::RestoreDefault;
         let restore_enabled = !workspace.is_default && !pending;
+        let relocate_listener = cx.listener(
+            |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
+                this.activate_workspace_action(WorkspaceMenuAction::Relocate, window, cx);
+            },
+        );
         let pick_listener = cx.listener(
             |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
                 this.activate_workspace_action(WorkspaceMenuAction::PickFolder, window, cx);
@@ -7715,17 +7805,78 @@ impl MetisView {
                             .text_size(px(11.0))
                             .font_family(UI_FONT)
                             .text_color(text_secondary())
-                            .child("原文件夹不存在或无法访问。请重新选择文件夹；不会自动回退到默认工作区。"),
+                            .child("原文件夹不存在或无法访问。请重新定位原工作区；不会自动回退到默认工作区。"),
                     ),
             );
+            let relocate_highlighted = relocate_selected && relocate_enabled;
+            let relocate_color = if relocate_enabled {
+                warning()
+            } else {
+                text_muted()
+            };
+            let relocate_description = if active_run {
+                "会话运行中：结束或停止后再重新定位"
+            } else {
+                "保留历史、草稿与队列，不自动重放"
+            };
+            let relocate_row = div()
+                .id("workspace-menu-relocate")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .px(px(8.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(if relocate_highlighted {
+                    surface_hover()
+                } else {
+                    canvas_transparent()
+                })
+                .border_1()
+                .border_color(if relocate_highlighted {
+                    accent()
+                } else {
+                    canvas_transparent()
+                })
+                .when(relocate_enabled, |el| {
+                    el.hover(|style| style.bg(surface_hover()))
+                        .cursor_pointer()
+                        .on_click(relocate_listener)
+                })
+                .child(icons::render_ui_icon(
+                    icons::UiIcon::Folder,
+                    15.0,
+                    14.0,
+                    relocate_color,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_family(UI_FONT)
+                                .text_color(relocate_color)
+                                .child("重新定位原工作区…"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_family(UI_FONT)
+                                .text_color(text_muted())
+                                .child(relocate_description),
+                        ),
+                );
+            menu = menu.child(relocate_row);
         }
-        let pick_title = if workspace.available {
-            "选择文件夹…"
-        } else {
-            "重新选择文件夹…"
-        };
         let pick_description = if has_conversation {
-            "将新建会话并使用所选文件夹，原草稿与历史保留"
+            "将新建会话并使用所选文件夹，原草稿、历史与队列保留在原会话"
         } else {
             "更改当前会话的工作区，草稿保留"
         };
@@ -7773,7 +7924,7 @@ impl MetisView {
                             .text_size(px(13.0))
                             .font_family(UI_FONT)
                             .text_color(text_primary())
-                            .child(pick_title),
+                            .child("选择文件夹…"),
                     )
                     .child(
                         div()
@@ -7791,7 +7942,7 @@ impl MetisView {
         let restore_description = if workspace.is_default {
             "当前已使用默认工作区"
         } else if has_conversation {
-            "新建会话并使用内置默认工作区，原草稿与历史保留"
+            "新建会话并使用内置默认工作区，原草稿、历史与队列保留在原会话"
         } else {
             "恢复为内置默认工作区，当前草稿保留"
         };

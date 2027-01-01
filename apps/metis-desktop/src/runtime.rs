@@ -82,11 +82,13 @@ pub enum UiCommand {
     SetWorkspace {
         session_id: Option<String>,
         folder: Option<PathBuf>,
+        relocate: bool,
     },
     PickWorkspaceFolder {
         request_id: u64,
         session_id: Option<String>,
         owner_hwnd: isize,
+        relocate: bool,
     },
     EditQueued {
         session_id: String,
@@ -848,7 +850,25 @@ impl RuntimeBridge {
         session_id: Option<String>,
         folder: Option<PathBuf>,
     ) -> Result<(), String> {
-        self.enqueue(UiCommand::SetWorkspace { session_id, folder })
+        self.enqueue(UiCommand::SetWorkspace {
+            session_id,
+            folder,
+            relocate: false,
+        })
+    }
+
+    /// Explicitly repair a session whose original workspace root is
+    /// unavailable (`folder = None` restores the built-in default workspace).
+    pub fn relocate_workspace(
+        &self,
+        session_id: Option<String>,
+        folder: Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.enqueue(UiCommand::SetWorkspace {
+            session_id,
+            folder,
+            relocate: true,
+        })
     }
 
     /// Open the native folder picker on a background STA thread, then apply
@@ -863,6 +883,23 @@ impl RuntimeBridge {
             request_id,
             session_id,
             owner_hwnd,
+            relocate: false,
+        })
+    }
+
+    /// Open the native folder picker and explicitly relocate an unavailable
+    /// workspace root in place on the original session.
+    pub fn relocate_workspace_folder(
+        &self,
+        request_id: u64,
+        session_id: Option<String>,
+        owner_hwnd: isize,
+    ) -> Result<(), String> {
+        self.enqueue(UiCommand::PickWorkspaceFolder {
+            request_id,
+            session_id,
+            owner_hwnd,
+            relocate: true,
         })
     }
 
@@ -1311,12 +1348,20 @@ async fn handle_command(
                 },
             );
         }
-        UiCommand::SetWorkspace { session_id, folder } => {
+        UiCommand::SetWorkspace {
+            session_id,
+            folder,
+            relocate,
+        } => {
             flush_pending_through(shared, backend, watermark).await;
             let backend = backend.clone();
             let result = flatten(
                 blocking(move || {
-                    backend.set_session_workspace(session_id.as_deref(), folder.as_deref())
+                    if relocate {
+                        backend.relocate_session_workspace(session_id.as_deref(), folder.as_deref())
+                    } else {
+                        backend.set_session_workspace(session_id.as_deref(), folder.as_deref())
+                    }
                 })
                 .await,
             );
@@ -1326,6 +1371,7 @@ async fn handle_command(
             request_id,
             session_id,
             owner_hwnd,
+            relocate,
         } => {
             flush_pending_through(shared, backend, watermark).await;
             let backend = backend.clone();
@@ -1336,9 +1382,15 @@ async fn handle_command(
                     let Some(path) = selected else {
                         return Ok(None);
                     };
-                    backend
-                        .set_session_workspace(session_id.as_deref(), Some(path.as_path()))
-                        .map(Some)
+                    if relocate {
+                        backend
+                            .relocate_session_workspace(session_id.as_deref(), Some(path.as_path()))
+                            .map(Some)
+                    } else {
+                        backend
+                            .set_session_workspace(session_id.as_deref(), Some(path.as_path()))
+                            .map(Some)
+                    }
                 })
                 .await,
             );

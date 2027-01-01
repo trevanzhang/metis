@@ -172,35 +172,64 @@ impl ToolbarFocusState {
 /// Actions in the composer workspace menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceMenuAction {
+    /// Repair the current session in place when its original root is
+    /// unavailable (explicit relocation, never an implicit replay).
+    Relocate,
+    /// Normal workspace change: in place before the first message, new session
+    /// once history/queue/run exists.
     PickFolder,
     RestoreDefault,
 }
 
 impl WorkspaceMenuAction {
-    pub const PICK_FOLDER_INDEX: usize = 0;
-    pub const RESTORE_DEFAULT_INDEX: usize = 1;
+    pub const ORDER: [Self; 3] = [Self::Relocate, Self::PickFolder, Self::RestoreDefault];
+    pub const RELOCATE_INDEX: usize = 0;
+    pub const PICK_FOLDER_INDEX: usize = 1;
+    pub const RESTORE_DEFAULT_INDEX: usize = 2;
 
-    pub fn next(self, restore_enabled: bool) -> Self {
+    pub fn index(self) -> usize {
         match self {
-            Self::PickFolder if restore_enabled => Self::RestoreDefault,
-            other => other,
+            Self::Relocate => Self::RELOCATE_INDEX,
+            Self::PickFolder => Self::PICK_FOLDER_INDEX,
+            Self::RestoreDefault => Self::RESTORE_DEFAULT_INDEX,
         }
     }
 
-    pub fn previous(self, restore_enabled: bool) -> Self {
+    pub fn enabled(self, relocate_enabled: bool, restore_enabled: bool) -> bool {
         match self {
-            Self::RestoreDefault => Self::PickFolder,
-            Self::PickFolder if restore_enabled => Self::RestoreDefault,
-            other => other,
+            Self::Relocate => relocate_enabled,
+            Self::PickFolder => true,
+            Self::RestoreDefault => restore_enabled,
         }
+    }
+
+    fn step(self, delta: usize, relocate_enabled: bool, restore_enabled: bool) -> Self {
+        let len = Self::ORDER.len();
+        let mut index = self.index();
+        for _ in 0..len {
+            index = if delta == 0 {
+                (index + len - 1) % len
+            } else {
+                (index + 1) % len
+            };
+            let candidate = Self::ORDER[index];
+            if candidate.enabled(relocate_enabled, restore_enabled) {
+                return candidate;
+            }
+        }
+        Self::PickFolder
+    }
+
+    pub fn next(self, relocate_enabled: bool, restore_enabled: bool) -> Self {
+        self.step(1, relocate_enabled, restore_enabled)
+    }
+
+    pub fn previous(self, relocate_enabled: bool, restore_enabled: bool) -> Self {
+        self.step(0, relocate_enabled, restore_enabled)
     }
 
     pub fn from_index(index: usize) -> Self {
-        if index == Self::RESTORE_DEFAULT_INDEX {
-            Self::RestoreDefault
-        } else {
-            Self::PickFolder
-        }
+        Self::ORDER.get(index).copied().unwrap_or(Self::PickFolder)
     }
 }
 
@@ -229,7 +258,9 @@ pub fn workspace_tooltip(root: &std::path::Path, is_default: bool, available: bo
         return "选择会话工作区文件夹".to_string();
     }
     if !available {
-        return format!("{path}\n工作区不可用：文件夹不存在或无法访问，点击重新选择文件夹");
+        return format!(
+            "{path}\n工作区不可用：文件夹不存在或无法访问，点击打开工作区菜单重新定位原工作区"
+        );
     }
     if is_default {
         format!("当前工作区（默认）：{path}\n点击切换或选择文件夹")
@@ -1515,25 +1546,56 @@ mod tests {
     }
 
     #[test]
-    fn workspace_menu_navigation_skips_disabled_restore_default() {
+    fn workspace_menu_navigation_skips_disabled_actions() {
+        // Unavailable root: relocate and pick are enabled, restore is disabled.
         assert_eq!(
-            WorkspaceMenuAction::PickFolder.next(true),
-            WorkspaceMenuAction::RestoreDefault
-        );
-        assert_eq!(
-            WorkspaceMenuAction::RestoreDefault.next(true),
-            WorkspaceMenuAction::RestoreDefault
-        );
-        assert_eq!(
-            WorkspaceMenuAction::PickFolder.next(false),
+            WorkspaceMenuAction::Relocate.next(true, false),
             WorkspaceMenuAction::PickFolder
         );
         assert_eq!(
-            WorkspaceMenuAction::RestoreDefault.previous(true),
+            WorkspaceMenuAction::PickFolder.next(true, false),
+            WorkspaceMenuAction::Relocate
+        );
+        assert_eq!(
+            WorkspaceMenuAction::Relocate.previous(true, false),
+            WorkspaceMenuAction::PickFolder
+        );
+        // Available root: relocate is hidden/disabled; pick <-> restore.
+        assert_eq!(
+            WorkspaceMenuAction::PickFolder.next(false, true),
+            WorkspaceMenuAction::RestoreDefault
+        );
+        assert_eq!(
+            WorkspaceMenuAction::RestoreDefault.next(false, true),
             WorkspaceMenuAction::PickFolder
         );
         assert_eq!(
-            WorkspaceMenuAction::PickFolder.previous(false),
+            WorkspaceMenuAction::PickFolder.previous(false, true),
+            WorkspaceMenuAction::RestoreDefault
+        );
+        assert_eq!(
+            WorkspaceMenuAction::PickFolder.next(false, false),
+            WorkspaceMenuAction::PickFolder
+        );
+        assert_eq!(
+            WorkspaceMenuAction::PickFolder.previous(false, false),
+            WorkspaceMenuAction::PickFolder
+        );
+        // Relocate disabled (available root or active run) is skipped as well.
+        assert_eq!(
+            WorkspaceMenuAction::Relocate.next(false, false),
+            WorkspaceMenuAction::PickFolder
+        );
+        assert_eq!(
+            WorkspaceMenuAction::Relocate.previous(false, false),
+            WorkspaceMenuAction::PickFolder
+        );
+        assert_eq!(
+            WorkspaceMenuAction::from_index(WorkspaceMenuAction::RELOCATE_INDEX),
+            WorkspaceMenuAction::Relocate
+        );
+        assert_eq!(
+            WorkspaceMenuAction::from_index(WorkspaceMenuAction::PICK_FOLDER_INDEX),
             WorkspaceMenuAction::PickFolder
         );
         assert_eq!(
@@ -1541,7 +1603,7 @@ mod tests {
             WorkspaceMenuAction::RestoreDefault
         );
         assert_eq!(
-            WorkspaceMenuAction::from_index(WorkspaceMenuAction::PICK_FOLDER_INDEX),
+            WorkspaceMenuAction::from_index(99),
             WorkspaceMenuAction::PickFolder
         );
     }

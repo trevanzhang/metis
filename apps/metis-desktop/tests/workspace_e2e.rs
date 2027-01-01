@@ -380,7 +380,7 @@ async fn missing_workspace_root_is_unavailable_never_falls_back_and_can_relocate
         SubmitError::WorkspaceUnavailable(message) => {
             assert!(message.contains("工作区不可用"), "{message}");
             assert!(message.contains("vanishing-project"), "{message}");
-            assert!(message.contains("重新选择文件夹"), "{message}");
+            assert!(message.contains("重新定位原工作区"), "{message}");
         }
         other => panic!("expected WorkspaceUnavailable, got {other:?}"),
     }
@@ -435,6 +435,210 @@ async fn missing_workspace_root_is_unavailable_never_falls_back_and_can_relocate
     wait_run_succeeded(&backend, "默认工作区恢复成功").await;
     let default_path = default_root(&backend).display().to_string();
     assert!(request_contains(&mock, 0, &default_path));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relocate_repairs_unavailable_workspace_preserving_history_draft_and_paused_queue() {
+    let roots = tempfile::tempdir().unwrap();
+    let custom_a = roots.path().join("relocate-a");
+    let custom_b = roots.path().join("relocate-b");
+    let custom_c = roots.path().join("relocate-c");
+    std::fs::create_dir_all(&custom_a).unwrap();
+    std::fs::create_dir_all(&custom_b).unwrap();
+    std::fs::create_dir_all(&custom_c).unwrap();
+    let mock = MockModelServer::start(vec![
+        MockModelResponse::text("第一轮完成")
+            .with_delays(Duration::from_millis(1200), Duration::ZERO),
+        MockModelResponse::text("重定位后排队完成"),
+    ])
+    .await;
+    let Context {
+        _dir,
+        paths,
+        backend,
+        mut rx,
+        ..
+    } = open_context();
+    configure_model(&backend, &mock.base_url());
+
+    let expected_a = expected_root(&paths, &custom_a);
+    let expected_b = expected_root(&paths, &custom_b);
+    let expected_c = expected_root(&paths, &custom_c);
+    let session = backend.new_session().unwrap();
+    backend
+        .set_session_workspace(Some(&session.id), Some(&custom_a))
+        .expect("set workspace A");
+
+    let first = backend
+        .submit_message("第一条消息".to_string())
+        .expect("submit first");
+    assert!(matches!(first, SubmitOutcomeView::Started { .. }));
+    let second = backend
+        .submit_message("排队消息".to_string())
+        .expect("queue second");
+    assert!(matches!(second, SubmitOutcomeView::Queued { .. }));
+
+    // Explicit relocation rejects an original root that is still available.
+    let err = backend
+        .relocate_session_workspace(Some(&session.id), Some(&custom_b))
+        .expect_err("available original root must reject relocation");
+    assert!(err.contains("原工作区仍可用"), "{err}");
+    let snap = backend.snapshot();
+    assert_eq!(snap.active_session_id.as_deref(), Some(session.id.as_str()));
+    assert_eq!(snap.current.as_ref().unwrap().workspace.root, expected_a);
+    assert_eq!(snap.sessions.len(), 1);
+
+    // Remove A while the first run is still active: unavailable now, but the
+    // active run must still reject in-place relocation.
+    std::fs::remove_dir_all(&custom_a).unwrap();
+    let err = backend
+        .relocate_session_workspace(Some(&session.id), Some(&custom_b))
+        .expect_err("active run must reject relocation");
+    assert!(err.contains("运行"), "{err}");
+    let snap = backend.snapshot();
+    assert_eq!(snap.current.as_ref().unwrap().id, session.id);
+    assert_eq!(snap.current.as_ref().unwrap().workspace.root, expected_a);
+    assert!(!snap.workspace.available);
+    assert_eq!(snap.sessions.len(), 1);
+
+    // Wait until the first run finalizes; the missing root pauses the queue.
+    let event = wait_event(&mut rx, Duration::from_secs(20), |event| {
+        matches!(
+            event,
+            BackendEvent::Notice(notice)
+                if notice.action == Some(NoticeAction::ChooseWorkspace)
+        )
+    })
+    .await;
+    match event {
+        BackendEvent::Notice(notice) => {
+            assert!(notice.message.contains("队列已暂停"), "{}", notice.message);
+        }
+        _ => unreachable!(),
+    }
+    let snap = backend.snapshot();
+    let current = snap.current.as_ref().unwrap();
+    assert_eq!(current.id, session.id);
+    assert!(current.active_run.is_none());
+    assert!(current.queue_paused);
+    assert_eq!(current.queue.len(), 1);
+    assert!(current.messages.iter().any(|m| m.content == "第一条消息"));
+    assert!(current.messages.iter().any(|m| m.content == "第一轮完成"));
+    assert_eq!(mock.request_count(), 1);
+    backend
+        .save_draft(&session.id, "修复时保留草稿")
+        .expect("save draft before relocation");
+
+    // Invalid or protected replacement roots are rejected without touching
+    // the original session, history, draft or paused queue.
+    for candidate in [
+        backend.paths().data_dir.clone(),
+        backend.paths().home_dir.clone(),
+        roots.path().join("missing-target"),
+    ] {
+        let err = backend
+            .relocate_session_workspace(Some(&session.id), Some(&candidate))
+            .expect_err("unsafe replacement root must be rejected");
+        assert!(!err.is_empty());
+        let snap = backend.snapshot();
+        let current = snap.current.as_ref().unwrap();
+        assert_eq!(current.id, session.id);
+        assert_eq!(current.workspace.root, expected_a);
+        assert!(!current.workspace.available);
+        assert_eq!(current.draft, "修复时保留草稿");
+        assert!(current.queue_paused);
+        assert_eq!(current.queue.len(), 1);
+        assert_eq!(mock.request_count(), 1);
+    }
+
+    // A normal workspace change with history/queue still opens a new session
+    // and leaves the original paused session intact.
+    let normal = backend
+        .set_session_workspace(Some(&session.id), Some(&custom_c))
+        .expect("normal change creates a new session");
+    assert!(normal.created_new);
+    assert!(!normal.relocated);
+    assert_ne!(normal.session_id, session.id);
+    assert_eq!(normal.workspace.root, expected_c);
+    let snap = backend.snapshot();
+    assert_eq!(
+        snap.active_session_id.as_deref(),
+        Some(normal.session_id.as_str())
+    );
+    assert!(snap.current.as_ref().unwrap().messages.is_empty());
+    assert_eq!(snap.sessions.len(), 2);
+
+    backend
+        .switch_session(&session.id)
+        .expect("switch back to original session");
+    let snap = wait_snapshot(&backend, Duration::from_secs(2), |snap| {
+        snap.active_session_id.as_deref() == Some(session.id.as_str())
+    })
+    .await;
+    let current = snap.current.as_ref().unwrap();
+    assert_eq!(current.workspace.root, expected_a);
+    assert!(!current.workspace.available);
+    assert_eq!(current.draft, "修复时保留草稿");
+    assert!(current.queue_paused);
+    assert_eq!(current.queue.len(), 1);
+    assert!(current.messages.iter().any(|m| m.content == "第一轮完成"));
+
+    // Explicit relocation repairs the original session in place, preserving
+    // history, draft and queue without replaying the queued message.
+    let relocated = backend
+        .relocate_session_workspace(Some(&session.id), Some(&custom_b))
+        .expect("relocate original session to safe root B");
+    assert!(relocated.relocated);
+    assert!(!relocated.created_new);
+    assert_eq!(relocated.session_id, session.id);
+    assert_eq!(relocated.workspace.root, expected_b);
+    assert!(relocated.workspace.available);
+    assert!(!relocated.workspace.is_default);
+    let snap = backend.snapshot();
+    assert_eq!(snap.active_session_id.as_deref(), Some(session.id.as_str()));
+    assert_eq!(snap.workspace.root, expected_b);
+    assert_eq!(
+        snap.sessions.len(),
+        2,
+        "relocation must not create a session"
+    );
+    let current = snap.current.as_ref().unwrap();
+    assert_eq!(current.id, session.id);
+    assert_eq!(current.workspace.root, expected_b);
+    assert!(current.messages.iter().any(|m| m.content == "第一条消息"));
+    assert!(current.messages.iter().any(|m| m.content == "第一轮完成"));
+    assert_eq!(current.draft, "修复时保留草稿");
+    assert!(current.active_run.is_none());
+    assert!(
+        current.queue_paused,
+        "relocation must not implicitly resume"
+    );
+    assert_eq!(current.queue.len(), 1);
+    assert!(current.queue[0].content.contains("排队消息"));
+    assert_eq!(
+        mock.request_count(),
+        1,
+        "relocation must not implicitly replay queued messages"
+    );
+
+    // Only an explicit resume dispatches the preserved queue against B.
+    backend
+        .resume_queue(&session.id)
+        .expect("explicit resume after relocation");
+    let snap = wait_run_succeeded(&backend, "重定位后排队完成").await;
+    let current = snap.current.as_ref().unwrap();
+    assert_eq!(current.id, session.id);
+    assert_eq!(current.workspace.root, expected_b);
+    assert!(current.queue.is_empty());
+    assert!(!current.queue_paused);
+    assert!(current.messages.iter().any(|m| m.content == "排队消息"));
+    assert!(current.messages.iter().any(|m| m.content == "第一条消息"));
+    assert!(current.messages.iter().any(|m| m.content == "第一轮完成"));
+    assert_eq!(mock.request_count(), 2);
+    assert!(
+        request_contains(&mock, 1, &expected_b.display().to_string()),
+        "resumed queued run must bind to the relocated root B"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

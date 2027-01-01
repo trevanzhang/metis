@@ -49,7 +49,7 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 - 会话保留完整消息列表。默认从底部开始布局最近 48 条消息，高窗口按需增加。上滚接近已加载区域顶部时，每次向前加载最多 48 条，用实测高度补偿滚动位置。底部不保存锚点，历史前缀尚未布局时保存 `row:<行内位移>:<消息 ID>`。旧版有符号像素偏移仍按完整列表布局恢复。
 - 每个会话视图按消息 ID 和完整原文复用 Markdown 语法树。渲染和复制选区使用同一解析结果。字体、颜色、折行和选区仍随当前窗口计算。缓存最多 512 条、原文合计 1 MiB，超出时正常解析。语法树自身的内存另计。切换会话、截短或清空历史时释放缓存。
 - 对话与翻译的文本分片立即追加，直到 GPUI 下次渲染只发一次增量刷新请求。渲染时根据最新阅读位置决定是否跟随对话滚动。快照、审批和终态事件独立处理。
-- 普通状态快照复用当前后端的记忆和技能视图，每次检查已知文件和目录的修改时间与大小，最多复用 2 秒。写入或撤销记忆、工具完成和手动刷新时使缓存失效。外部变更若未改变已跟踪的元数据，需等缓存过期后的下一次快照或手动刷新。每轮实际派发都重新读取记忆并发现技能，技能命令展开与系统提示词共用本轮目录。
+- 普通状态快照复用当前后端的记忆和技能视图（`CachedMemorySkills`），每次检查已知文件和目录（含 `memory/journal/`）的修改时间与大小并比对 `config.disabled_skills` 黑名单，最多复用 2 秒。写入或撤销记忆、工具完成、切换技能启停和手动刷新时使缓存失效。外部变更若未改变已跟踪的元数据，需等缓存过期后的下一次快照或手动刷新。每轮实际派发都重新读取记忆并发现技能（按 `excluding_disabled` 过滤停用项），技能命令展开与系统提示词共用本轮目录。
 
 运行 `cargo run --release --locked -p metis-desktop --example p1_perf` 可对照解析耗时、检查模拟帧内刷新请求数，并测量快照与显式刷新的耗时。该程序不测量 GPU 帧率。
 
@@ -61,6 +61,7 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 - **公共技能目录**（`~/.agents/skills/`，可由 `METIS_SHARED_SKILLS_DIR` 覆盖或设为 `none` 禁用）：自动扫描并与 `~/.metis/skills/` 合并去重，同名时 `~/.metis/skills/` 优先生效。
 - **运行态目录**（Windows `%LOCALAPPDATA%\metis\`，隔离模式 `<METIS_HOME>/data`，可由 `METIS_DATA_DIR` 覆盖）：存放 `metis.db`、`memory-history.json` 与日志。
 - **凭据存储**：API Key 与 MCP Token 仅保存在 Windows Credential Manager，配置文件只存引用名（`credential_ref`）。
+- **本地资产打开边界（`Backend::open_local_asset_path`）**：打开前经词法归一化与 canonicalize 解析，并按平台规则做大小写不敏感的路径边界校验；仅放行 `SOUL.md`、`MEMORY.md`、`memory/` 专题与 `memory/journal/` 月志文件，以及已发现的技能目录和 `SKILL.md`（含合法符号链接/junction 技能目录），拒绝 `config.toml`、`data_dir` 及 `..` 或符号链接越界逃逸。缺失的 `SOUL.md` 会先写入默认模板，`MEMORY.md` 与目录在打开前自动确保已初始化。
 - **逐会话工作区**：每个会话可持久化自定义工作区根目录（`workspace_root`），默认与旧会话均为 `<home>/workspace`。`AppPaths::validate_workspace_root` 在 canonicalize 后拒绝缺失/文件/相对路径、磁盘根目录、`home_dir`（含配置、技能、记忆）、`data_dir`、共享技能目录及其祖先目录，并拒绝解析后指向受保护位置的符号链接以及被重定向到受保护位置的默认工作区；`Backend` 在会话启动/派发/重试/重生成与队列恢复前重新校验，缺失或失联根目录返回显式「工作区不可用」错误而非回退默认根目录，活动运行与排队任务固定使用启动时捕获的根目录快照（`workspace_dir` 设为校验后的实际根目录）。`Backend::set_session_workspace` 对已有消息/运行/队列的会话仍始终新建会话；仅 `Backend::relocate_session_workspace` 在原会话内修复失效工作区，且要求原根当前不可用、目标根通过相同安全校验、该会话无活动运行（同时检查 coordinator 与 runtime `active_runs`）；修复保留历史、草稿与队列，非空队列强制暂停，不触发任何隐式派发。
 
 ### 3.2 工具访问权限矩阵
@@ -101,6 +102,7 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 
 - **模型设置（`ui/mod.rs`、`ui/model_settings.rs`）**：`MetisView` 在设置打开时单独渲染设置页。`Panel` 管理详情、浮层、待添加模型及请求状态。模型编辑字段与 MCP 表单分别同步，后台快照不会重置模型草稿。测试、拉取和保存通过 `RuntimeBridge` 交给 `Backend`。复用密钥须匹配已有服务商及其端点。测试目标变化后丢弃迟到的旧测试结果，关闭添加浮层后丢弃未完成的拉取结果。
 - **MCP 设置（`ui/mcp_settings.rs`、`ui/mcp_tools.rs`）**：列表通过「添加服务器」新建，详情用「测试连接 / 刷新工具」按 `request_id` 归属测试结果；刷新只更新发现目录，不清空已选草稿。工具目录复用 `FieldId::McpAllowedTools` 搜索，支持仅看已选、分组折叠与当前可见项批量勾选，已选但未发现的工具可移除；目录行只显示短描述预览，完整名称与描述保留在悬停提示中。
+- **记忆与技能设置（`ui/memory_skills.rs`、`ui/memory_pages.rs`、`ui/skills_directory.rs`）**：`Panel` 维护「首页 → 详情 → 浮层」分层状态机，`FieldId::MemoryFilter` / `FieldId::SkillFilter` 分别驱动长期记忆与技能目录筛选，`Esc` 逐层返回（先关浮层、再退详情回首页、最后退出设置）。启停开关按 `AppConfig.disabled_skills` 持久化黑名单，模型上下文与斜杠候选经 `SkillCatalog::excluding_disabled` 过滤；行内开关乐观更新本地状态，经 `UiCommand::SetSkillEnabled` 交 `RuntimeBridge` 后台写盘，再由 `UiEvent::SkillToggle` 回执结算（失败时恢复状态并提示错误）。
 
 ## 5. 架构决策记录（ADR）
 

@@ -63,6 +63,7 @@ pub struct ProviderConfig {
     system_prompt: Option<String>,
     max_tokens: Option<u32>,
     compat: OpenAiCompat,
+    image_input: bool,
 }
 
 impl fmt::Debug for ProviderConfig {
@@ -77,6 +78,7 @@ impl fmt::Debug for ProviderConfig {
                 &self.system_prompt.as_ref().map(|_| "<configured>"),
             )
             .field("max_tokens", &self.max_tokens)
+            .field("image_input", &self.image_input)
             .finish_non_exhaustive()
     }
 }
@@ -112,6 +114,7 @@ impl ProviderConfig {
             system_prompt: None,
             max_tokens: None,
             compat: OpenAiCompat::default(),
+            image_input: true,
         })
     }
 
@@ -133,6 +136,18 @@ impl ProviderConfig {
     pub fn with_compat(mut self, compat: OpenAiCompat) -> Self {
         self.compat = compat;
         self
+    }
+
+    /// Whether the model should receive real image content. When `false`,
+    /// yoagent replaces image blocks with a short text note so text-only
+    /// follow-ups never fail on historical images.
+    pub fn with_image_input(mut self, image_input: bool) -> Self {
+        self.image_input = image_input;
+        self
+    }
+
+    pub fn image_input(&self) -> bool {
+        self.image_input
     }
 
     pub fn base_url(&self) -> &str {
@@ -171,7 +186,7 @@ impl ProviderConfig {
         if let Some(max_tokens) = self.max_tokens {
             model_config.max_tokens = max_tokens;
         }
-        model_config
+        model_config.with_image_input(self.image_input)
     }
 }
 
@@ -271,5 +286,16 @@ mod tests {
             ProviderConfig::new("http://127.0.0.1:1/v1", "m", " ").unwrap_err(),
             ProviderConfigError::EmptyApiKey
         );
+    }
+
+    #[test]
+    fn image_input_defaults_on_and_propagates_to_model_config() {
+        let base = ProviderConfig::new("http://127.0.0.1:1/v1", "m", "k").unwrap();
+        assert!(base.image_input());
+        assert!(base.to_model_config().image_input);
+
+        let text_only = base.with_image_input(false);
+        assert!(!text_only.image_input());
+        assert!(!text_only.to_model_config().image_input);
     }
 }

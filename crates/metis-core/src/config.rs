@@ -26,6 +26,11 @@ pub struct ModelConfig {
     pub model_name: String,
     /// Name of the credential entry holding the API key. Never the key itself.
     pub credential_ref: Option<String>,
+    /// Optional explicit vision capability override for this model. `Some(false)`
+    /// marks a known text-only model, `Some(true)` marks known vision support,
+    /// and `None` keeps the compatible-service default (attempt and learn from an
+    /// explicit provider rejection).
+    pub image_input: Option<bool>,
 }
 
 impl ModelConfig {
@@ -49,6 +54,10 @@ pub struct ModelProviderConfig {
     pub credential_ref: Option<String>,
     /// Ordered, deduplicated model IDs available under this provider.
     pub models: Vec<String>,
+    /// Explicit vision capability override for the models under this provider.
+    /// `None` attempts image input on unknown compatible services and remembers
+    /// an explicit provider rejection; see `ModelConfig::image_input`.
+    pub image_input: Option<bool>,
 }
 
 impl ModelProviderConfig {
@@ -81,6 +90,7 @@ pub struct ResolvedModel {
     pub endpoint: String,
     pub model_name: String,
     pub credential_ref: Option<String>,
+    pub image_input: Option<bool>,
 }
 
 /// Derive a concise, readable provider label from an endpoint URL when the user
@@ -349,6 +359,7 @@ impl AppConfig {
             endpoint: self.model.endpoint.trim().to_string(),
             credential_ref: self.model.credential_ref.clone(),
             models,
+            image_input: self.model.image_input,
         }]
     }
 
@@ -376,6 +387,7 @@ impl AppConfig {
                 endpoint: provider.endpoint.trim().to_string(),
                 model_name: active.model_name.clone(),
                 credential_ref: provider.credential_ref.clone(),
+                image_input: provider.image_input,
             });
         }
         for provider in &providers {
@@ -389,6 +401,7 @@ impl AppConfig {
                     endpoint: provider.endpoint.trim().to_string(),
                     model_name: model_name.trim().to_string(),
                     credential_ref: provider.credential_ref.clone(),
+                    image_input: provider.image_input,
                 });
             }
         }
@@ -435,6 +448,7 @@ impl AppConfig {
                 endpoint: provider.endpoint,
                 model_name,
                 credential_ref: provider.credential_ref,
+                image_input: provider.image_input,
             };
         } else {
             self.active_model = None;
@@ -443,6 +457,7 @@ impl AppConfig {
                     endpoint: first.endpoint.clone(),
                     model_name: String::new(),
                     credential_ref: first.credential_ref.clone(),
+                    image_input: first.image_input,
                 };
             } else {
                 self.model = ModelConfig::default();
@@ -663,6 +678,7 @@ mod tests {
                 endpoint: "https://example.invalid/v1".into(),
                 model_name: "example-model".into(),
                 credential_ref: Some("metis/model".into()),
+                image_input: None,
             },
             hotkey: HotkeyConfig {
                 primary: "Ctrl+Alt+Space".into(),
@@ -833,6 +849,46 @@ alternatives = ["Ctrl+Alt+Space"]
     }
 
     #[test]
+    fn image_input_capability_round_trips_and_mirrors_legacy_model() {
+        let legacy: AppConfig = toml::from_str(
+            r#"
+[model]
+endpoint = "https://legacy.example.invalid/v1"
+model_name = "text-only"
+image_input = false
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.model.image_input, Some(false));
+        let resolved = legacy.resolved_active_model().unwrap();
+        assert_eq!(resolved.image_input, Some(false));
+
+        let mut config = AppConfig {
+            model_providers: vec![ModelProviderConfig {
+                id: "local".into(),
+                endpoint: "http://127.0.0.1:3425/v1".into(),
+                models: vec!["vision-model".into()],
+                image_input: Some(false),
+                ..ModelProviderConfig::default()
+            }],
+            active_model: Some(ActiveModelRef {
+                provider_id: "local".into(),
+                model_name: "vision-model".into(),
+            }),
+            ..AppConfig::default()
+        };
+        config.sync_legacy_model_mirror();
+        assert_eq!(config.model.image_input, Some(false));
+        assert_eq!(
+            config.resolved_active_model().unwrap().image_input,
+            Some(false)
+        );
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        let parsed: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed, config);
+    }
+
+    #[test]
     fn multi_provider_config_validates_round_trips_and_syncs_legacy_mirror() {
         let mut config = AppConfig {
             model_providers: vec![
@@ -842,6 +898,7 @@ alternatives = ["Ctrl+Alt+Space"]
                     endpoint: "http://127.0.0.1:3425/v1".into(),
                     credential_ref: Some("metis/model/local/api_key".into()),
                     models: vec!["deepseek-v4.1-flash".into(), "claude-sonnet-4".into()],
+                    image_input: None,
                 },
                 ModelProviderConfig {
                     id: "openai".into(),
@@ -849,6 +906,7 @@ alternatives = ["Ctrl+Alt+Space"]
                     endpoint: "https://api.openai.com/v1".into(),
                     credential_ref: Some("metis/model/openai/api_key".into()),
                     models: vec!["gpt-4.1".into()],
+                    image_input: None,
                 },
             ],
             active_model: Some(ActiveModelRef {

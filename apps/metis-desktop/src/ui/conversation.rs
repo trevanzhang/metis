@@ -183,6 +183,7 @@ impl MessageLayout {
                 && row.created_at == message.created_at
                 && row.content == message.content
                 && row.sources == message.sources
+                && row.attachments == message.attachments
             {
                 continue;
             }
@@ -191,6 +192,7 @@ impl MessageLayout {
                 role: message.role,
                 content: message.content.clone(),
                 sources: message.sources.clone(),
+                attachments: message.attachments.clone(),
                 streaming,
                 created_at: message.created_at,
             };
@@ -430,6 +432,7 @@ mod tests {
                 created_at: m.created_at,
                 format_version: 1,
                 provider_metadata: None,
+                attachments: Vec::new(),
             })
             .collect();
         let first_ptr = old[0].content.as_ptr();

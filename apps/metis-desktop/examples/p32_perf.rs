@@ -47,6 +47,7 @@ fn scenario(count: usize, rows: usize) {
                 format_version: 1,
                 provider_metadata: None,
                 created_at: now,
+                attachments: Vec::new(),
             })
             .unwrap();
     }

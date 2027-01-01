@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use metis_core::contracts::ImageAttachment;
 use metis_core::{AccessMode, AppPaths};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot, watch};
@@ -55,6 +56,7 @@ pub enum UiCommand {
         session_hint: Option<String>,
         submit_seq: u64,
         content: String,
+        attachments: Vec<ImageAttachment>,
     },
     NewSession,
     SwitchSession {
@@ -218,6 +220,7 @@ pub enum UiEvent {
         /// before failing, so the UI can keep restored text on that session.
         resolved_session_id: Option<String>,
         content: String,
+        attachments: Vec<ImageAttachment>,
         result: Result<SubmitOutcomeView, SubmitError>,
     },
     Steer {
@@ -258,8 +261,17 @@ pub enum UiEvent {
 }
 
 #[derive(Debug, Clone)]
+pub struct DraftWrite {
+    pub content: String,
+    pub attachments: Vec<ImageAttachment>,
+    pub next_number: u32,
+}
+
+#[derive(Debug, Clone)]
 struct PendingDraft {
     content: String,
+    attachments: Vec<ImageAttachment>,
+    next_number: u32,
     seq: u64,
 }
 
@@ -293,13 +305,25 @@ impl SharedWrites {
         self.seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    fn queue_draft(&self, session_id: String, content: String) -> u64 {
+    fn queue_draft(
+        &self,
+        session_id: String,
+        content: String,
+        attachments: Vec<ImageAttachment>,
+        next_number: u32,
+    ) -> u64 {
         let seq = self.next_seq();
         {
             let mut pending = lock_writes(&self.pending);
-            pending
-                .drafts
-                .insert(session_id, PendingDraft { content, seq });
+            pending.drafts.insert(
+                session_id,
+                PendingDraft {
+                    content,
+                    attachments,
+                    next_number,
+                    seq,
+                },
+            );
         }
         self.notify.notify_one();
         seq
@@ -324,7 +348,7 @@ impl SharedWrites {
 }
 
 struct PendingBatch {
-    drafts: Vec<(String, String)>,
+    drafts: Vec<(String, DraftWrite)>,
     scrolls: Vec<(String, Option<String>)>,
 }
 
@@ -349,7 +373,14 @@ fn take_pending_batch_through(shared: &SharedWrites, watermark: u64) -> PendingB
     let drained_drafts: Vec<(String, PendingDraft)> = pending.drafts.drain().collect();
     for (session_id, draft) in drained_drafts {
         if draft.seq <= watermark {
-            drafts.push((session_id, draft.content));
+            drafts.push((
+                session_id,
+                DraftWrite {
+                    content: draft.content,
+                    attachments: draft.attachments,
+                    next_number: draft.next_number,
+                },
+            ));
         } else {
             pending.drafts.insert(session_id, draft);
         }
@@ -388,7 +419,14 @@ fn take_pending_for_submit(
                 held_target = Some(draft);
             }
         } else {
-            drafts.push((session_id, draft.content));
+            drafts.push((
+                session_id,
+                DraftWrite {
+                    content: draft.content,
+                    attachments: draft.attachments,
+                    next_number: draft.next_number,
+                },
+            ));
         }
     }
     let mut scrolls = Vec::new();
@@ -409,8 +447,13 @@ async fn flush_batch(backend: &Backend, batch: PendingBatch) {
     }
     let backend = backend.clone();
     let result = tokio::task::spawn_blocking(move || {
-        for (session_id, content) in batch.drafts {
-            if let Err(error) = backend.save_draft(&session_id, &content) {
+        for (session_id, draft) in batch.drafts {
+            if let Err(error) = backend.save_draft_with_attachments(
+                &session_id,
+                &draft.content,
+                &draft.attachments,
+                draft.next_number,
+            ) {
                 tracing::warn!(%error, %session_id, "failed to persist composer draft");
             }
         }
@@ -637,10 +680,22 @@ impl RuntimeBridge {
     /// the same session keep only the latest content and persist it after a
     /// short trailing debounce or at the next ordered boundary command.
     pub fn queue_draft(&self, session_id: impl Into<String>, content: impl Into<String>) -> bool {
+        self.queue_draft_with_attachments(session_id, content, Vec::new(), 0)
+    }
+
+    /// Queue a coalesced composer draft save including image attachments and
+    /// the monotonic next image ordinal.
+    pub fn queue_draft_with_attachments(
+        &self,
+        session_id: impl Into<String>,
+        content: impl Into<String>,
+        attachments: Vec<ImageAttachment>,
+        next_number: u32,
+    ) -> bool {
         let session_id = session_id.into();
         let content = content.into();
         self.queue_write(|shared| {
-            shared.queue_draft(session_id, content);
+            shared.queue_draft(session_id, content, attachments, next_number);
         })
     }
 
@@ -697,6 +752,17 @@ impl RuntimeBridge {
         session_hint: Option<String>,
         content: String,
     ) -> bool {
+        self.submit_message_with_attachments(request_id, session_hint, content, Vec::new())
+    }
+
+    /// Submit a message together with composer image attachments.
+    pub fn submit_message_with_attachments(
+        &self,
+        request_id: u64,
+        session_hint: Option<String>,
+        content: String,
+        attachments: Vec<ImageAttachment>,
+    ) -> bool {
         let Some(shared) = &self.shared else {
             return false;
         };
@@ -709,6 +775,7 @@ impl RuntimeBridge {
                     session_hint,
                     submit_seq,
                     content,
+                    attachments,
                 },
             })
             .is_ok()
@@ -1081,6 +1148,7 @@ async fn handle_command(
         request_id,
         session_hint,
         content,
+        attachments,
         ..
     } = command
     {
@@ -1090,6 +1158,7 @@ async fn handle_command(
                 session_hint,
                 submit_seq: watermark,
                 content,
+                attachments,
             },
             shared,
             backend,
@@ -1501,6 +1570,7 @@ struct SubmitCommand {
     session_hint: Option<String>,
     submit_seq: u64,
     content: String,
+    attachments: Vec<ImageAttachment>,
 }
 
 async fn handle_submit(
@@ -1514,6 +1584,7 @@ async fn handle_submit(
         session_hint,
         submit_seq,
         content,
+        attachments,
     } = command;
     // Flush only updates queued at or before this submit boundary. Drafts for
     // the submit target at or before the cutoff are held separately:
@@ -1532,6 +1603,7 @@ async fn handle_submit(
     } else {
         let backend_call = backend.clone();
         let submit_content = content.clone();
+        let submit_attachments = attachments.clone();
         let expected_session = session_hint.clone();
         let submit_result = tokio::task::spawn_blocking(move || {
             if backend_call.active_session_id() != expected_session {
@@ -1539,7 +1611,7 @@ async fn handle_submit(
                     "会话已切换，消息未发送，请重试。".to_string(),
                 ));
             }
-            backend_call.submit_message(submit_content)
+            backend_call.submit_message_with_attachments(submit_content, submit_attachments)
         })
         .await;
         match submit_result {
@@ -1580,6 +1652,7 @@ async fn handle_submit(
             session_hint,
             resolved_session_id,
             content,
+            attachments,
             result,
         },
     );

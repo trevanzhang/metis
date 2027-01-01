@@ -87,6 +87,7 @@ async fn legacy_single_model_config_migrates_seamlessly_and_keeps_credential() {
             endpoint: "https://legacy.example.invalid/v1".into(),
             model_name: "legacy-model-1".into(),
             credential_ref: Some(MODEL_CREDENTIAL_REF.into()),
+            image_input: None,
         },
         ..Default::default()
     };

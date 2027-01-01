@@ -28,8 +28,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use metis_core::contracts::{
-    AppEvent, AppEventKind, ChatMessage, MessageRole, RunStatus, SourceLink, ToolPhase,
-    ToolPolicyDecision, ToolReceipt,
+    AppEvent, AppEventKind, ChatMessage, ImageAttachment, MessageRole, RunStatus, SourceLink,
+    ToolPhase, ToolPolicyDecision, ToolReceipt,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
@@ -222,6 +222,9 @@ pub struct RunRequest {
     /// `yoagent::Agent` context before this turn. Empty clears previous
     /// in-memory context (so a reused adapter never leaks another session).
     pub history: Vec<ChatMessage>,
+    /// Images attached to this turn's user message. They are encoded as real
+    /// multimodal `Content::Image` blocks alongside a numbered legend.
+    pub attachments: Vec<ImageAttachment>,
     pub timeout: Option<Duration>,
 }
 
@@ -236,6 +239,7 @@ impl RunRequest {
             run_id: run_id.into(),
             prompt: prompt.into(),
             history: Vec::new(),
+            attachments: Vec::new(),
             timeout: None,
         }
     }
@@ -250,6 +254,104 @@ impl RunRequest {
         self.history = history;
         self
     }
+
+    /// Attach images to this turn's user message.
+    pub fn with_attachments(mut self, attachments: Vec<ImageAttachment>) -> Self {
+        self.attachments = attachments;
+        self
+    }
+}
+
+/// Standard base64 (RFC 4648, padded) encoder used for multimodal image
+/// payloads. Implemented locally to avoid adding a dependency edge just for
+/// the data-URL encoding.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut chunks = bytes.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn usable_attachments(attachments: &[ImageAttachment]) -> Vec<&ImageAttachment> {
+    attachments
+        .iter()
+        .filter(|attachment| {
+            !attachment.bytes.is_empty()
+                && attachment.mime_type.starts_with("image/")
+                && !attachment
+                    .mime_type
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+        })
+        .collect()
+}
+
+fn user_message_with_attachments(text: &str, attachments: &[ImageAttachment]) -> Option<Message> {
+    let images = usable_attachments(attachments);
+    if text.trim().is_empty() && images.is_empty() {
+        return None;
+    }
+    let mut content = Vec::with_capacity(1 + images.len());
+    if images.is_empty() {
+        content.push(Content::Text {
+            text: text.to_string(),
+        });
+    } else {
+        let legend = images
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| format!("#图片{}（第{}张）", attachment.number, index + 1))
+            .collect::<Vec<_>>()
+            .join("、");
+        let mut body = String::new();
+        if !text.trim().is_empty() {
+            body.push_str(text);
+            body.push_str("\n\n");
+        }
+        body.push_str(&format!(
+            "[附图说明] 本条消息附带 {} 张图片，按下方图片顺序对应编号：{}。请将正文中的 #图片N 引用与对应编号的图片关联理解。",
+            images.len(),
+            legend
+        ));
+        content.push(Content::Text { text: body });
+        for attachment in images {
+            content.push(Content::Image {
+                data: encode_base64(&attachment.bytes),
+                mime_type: attachment.mime_type.clone(),
+            });
+        }
+    }
+    Some(Message::User {
+        content,
+        timestamp: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+    })
 }
 
 /// Convert persisted conversation messages into yoagent history. System
@@ -259,8 +361,9 @@ pub fn history_to_agent_messages(history: &[ChatMessage]) -> Vec<AgentMessage> {
     history
         .iter()
         .filter_map(|message| match message.role {
-            MessageRole::User if !message.content.trim().is_empty() => {
-                Some(AgentMessage::Llm(Message::user(message.content.clone())))
+            MessageRole::User => {
+                user_message_with_attachments(&message.content, &message.attachments)
+                    .map(AgentMessage::Llm)
             }
             MessageRole::Assistant if !message.content.trim().is_empty() => {
                 Some(AgentMessage::Llm(Message::assistant(
@@ -1641,9 +1744,10 @@ impl AgentAdapter {
         request: RunRequest,
         events: mpsc::UnboundedSender<AppEvent>,
     ) -> Result<RunOutcome, AdapterError> {
-        if request.prompt.trim().is_empty() {
+        let current_message = user_message_with_attachments(&request.prompt, &request.attachments);
+        let Some(current_message) = current_message else {
             return Err(AdapterError::EmptyPrompt);
-        }
+        };
         let _run_guard = self.run_slot.lock().await;
         self.gate.clear();
         let prior_receipt_ids: HashSet<String> = self.receipts.ids().into_iter().collect();
@@ -1685,7 +1789,13 @@ impl AgentAdapter {
             // Replace (never append) so follow-ups see exactly the durable
             // session history and stale turns from previous runs never leak.
             agent.replace_messages(restored_history);
-            agent.prompt(request.prompt.clone()).await
+            if request.attachments.is_empty() {
+                agent.prompt(request.prompt.clone()).await
+            } else {
+                agent
+                    .prompt_messages(vec![AgentMessage::Llm(current_message)])
+                    .await
+            }
         };
 
         let timeout = request.timeout.unwrap_or(self.run_timeout);

@@ -164,6 +164,7 @@ fn history() {
             format_version: 1,
             provider_metadata: None,
             created_at: session.created_at,
+            attachments: Vec::new(),
         })
         .unwrap();
     }

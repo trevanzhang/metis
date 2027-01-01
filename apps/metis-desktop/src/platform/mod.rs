@@ -6,6 +6,8 @@ use std::time::Instant;
 use crate::backend::BackendEvent;
 use crate::runtime::UiEvent;
 
+pub mod clipboard;
+
 pub mod windows;
 
 /// Actions triggered from the native tray menu / tray icon.

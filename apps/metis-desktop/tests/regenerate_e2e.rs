@@ -369,6 +369,7 @@ async fn regenerate_rejected_when_model_not_configured_and_keeps_old_messages() 
             format_version: 1,
             provider_metadata: None,
             created_at: now,
+            attachments: Vec::new(),
         };
         store.commit_message(&user).expect("commit user");
         let assistant = ChatMessage {
@@ -380,6 +381,7 @@ async fn regenerate_rejected_when_model_not_configured_and_keeps_old_messages() 
             format_version: 1,
             provider_metadata: None,
             created_at: now,
+            attachments: Vec::new(),
         };
         store.append_message(&assistant).expect("append assistant");
         store

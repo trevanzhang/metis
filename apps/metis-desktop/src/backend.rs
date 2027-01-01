@@ -27,11 +27,12 @@ use metis_agent::policy::{MetisToolPolicy, ReadOnlyToolPolicy, ToolPolicy};
 use metis_agent::provider::ProviderConfig;
 use metis_core::{
     AccessMode, ActiveModelRef, AppConfig, AppEvent, AppEventKind, AppPaths,
-    CURRENT_MESSAGE_FORMAT_VERSION, ChatMessage, ClearSummary, ConfigStore, MemoryActor,
-    MemoryError, MemoryStore, MessageRole, ModelProviderConfig, QueueState, QueuedMessage,
-    RecoveryReport, ResolvedModel, RunState, RunStatus, SessionCoordinator, SessionInfo,
-    SessionSearchHit, SkillCatalog, SkillEntry, SkillSource, SourceLink, Store, ToolCallRecord,
-    ToolPhase, TranslationContext, default_provider_display_name,
+    CURRENT_MESSAGE_FORMAT_VERSION, ChatMessage, ClearSummary, ConfigStore, ImageAttachment,
+    ImageReference, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENTS, MemoryActor, MemoryError,
+    MemoryStore, MessageRole, ModelProviderConfig, QueueState, QueuedMessage, RecoveryReport,
+    ResolvedModel, RunState, RunStatus, SessionCoordinator, SessionInfo, SessionSearchHit,
+    SkillCatalog, SkillEntry, SkillSource, SourceLink, Store, ToolCallRecord, ToolPhase,
+    TranslationContext, default_provider_display_name,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
@@ -447,6 +448,8 @@ pub struct SessionView {
     pub updated_at: DateTime<Utc>,
     pub scroll_anchor: Option<String>,
     pub draft: String,
+    pub draft_attachments: Vec<ImageAttachment>,
+    pub draft_next_number: u32,
     pub messages: Vec<ChatMessage>,
     pub queue: Vec<QueuedMessage>,
     pub queue_paused: bool,
@@ -644,6 +647,9 @@ pub enum SubmitOutcomeView {
 pub enum SubmitError {
     Empty,
     ModelNotConfigured(String),
+    /// The active model is known to reject image input; rejected before any
+    /// request or session mutation so the caller keeps its draft.
+    VisionUnsupported(String),
     Internal(String),
 }
 
@@ -651,7 +657,9 @@ impl std::fmt::Display for SubmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SubmitError::Empty => write!(f, "消息内容不能为空"),
-            SubmitError::ModelNotConfigured(message) | SubmitError::Internal(message) => {
+            SubmitError::ModelNotConfigured(message)
+            | SubmitError::VisionUnsupported(message)
+            | SubmitError::Internal(message) => {
                 write!(f, "{message}")
             }
         }
@@ -702,11 +710,13 @@ struct RunExecution {
     session_id: String,
     run_id: String,
     prompt: String,
+    attachments: Vec<ImageAttachment>,
     history: Vec<ChatMessage>,
     adapter: Arc<AgentAdapter>,
     buffer: Arc<Mutex<RunBuffer>>,
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
+    vision_rejection_key: Option<String>,
 }
 
 struct PendingApproval {
@@ -1049,7 +1059,20 @@ impl Backend {
     // ---- drafts, scroll, session commands --------------------------------
 
     pub fn save_draft(&self, session_id: &str, content: &str) -> Result<(), String> {
-        if content.is_empty() {
+        self.save_draft_with_attachments(session_id, content, &[], 0)
+    }
+
+    /// Persist the composer draft including image attachments and its
+    /// monotonic next image ordinal. Empty text with no attachments deletes
+    /// the draft row.
+    pub fn save_draft_with_attachments(
+        &self,
+        session_id: &str,
+        content: &str,
+        attachments: &[ImageAttachment],
+        next_number: u32,
+    ) -> Result<(), String> {
+        if content.is_empty() && attachments.is_empty() {
             self.inner
                 .store
                 .delete_draft(session_id)
@@ -1057,7 +1080,7 @@ impl Backend {
         } else {
             self.inner
                 .store
-                .save_draft(session_id, content)
+                .save_draft_with_attachments(session_id, content, attachments, next_number)
                 .map_err(|error| error.to_string())?;
         }
         Ok(())
@@ -1257,12 +1280,15 @@ impl Backend {
             input.name.trim().to_string()
         };
 
+        let previous_image_input =
+            existing_index.and_then(|idx| config.model_providers[idx].image_input);
         let updated = ModelProviderConfig {
             id: provider_id.clone(),
             name: display_name,
             endpoint,
             credential_ref,
             models: models.clone(),
+            image_input: previous_image_input,
         };
         if let Some(idx) = existing_index {
             config.model_providers[idx] = updated;
@@ -1707,8 +1733,21 @@ impl Backend {
     // ---- chat submission / runs ------------------------------------------
 
     pub fn submit_message(&self, content: String) -> Result<SubmitOutcomeView, SubmitError> {
+        self.submit_message_with_attachments(content, Vec::new())
+    }
+
+    /// Submit a user message with optional image attachments. Attachment-only
+    /// messages are allowed: their text content is synthesized from the
+    /// numbered `#图片N` references. Image messages are never queued behind a
+    /// busy run; the caller keeps the draft and is told to retry later.
+    pub fn submit_message_with_attachments(
+        &self,
+        content: String,
+        attachments: Vec<ImageAttachment>,
+    ) -> Result<SubmitOutcomeView, SubmitError> {
+        let (content, attachments) = normalize_submission(content, attachments)?;
         let trimmed = content.trim().to_string();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && attachments.is_empty() {
             return Err(SubmitError::Empty);
         }
         let config = self.config();
@@ -1723,6 +1762,10 @@ impl Backend {
             )
         })?;
 
+        if let Some(message) = self.inner.vision_unsupported_message(&config, &attachments) {
+            return Err(SubmitError::VisionUnsupported(message));
+        }
+
         let session = self
             .inner
             .ensure_active_session(&trimmed)
@@ -1734,13 +1777,39 @@ impl Backend {
             .list_messages(&session_id)
             .map_err(|error| SubmitError::Internal(format!("读取历史失败：{error}")))?;
 
-        match self
-            .inner
-            .coordinator
-            .submit_message(&session_id, content.clone())
-            .map_err(|error| SubmitError::Internal(format!("提交消息失败：{error}")))?
-        {
+        let outcome = if attachments.is_empty() {
+            self.inner
+                .coordinator
+                .submit_message(&session_id, content.clone())
+                .map_err(|error| SubmitError::Internal(format!("提交消息失败：{error}")))?
+        } else {
+            // Images cannot be carried by the queue; decide start-vs-busy
+            // atomically under the coordinator lock so a race can never enter
+            // the Queued branch and drop the attachments/draft.
+            match self
+                .inner
+                .coordinator
+                .submit_message_immediate(&session_id, content.clone())
+            {
+                Ok(run) => metis_core::SubmitOutcome::RunStarted(run),
+                Err(metis_core::CoordinatorError::SessionBusy(_)) => {
+                    return Err(SubmitError::Internal(
+                        "当前会话正在生成或队列尚未清空；带图片的消息请在本轮结束后发送（草稿已保留）。"
+                            .to_string(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(SubmitError::Internal(format!("提交消息失败：{error}")));
+                }
+            }
+        };
+
+        match outcome {
             metis_core::SubmitOutcome::Queued(item) => {
+                debug_assert!(
+                    attachments.is_empty(),
+                    "image attachments must never enter the queue"
+                );
                 let paused = self
                     .inner
                     .coordinator
@@ -1760,8 +1829,12 @@ impl Backend {
                 })
             }
             metis_core::SubmitOutcome::RunStarted(run) => {
-                self.inner
-                    .persist_user_message(&session_id, &content, run.created_at);
+                self.inner.persist_user_message(
+                    &session_id,
+                    &content,
+                    run.created_at,
+                    attachments.clone(),
+                );
                 let _ = self.inner.rename_if_default(&session_id, &trimmed);
                 match self.inner.start_agent_run(
                     &config,
@@ -1769,6 +1842,7 @@ impl Backend {
                     &session_id,
                     run,
                     content,
+                    attachments,
                     history,
                 ) {
                     Ok(()) => {
@@ -1820,6 +1894,7 @@ impl Backend {
                         format_version: CURRENT_MESSAGE_FORMAT_VERSION,
                         provider_metadata: None,
                         created_at: now,
+                        attachments: Vec::new(),
                     };
                     let _ = inner.store.append_message(&message);
                     inner.emit_snapshot();
@@ -1997,19 +2072,31 @@ impl Backend {
             .list_messages(session_id)
             .map_err(|error| format!("读取历史失败：{error}"))?;
         let Some(index) = messages.iter().rposition(|message| {
-            message.role == MessageRole::User && !message.content.trim().is_empty()
+            message.role == MessageRole::User
+                && (!message.content.trim().is_empty() || !message.attachments.is_empty())
         }) else {
             return Err("当前会话没有可重试的用户消息".to_string());
         };
         let prompt = messages[index].content.clone();
+        let attachments = messages[index].attachments.clone();
+        if let Some(message) = self.inner.vision_unsupported_message(&config, &attachments) {
+            return Err(message);
+        }
         let history = messages[..index].to_vec();
         let run = self
             .inner
             .coordinator
             .start_run(session_id)
             .map_err(|error| format!("启动重试失败：{error}"))?;
-        self.inner
-            .start_agent_run(&config, &api_key, session_id, run, prompt, history)?;
+        self.inner.start_agent_run(
+            &config,
+            &api_key,
+            session_id,
+            run,
+            prompt,
+            attachments,
+            history,
+        )?;
         self.inner.emit_snapshot();
         Ok(())
     }
@@ -2063,6 +2150,28 @@ impl Backend {
             return Err("当前会话正在生成，请先停止后再重做".to_string());
         }
 
+        let existing_messages = self
+            .inner
+            .store
+            .list_messages(session_id)
+            .map_err(|error| format!("重做失败：{error}"))?;
+        let regenerated_attachments = existing_messages
+            .iter()
+            .position(|message| message.id == assistant_message_id)
+            .and_then(|index| {
+                existing_messages[..index]
+                    .iter()
+                    .rposition(|message| message.role == MessageRole::User)
+                    .map(|user_index| existing_messages[user_index].attachments.clone())
+            })
+            .unwrap_or_default();
+        if let Some(message) = self
+            .inner
+            .vision_unsupported_message(&config, &regenerated_attachments)
+        {
+            return Err(message);
+        }
+
         let runs_before: Vec<String> = self
             .inner
             .store
@@ -2094,6 +2203,7 @@ impl Backend {
             .ok_or_else(|| "重做失败：无法定位目标用户消息".to_string())?;
         let history = truncated.remaining_messages[..history_end].to_vec();
         let prompt = truncated.target_user_message.content.clone();
+        let attachments = truncated.target_user_message.attachments.clone();
 
         let run = self
             .inner
@@ -2101,10 +2211,15 @@ impl Backend {
             .start_run(session_id)
             .map_err(|error| format!("启动重做失败：{error}"))?;
         let run_id = run.id.clone();
-        match self
-            .inner
-            .start_agent_run(&config, &api_key, session_id, run, prompt, history)
-        {
+        match self.inner.start_agent_run(
+            &config,
+            &api_key,
+            session_id,
+            run,
+            prompt,
+            attachments,
+            history,
+        ) {
             Ok(()) => {
                 self.inner.emit_snapshot();
                 Ok(run_id)
@@ -2614,13 +2729,19 @@ impl BackendInner {
             .ok()
             .flatten()
             .or_else(|| self.coordinator.session(session_id))?;
-        let draft = self
-            .store
-            .get_draft(session_id)
-            .ok()
-            .flatten()
-            .map(|draft| draft.content)
+        let stored_draft = self.store.get_draft(session_id).ok().flatten();
+        let draft = stored_draft
+            .as_ref()
+            .map(|draft| draft.content.clone())
             .unwrap_or_default();
+        let draft_attachments = stored_draft
+            .as_ref()
+            .map(|draft| draft.attachments.clone())
+            .unwrap_or_default();
+        let draft_next_number = stored_draft
+            .as_ref()
+            .map(|draft| draft.next_number)
+            .unwrap_or(0);
         let queue = self
             .coordinator
             .queued_messages(session_id)
@@ -2751,6 +2872,8 @@ impl BackendInner {
             updated_at: session.updated_at,
             scroll_anchor: session.scroll_anchor,
             draft,
+            draft_attachments,
+            draft_next_number,
             messages,
             queue,
             queue_paused,
@@ -3102,6 +3225,49 @@ impl BackendInner {
 
     // ---- sessions and runs ------------------------------------------------
 
+    /// Whether the active model should receive real image content. Explicit
+    /// config wins (`Some(true)` also overrides a learned rejection); an
+    /// unknown compatible service is attempted and only blocked after the
+    /// provider itself returned an explicit vision refusal.
+    fn provider_supports_images(&self, model: &ResolvedModel) -> bool {
+        match model.image_input {
+            Some(value) => value,
+            None => !self.vision_rejection_remembered(model),
+        }
+    }
+
+    fn vision_rejection_remembered(&self, model: &ResolvedModel) -> bool {
+        let key = vision_rejection_key(model);
+        self.store
+            .get_app_state(&key)
+            .ok()
+            .flatten()
+            .is_some_and(|value| value == "true" || value == "1")
+    }
+
+    fn vision_unsupported_message(
+        &self,
+        config: &AppConfig,
+        attachments: &[ImageAttachment],
+    ) -> Option<String> {
+        if attachments.is_empty() {
+            return None;
+        }
+        let model = config.resolved_active_model()?;
+        if self.provider_supports_images(&model) {
+            return None;
+        }
+        let reason = if model.image_input == Some(false) {
+            "当前模型在配置中标记为不支持图片输入"
+        } else {
+            "当前服务已明确拒绝过该模型的图片输入"
+        };
+        Some(format!(
+            "{reason}（{}）。请在模型设置中更换支持视觉的模型，或调整 config.toml 中的 image_input 配置（草稿已保留）。",
+            model.model_name
+        ))
+    }
+
     fn ensure_active_session(&self, seed: &str) -> Result<SessionInfo, String> {
         if let Some(active) = self.coordinator.active_session_id()
             && let Some(session) = self.coordinator.session(&active)
@@ -3142,7 +3308,13 @@ impl BackendInner {
         Ok(())
     }
 
-    fn persist_user_message(&self, session_id: &str, content: &str, created_at: DateTime<Utc>) {
+    fn persist_user_message(
+        &self,
+        session_id: &str,
+        content: &str,
+        created_at: DateTime<Utc>,
+        attachments: Vec<ImageAttachment>,
+    ) {
         let message = ChatMessage {
             id: format!("user-{}", Uuid::new_v4()),
             session_id: session_id.to_string(),
@@ -3152,12 +3324,14 @@ impl BackendInner {
             format_version: CURRENT_MESSAGE_FORMAT_VERSION,
             provider_metadata: None,
             created_at,
+            attachments,
         };
         if let Err(error) = self.store.commit_message(&message) {
             tracing::warn!(%error, "failed to persist user message");
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_agent_run(
         self: &Arc<Self>,
         config: &AppConfig,
@@ -3165,6 +3339,7 @@ impl BackendInner {
         session_id: &str,
         run: RunState,
         prompt: String,
+        attachments: Vec<ImageAttachment>,
         history: Vec<ChatMessage>,
     ) -> Result<(), String> {
         // Expand a leading `/skill-name [request]` only for the model request;
@@ -3184,6 +3359,7 @@ impl BackendInner {
             format_version: CURRENT_MESSAGE_FORMAT_VERSION,
             provider_metadata: Some(serde_json::json!({ "run_id": run.id })),
             created_at: now,
+            attachments: Vec::new(),
         };
         self.store
             .append_message(&assistant)
@@ -3218,6 +3394,13 @@ impl BackendInner {
             let mut runtime = lock(&self.runtime);
             runtime.active_runs.insert(session_id.to_string(), active);
         }
+        let vision_rejection_key = if attachments.is_empty() {
+            None
+        } else {
+            config
+                .resolved_active_model()
+                .map(|model| vision_rejection_key(&model))
+        };
         let inner = self.clone();
         let session_id_owned = session_id.to_string();
         let run_id = run.id.clone();
@@ -3229,11 +3412,13 @@ impl BackendInner {
                     session_id: session_id_owned,
                     run_id,
                     prompt: prompt_for_task,
+                    attachments,
                     history,
                     adapter,
                     buffer,
                     cancel_flag,
                     cancel_notify,
+                    vision_rejection_key,
                 })
                 .await;
             drop(inner);
@@ -3274,6 +3459,7 @@ impl BackendInner {
             format_version: CURRENT_MESSAGE_FORMAT_VERSION,
             provider_metadata: None,
             created_at: Utc::now(),
+            attachments: Vec::new(),
         });
         let _ = self.store.set_queue_paused(session_id, true);
         self.clear_pending_for_session(session_id);
@@ -3322,15 +3508,22 @@ impl BackendInner {
             format_version: CURRENT_MESSAGE_FORMAT_VERSION,
             provider_metadata: None,
             created_at: run.created_at,
+            attachments: Vec::new(),
         };
         if let Err(error) = self.store.append_message(&user_message) {
             tracing::warn!(%error, "failed to persist queued user message");
         }
         let _ = self.store.delete_queued_message(&queued.id);
         let _ = self.rename_if_default(session_id, &queued.content);
-        if let Err(error) =
-            self.start_agent_run(&config, &api_key, session_id, run, queued.content, history)
-        {
+        if let Err(error) = self.start_agent_run(
+            &config,
+            &api_key,
+            session_id,
+            run,
+            queued.content,
+            Vec::new(),
+            history,
+        ) {
             self.emit(BackendEvent::Notice(Notice {
                 level: NoticeLevel::Error,
                 message: error,
@@ -3366,6 +3559,7 @@ impl BackendInner {
         )
         .map_err(|error| error.to_string())?
         .with_timeout(MODEL_PROVIDER_TIMEOUT)
+        .with_image_input(self.provider_supports_images(&active_model))
         .with_system_prompt(build_chat_system_prompt(
             &self.paths,
             catalog,
@@ -3438,15 +3632,18 @@ impl BackendInner {
             session_id,
             run_id,
             prompt,
+            attachments,
             history,
             adapter,
             buffer,
             cancel_flag,
             cancel_notify,
+            vision_rejection_key,
         } = execution;
         let (tx, mut rx) = unbounded_channel::<AppEvent>();
-        let request =
-            RunRequest::new(session_id.clone(), run_id.clone(), prompt).with_history(history);
+        let request = RunRequest::new(session_id.clone(), run_id.clone(), prompt)
+            .with_history(history)
+            .with_attachments(attachments);
         let adapter_for_run = adapter.clone();
         let run_fut = async move { adapter_for_run.run_turn(request, tx).await };
         tokio::pin!(run_fut);
@@ -3504,7 +3701,13 @@ impl BackendInner {
             Some(result) => result,
             None => return,
         };
-        self.finalize_run(&session_id, &run_id, &buffer, outcome);
+        self.finalize_run(
+            &session_id,
+            &run_id,
+            &buffer,
+            outcome,
+            vision_rejection_key.as_deref(),
+        );
     }
 
     fn process_agent_event(
@@ -3657,6 +3860,7 @@ impl BackendInner {
         run_id: &str,
         buffer: &Arc<Mutex<RunBuffer>>,
         outcome: Result<RunOutcome, AdapterError>,
+        vision_rejection_key: Option<&str>,
     ) {
         let _lifecycle = lock(&self.lifecycle_lock);
         let still_current = {
@@ -3704,6 +3908,13 @@ impl BackendInner {
             }
         };
 
+        if status == RunStatus::Failed
+            && let Some(key) = vision_rejection_key
+            && message.as_deref().is_some_and(explicit_vision_rejection)
+        {
+            let _ = self.store.set_app_state(key, Some("true"));
+        }
+
         self.flush_run_buffer_with_retry_locked(run_id, buffer);
 
         let tool_calls = self.coordinator.tool_calls_for_run(run_id);
@@ -3745,6 +3956,7 @@ impl BackendInner {
                 format_version: CURRENT_MESSAGE_FORMAT_VERSION,
                 provider_metadata: None,
                 created_at: Utc::now(),
+                attachments: Vec::new(),
             });
             let _ = self.store.set_queue_paused(session_id, true);
         }
@@ -3824,6 +4036,7 @@ impl BackendInner {
             format_version: CURRENT_MESSAGE_FORMAT_VERSION,
             provider_metadata: None,
             created_at: Utc::now(),
+            attachments: Vec::new(),
         });
         self.emit_snapshot();
         Ok(())
@@ -3913,6 +4126,95 @@ fn deduplicate_model_ids(raw: &[String]) -> Vec<String> {
     out
 }
 
+/// Stable per-provider-model key for remembering an explicit provider vision
+/// refusal. Endpoint changes produce a new key so a reconfigured upstream gets
+/// a fresh attempt.
+fn vision_rejection_key(model: &ResolvedModel) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in model.endpoint.trim().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!(
+        "model_vision_rejected:{}:{}:{hash:016x}",
+        model.provider_id, model.model_name
+    )
+}
+
+/// Conservatively detect an explicit provider refusal of image/vision input.
+/// Only HTTP 400/415/422 responses that name image/vision input *and* carry an
+/// explicit refusal phrase qualify; generic 400s (bad schema, invalid image
+/// size, unsupported sampling parameter, auth/rate errors) are never learned
+/// as a vision capability rejection.
+fn explicit_vision_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let Some(status) = parse_http_status(&lower) else {
+        return false;
+    };
+    if !matches!(status, 400 | 415 | 422) {
+        return false;
+    }
+    const SUBJECTS: &[&str] = &[
+        "image input",
+        "image_input",
+        "image url",
+        "image_url",
+        "image content",
+        "image block",
+        "image attachment",
+        "image attachments",
+        "image message",
+        "image messages",
+        "vision",
+        "multimodal",
+        "multi-modal",
+        "图片输入",
+        "图片内容",
+        "图片附件",
+        "图片消息",
+        "视觉",
+        "多模态",
+    ];
+    const REFUSALS: &[&str] = &[
+        "not supported",
+        "unsupported",
+        "not support",
+        "does not support",
+        "doesn't support",
+        "do not support",
+        "not enabled",
+        "not available",
+        "not allowed",
+        "not accepted",
+        "only supports text",
+        "only supported for text",
+        "text-only",
+        "text only",
+        "unknown variant",
+        "unrecognized",
+        "not implemented",
+        "不支持",
+        "无法处理",
+        "仅支持文本",
+        "纯文本",
+        "未启用",
+        "不可用",
+        "不接受",
+    ];
+    !message.is_empty()
+        && SUBJECTS.iter().any(|keyword| lower.contains(keyword))
+        && REFUSALS.iter().any(|keyword| lower.contains(keyword))
+}
+
+fn parse_http_status(lower_message: &str) -> Option<u16> {
+    let index = lower_message.find("http ")?;
+    let digits: String = lower_message[index + 5..]
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
 fn materialize_model_providers(config: &mut AppConfig) {
     if !config.model_providers.is_empty() {
         return;
@@ -3974,6 +4276,90 @@ fn allocate_provider_id(existing: &[ModelProviderConfig], name: &str, endpoint: 
         }
         suffix += 1;
     }
+}
+
+/// Validate and normalize a submitted message plus its image attachments.
+///
+/// - Rejects unsupported mime types, empty/oversized payloads, and invalid
+///   ordinals instead of silently dropping images.
+/// - Attachment-only messages get synthesized numbered text references.
+/// - References that do not match the actual `#图片N` token span are cleared
+///   so typed lookalike text is never associated with an image.
+fn normalize_submission(
+    content: String,
+    attachments: Vec<ImageAttachment>,
+) -> Result<(String, Vec<ImageAttachment>), SubmitError> {
+    if attachments.len() > MAX_IMAGE_ATTACHMENTS {
+        return Err(SubmitError::Internal(format!(
+            "单条消息最多附带 {MAX_IMAGE_ATTACHMENTS} 张图片。"
+        )));
+    }
+    let mut normalized = Vec::with_capacity(attachments.len());
+    let mut seen_ids = std::collections::HashSet::new();
+    for mut attachment in attachments {
+        if attachment.bytes.is_empty() {
+            return Err(SubmitError::Internal(
+                "图片内容为空，无法发送。".to_string(),
+            ));
+        }
+        if attachment.bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(SubmitError::Internal(format!(
+                "单张图片不能超过 {} MB。",
+                MAX_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)
+            )));
+        }
+        if !matches!(
+            attachment.mime_type.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            return Err(SubmitError::Internal(format!(
+                "不支持的图片格式：{}",
+                attachment.mime_type
+            )));
+        }
+        if attachment.width == 0 || attachment.height == 0 || attachment.number == 0 {
+            return Err(SubmitError::Internal(
+                "图片元数据无效，无法发送。".to_string(),
+            ));
+        }
+        if attachment.id.trim().is_empty() || !seen_ids.insert(attachment.id.clone()) {
+            attachment.id = format!("img-{}", Uuid::new_v4());
+            seen_ids.insert(attachment.id.clone());
+        }
+        normalized.push(attachment);
+    }
+
+    let mut content = content;
+    if content.trim().is_empty() && !normalized.is_empty() {
+        let mut synthesized = String::new();
+        for (index, attachment) in normalized.iter_mut().enumerate() {
+            if index > 0 {
+                synthesized.push(' ');
+            }
+            let label = attachment.label();
+            let start = synthesized.len();
+            synthesized.push_str(&label);
+            let end = synthesized.len();
+            attachment.reference = Some(ImageReference { start, end });
+        }
+        content = synthesized;
+    } else {
+        for attachment in &mut normalized {
+            let Some(reference) = attachment.reference else {
+                continue;
+            };
+            let label = attachment.label();
+            let valid = reference.start <= reference.end
+                && reference.end <= content.len()
+                && content.is_char_boundary(reference.start)
+                && content.is_char_boundary(reference.end)
+                && content.get(reference.start..reference.end) == Some(label.as_str());
+            if !valid {
+                attachment.reference = None;
+            }
+        }
+    }
+    Ok((content, normalized))
 }
 
 fn derive_title(seed: &str) -> String {
@@ -4254,6 +4640,7 @@ mod tests {
                     format_version: 1,
                     provider_metadata: None,
                     created_at: time,
+                    attachments: Vec::new(),
                 })
                 .unwrap();
         }
@@ -4362,6 +4749,7 @@ mod tests {
                 format_version: CURRENT_MESSAGE_FORMAT_VERSION,
                 provider_metadata: None,
                 created_at: t2,
+                attachments: Vec::new(),
             })
             .expect("append message");
 
@@ -4449,6 +4837,7 @@ mod tests {
             format_version: CURRENT_MESSAGE_FORMAT_VERSION,
             provider_metadata: Some(serde_json::json!({ "run_id": run.id })),
             created_at: run.created_at,
+            attachments: Vec::new(),
         };
         inner
             .store
@@ -4639,6 +5028,7 @@ mod tests {
             format_version: CURRENT_MESSAGE_FORMAT_VERSION,
             provider_metadata: Some(serde_json::json!({ "run_id": run.id })),
             created_at: run.created_at,
+            attachments: Vec::new(),
         };
         inner
             .store
@@ -4728,6 +5118,7 @@ mod tests {
             &run.id,
             &buffer,
             Err(AdapterError::NoActiveRun),
+            None,
         );
 
         let row = assistant_row(&inner.store);
@@ -4776,5 +5167,258 @@ mod tests {
                 .count(),
             1
         );
+    }
+    fn normalize_test_image(
+        id: &str,
+        number: u32,
+        bytes: &[u8],
+        reference: Option<std::ops::Range<usize>>,
+    ) -> ImageAttachment {
+        ImageAttachment {
+            id: id.to_string(),
+            number,
+            mime_type: "image/png".to_string(),
+            width: 4,
+            height: 3,
+            bytes: bytes.to_vec(),
+            reference: reference.map(|range| ImageReference {
+                start: range.start,
+                end: range.end,
+            }),
+        }
+    }
+
+    #[test]
+    fn normalize_submission_synthesizes_only_image_references() {
+        let attachments = vec![
+            normalize_test_image("img-1", 1, b"one", None),
+            normalize_test_image("img-3", 3, b"three", None),
+        ];
+        let (content, normalized) =
+            normalize_submission("   ".to_string(), attachments).expect("only-image submit");
+        assert_eq!(content, "#图片1 #图片3");
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(
+            normalized[0].reference,
+            Some(ImageReference { start: 0, end: 8 })
+        );
+        assert_eq!(
+            normalized[1].reference,
+            Some(ImageReference { start: 9, end: 17 })
+        );
+        for attachment in &normalized {
+            let reference = attachment.reference.unwrap();
+            assert_eq!(
+                content.get(reference.start..reference.end),
+                Some(attachment.label().as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_submission_keeps_valid_references_and_clears_lookalikes() {
+        let content = "请看 #图片1 和 #图片1".to_string();
+        let start = content.find("#图片1").unwrap();
+        let second = content.rfind("#图片1").unwrap();
+        let attachments = vec![
+            normalize_test_image("img-1", 1, b"one", Some(start..start + 8)),
+            normalize_test_image("img-2", 2, b"two", Some(second..second + 8)),
+            normalize_test_image("img-blank", 2, b"dup", None),
+        ];
+        let (content, normalized) = normalize_submission(content, attachments).expect("submit");
+        assert!(normalized[0].reference.is_some());
+        // A reference whose text is not the attachment's own `#图片N` label
+        // is cleared so hand-typed lookalike text is never linked.
+        assert_eq!(normalized[1].reference, None);
+        assert_eq!(normalized[2].reference, None);
+        for attachment in &normalized {
+            if let Some(reference) = attachment.reference {
+                assert_eq!(
+                    content.get(reference.start..reference.end),
+                    Some(attachment.label().as_str())
+                );
+            }
+        }
+        // Reference ending past the content is also cleared, never clamped.
+        let (_, normalized) = normalize_submission(
+            "短文本".to_string(),
+            vec![normalize_test_image("img-1", 1, b"one", Some(10..18))],
+        )
+        .expect("out-of-range reference is cleared");
+        assert_eq!(normalized[0].reference, None);
+    }
+
+    #[test]
+    fn normalize_submission_replaces_missing_or_duplicate_ids() {
+        let attachments = vec![
+            normalize_test_image("", 1, b"one", None),
+            normalize_test_image("dup", 2, b"two", None),
+            normalize_test_image("dup", 3, b"three", None),
+        ];
+        let (_, normalized) =
+            normalize_submission("看图".to_string(), attachments).expect("submit");
+        let ids: std::collections::HashSet<&str> =
+            normalized.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(normalized.iter().all(|item| !item.id.trim().is_empty()));
+    }
+
+    #[test]
+    fn normalize_submission_rejects_invalid_attachments() {
+        let too_many: Vec<ImageAttachment> = (0..=MAX_IMAGE_ATTACHMENTS)
+            .map(|index| {
+                normalize_test_image(&format!("img-{index}"), index as u32 + 1, b"x", None)
+            })
+            .collect();
+        assert!(
+            normalize_submission("x".to_string(), too_many)
+                .unwrap_err()
+                .to_string()
+                .contains("最多")
+        );
+
+        let empty = normalize_test_image("empty", 1, b"", None);
+        assert!(
+            normalize_submission("x".to_string(), vec![empty])
+                .unwrap_err()
+                .to_string()
+                .contains("为空")
+        );
+
+        let oversized =
+            normalize_test_image("big", 1, &vec![0u8; MAX_IMAGE_ATTACHMENT_BYTES + 1], None);
+        assert!(
+            normalize_submission("x".to_string(), vec![oversized])
+                .unwrap_err()
+                .to_string()
+                .contains("MB")
+        );
+
+        let mut bad_mime = normalize_test_image("gif", 1, b"x", None);
+        bad_mime.mime_type = "image/svg+xml".into();
+        assert!(
+            normalize_submission("x".to_string(), vec![bad_mime])
+                .unwrap_err()
+                .to_string()
+                .contains("不支持")
+        );
+
+        let mut bad_size = normalize_test_image("zero", 1, b"x", None);
+        bad_size.width = 0;
+        assert!(
+            normalize_submission("x".to_string(), vec![bad_size])
+                .unwrap_err()
+                .to_string()
+                .contains("元数据")
+        );
+
+        let mut zero_number = normalize_test_image("zero-num", 0, b"x", None);
+        zero_number.number = 0;
+        assert!(
+            normalize_submission("x".to_string(), vec![zero_number])
+                .unwrap_err()
+                .to_string()
+                .contains("元数据")
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_attachments_round_trip_through_snapshot_and_store() {
+        let (_dir, backend, _rx) = open_test_backend();
+        let session = backend.new_session().expect("create session");
+        let attachment = normalize_test_image("img-1", 1, b"draft-png", Some(0..8));
+        backend
+            .save_draft_with_attachments(
+                &session.id,
+                "#图片1 待补充",
+                std::slice::from_ref(&attachment),
+                4,
+            )
+            .expect("save draft with attachment");
+        let snap = backend.snapshot();
+        let current = snap.current.as_ref().expect("current session");
+        assert_eq!(current.draft, "#图片1 待补充");
+        assert_eq!(current.draft_attachments, vec![attachment]);
+        assert_eq!(current.draft_next_number, 4);
+        let stored = backend
+            .inner
+            .store
+            .get_draft(&session.id)
+            .expect("read draft")
+            .expect("draft exists");
+        assert_eq!(stored.attachments, current.draft_attachments);
+        assert_eq!(stored.next_number, 4);
+
+        // Attachment-only draft persists even with empty content.
+        let only_image = normalize_test_image("img-only", 2, b"only", None);
+        backend
+            .save_draft_with_attachments(&session.id, "", std::slice::from_ref(&only_image), 3)
+            .expect("save only-image draft");
+        let snap = backend.snapshot();
+        let current = snap.current.as_ref().expect("current session");
+        assert_eq!(current.draft, "");
+        assert_eq!(current.draft_attachments, vec![only_image]);
+        assert_eq!(current.draft_next_number, 3);
+
+        // Clearing both text and attachments deletes the draft row.
+        backend
+            .save_draft_with_attachments(&session.id, "", &[], 0)
+            .expect("clear draft");
+        let snap = backend.snapshot();
+        let current = snap.current.as_ref().expect("current session");
+        assert!(current.draft.is_empty());
+        assert!(current.draft_attachments.is_empty());
+        assert_eq!(current.draft_next_number, 0);
+    }
+
+    #[test]
+    fn explicit_vision_rejection_classifier_is_conservative() {
+        for rejected in [
+            "API error: HTTP 400 Bad Request: {\"error\":{\"message\":\"image input is not supported by this model\"}}",
+            "HTTP 422 Unprocessable Entity: vision is not supported for this model",
+            "HTTP 415 Unsupported Media Type: image_url is not supported",
+            "HTTP 400 Bad Request: 当前模型不支持图片输入",
+            "HTTP 400 Bad Request: 多模态输入未启用",
+        ] {
+            assert!(
+                explicit_vision_rejection(rejected),
+                "expected explicit vision rejection: {rejected}"
+            );
+        }
+        for unrelated in [
+            "HTTP 400 Bad Request: invalid request: messages are required",
+            "HTTP 400 Bad Request: invalid image size",
+            "HTTP 400 Bad Request: max_tokens is not supported for image models",
+            "HTTP 400 Bad Request: temperature is not supported for this model",
+            "HTTP 500 Internal Server Error: image input is not supported by this model",
+            "HTTP 401 Unauthorized: vision is not supported",
+            "image input is not supported by this model",
+            "模型请求失败：连接超时",
+        ] {
+            assert!(
+                !explicit_vision_rejection(unrelated),
+                "must not treat as vision rejection: {unrelated}"
+            );
+        }
+    }
+
+    #[test]
+    fn vision_rejection_key_changes_with_endpoint_and_model() {
+        let base = ResolvedModel {
+            provider_id: "local".into(),
+            provider_name: "Local".into(),
+            endpoint: "http://127.0.0.1:3425/v1".into(),
+            model_name: "mock-model".into(),
+            credential_ref: None,
+            image_input: None,
+        };
+        let key = vision_rejection_key(&base);
+        assert_eq!(key, vision_rejection_key(&base));
+        let mut changed_model = base.clone();
+        changed_model.model_name = "other-model".into();
+        assert_ne!(key, vision_rejection_key(&changed_model));
+        let mut changed_endpoint = base;
+        changed_endpoint.endpoint = "http://127.0.0.1:3426/v1".into();
+        assert_ne!(key, vision_rejection_key(&changed_endpoint));
     }
 }

@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use super::StoreError;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 1;
+pub const LATEST_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Migration {
@@ -92,11 +92,56 @@ CREATE TABLE tool_calls (
 CREATE INDEX idx_tool_calls_run ON tool_calls(run_id);
 "#;
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_schema",
-    sql: INITIAL_SCHEMA,
-}];
+/// Version 2: composer image attachments for messages and drafts. Existing
+/// rows remain valid with zero attachments.
+pub const IMAGE_ATTACHMENTS_SCHEMA: &str = r#"
+ALTER TABLE drafts ADD COLUMN next_number INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE message_attachments (
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    attachment_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    number INTEGER NOT NULL,
+    mime_type TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    ref_start INTEGER,
+    ref_end INTEGER,
+    bytes BLOB NOT NULL,
+    PRIMARY KEY (message_id, attachment_id)
+);
+CREATE INDEX idx_message_attachments_message
+    ON message_attachments(message_id, position);
+
+CREATE TABLE draft_attachments (
+    session_id TEXT NOT NULL REFERENCES drafts(session_id) ON DELETE CASCADE,
+    attachment_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    number INTEGER NOT NULL,
+    mime_type TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    ref_start INTEGER,
+    ref_end INTEGER,
+    bytes BLOB NOT NULL,
+    PRIMARY KEY (session_id, attachment_id)
+);
+CREATE INDEX idx_draft_attachments_session
+    ON draft_attachments(session_id, position);
+"#;
+
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_schema",
+        sql: INITIAL_SCHEMA,
+    },
+    Migration {
+        version: 2,
+        name: "image_attachments",
+        sql: IMAGE_ATTACHMENTS_SCHEMA,
+    },
+];
 
 pub fn current_version(conn: &Connection) -> Result<u32, StoreError> {
     let version: i64 = conn
@@ -168,14 +213,16 @@ mod tests {
     fn applies_initial_schema_and_is_idempotent() {
         let mut conn = Connection::open_in_memory().unwrap();
         assert_eq!(current_version(&conn).unwrap(), 0);
-        assert_eq!(apply_migrations(&mut conn).unwrap(), 1);
-        assert_eq!(current_version(&conn).unwrap(), 1);
-        assert_eq!(apply_migrations(&mut conn).unwrap(), 1);
+        assert_eq!(apply_migrations(&mut conn).unwrap(), 2);
+        assert_eq!(current_version(&conn).unwrap(), 2);
+        assert_eq!(apply_migrations(&mut conn).unwrap(), 2);
         assert_eq!(
             table_names(&conn),
             vec![
                 "app_state",
+                "draft_attachments",
                 "drafts",
+                "message_attachments",
                 "messages",
                 "queued_messages",
                 "runs",
@@ -194,7 +241,7 @@ mod tests {
             error,
             StoreError::UnsupportedSchemaVersion {
                 found: 99,
-                latest: 1
+                latest: 2
             }
         ));
     }

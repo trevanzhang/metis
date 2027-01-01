@@ -1355,6 +1355,7 @@ async fn startup_recovery_marks_unverified_runs_unknown_tools_and_pauses_queue()
                 format_version: 1,
                 provider_metadata: None,
                 created_at: chrono::Utc::now(),
+                attachments: Vec::new(),
             })
             .expect("insert user message");
         let run = RunState::new(session.id.clone(), chrono::Utc::now());

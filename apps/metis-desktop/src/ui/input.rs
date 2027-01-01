@@ -18,8 +18,8 @@ use super::MetisView;
 use super::fields::{FieldId, display_byte_for_content, display_text};
 use super::text_layout::{MultiLineLayout, clamp_to_char_boundary, layout_text};
 use super::theme::{
-    INPUT_MAX_LINES, OUTER_PADDING, selection_bg, text_placeholder, text_primary, text_secondary,
-    ui_font,
+    INPUT_MAX_LINES, OUTER_PADDING, accent, accent_soft, selection_bg, text_placeholder,
+    text_primary, text_secondary, ui_font,
 };
 use crate::state::ImeCommitGuard;
 
@@ -28,6 +28,26 @@ pub const INPUT_LINE_HEIGHT: f32 = 21.0;
 /// Fixed horizontal budget (DIP) outside the full-width input row inside the
 /// two-row capsule: outer margins 2*20 + capsule horizontal padding 2*14.
 pub const INPUT_HORIZONTAL_BUDGET: f32 = OUTER_PADDING * 2.0 + 28.0;
+
+/// An atomic inline reference such as `#图片1`. Caret movement, selection,
+/// replacement, backspace/delete all treat its byte range as one unit, and
+/// the token is only registered when inserted from an attachment — hand typed
+/// lookalike text never becomes a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtomicToken {
+    pub id: String,
+    pub label: String,
+    pub range: Range<usize>,
+}
+
+/// A stable insertion point for asynchronous edits (for example a clipboard
+/// image still decoding). Every `replace_range` keeps it anchored to the same
+/// text boundary; deleting across it cancels the pending insertion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputAnchor {
+    pub id: String,
+    pub offset: usize,
+}
 
 #[derive(Clone)]
 pub struct InputState {
@@ -40,6 +60,8 @@ pub struct InputState {
     pub is_selecting: bool,
     pub scroll_offset: Pixels,
     pub commit_guard: ImeCommitGuard,
+    pub atomic_tokens: Vec<AtomicToken>,
+    pub anchors: Vec<InputAnchor>,
 }
 
 impl Default for InputState {
@@ -52,6 +74,8 @@ impl Default for InputState {
             is_selecting: false,
             scroll_offset: px(0.0),
             commit_guard: ImeCommitGuard::default(),
+            atomic_tokens: Vec::new(),
+            anchors: Vec::new(),
         }
     }
 }
@@ -93,16 +117,60 @@ impl InputState {
         self.marked_range = None;
         self.is_selecting = false;
         self.scroll_offset = px(0.0);
+        self.atomic_tokens.clear();
+        self.anchors.clear();
+    }
+
+    /// Snap an offset that falls strictly inside an atomic token to the
+    /// nearer token boundary.
+    pub fn snap_offset(&self, offset: usize) -> usize {
+        let offset = clamp_to_char_boundary(&self.content, offset);
+        for token in &self.atomic_tokens {
+            if token.range.start < offset && offset < token.range.end {
+                let to_start = offset - token.range.start;
+                let to_end = token.range.end - offset;
+                return if to_start <= to_end {
+                    token.range.start
+                } else {
+                    token.range.end
+                };
+            }
+        }
+        offset
+    }
+
+    pub fn token_containing(&self, offset: usize) -> Option<&AtomicToken> {
+        self.atomic_tokens
+            .iter()
+            .find(|token| token.range.start < offset && offset < token.range.end)
+    }
+
+    pub fn token_starting_at(&self, offset: usize) -> Option<&AtomicToken> {
+        self.atomic_tokens
+            .iter()
+            .find(|token| token.range.start == offset)
+    }
+
+    pub fn token_ending_at(&self, offset: usize) -> Option<&AtomicToken> {
+        self.atomic_tokens
+            .iter()
+            .find(|token| token.range.end == offset)
+    }
+
+    pub fn tokens_sorted(&self) -> Vec<AtomicToken> {
+        let mut tokens = self.atomic_tokens.clone();
+        tokens.sort_by_key(|token| token.range.start);
+        tokens
     }
 
     pub fn move_to(&mut self, offset: usize) {
-        let offset = clamp_to_char_boundary(&self.content, offset);
+        let offset = self.snap_offset(offset);
         self.selected_range = offset..offset;
         self.selection_reversed = false;
     }
 
     pub fn select_to(&mut self, offset: usize) {
-        let offset = clamp_to_char_boundary(&self.content, offset);
+        let offset = self.snap_offset(offset);
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -120,16 +188,208 @@ impl InputState {
     }
 
     /// Replace a byte range with `text`, returning the new cursor range.
-    /// Clears the marked (IME composition) range.
+    /// Clears the marked (IME composition) range. Any atomic token touched by
+    /// the range is expanded and deleted whole; a collapsed insertion inside a
+    /// token is snapped past it instead of splitting the reference.
     pub fn replace_range(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
-        let start = clamp_to_char_boundary(&self.content, range.start);
-        let end = clamp_to_char_boundary(&self.content, range.end).max(start);
+        let mut start = clamp_to_char_boundary(&self.content, range.start);
+        let mut end = clamp_to_char_boundary(&self.content, range.end).max(start);
+        if start == end {
+            if let Some(token) = self.token_containing(start) {
+                start = token.range.end;
+                end = token.range.end;
+            }
+        } else {
+            for token in &self.atomic_tokens {
+                if token.range.start < end && token.range.end > start {
+                    start = start.min(token.range.start);
+                    end = end.max(token.range.end);
+                }
+            }
+        }
+        let old_len = end - start;
+        let new_len = text.len();
         self.content.replace_range(start..end, text);
+        self.atomic_tokens
+            .retain(|token| !(token.range.start < end && token.range.end > start));
+        let delta = new_len as isize - old_len as isize;
+        for token in &mut self.atomic_tokens {
+            if token.range.start >= end {
+                let shifted = token.range.start as isize + delta;
+                let shifted_end = token.range.end as isize + delta;
+                token.range = (shifted.max(0) as usize)..(shifted_end.max(0) as usize);
+            }
+        }
+        self.atomic_tokens.sort_by_key(|token| token.range.start);
+        self.anchors.retain_mut(|anchor| {
+            if start == end {
+                // A collapsed insertion at the anchor keeps the anchor before
+                // the newly typed text; insertions before it shift it.
+                if anchor.offset > start {
+                    anchor.offset = (anchor.offset as isize + delta).max(0) as usize;
+                }
+                true
+            } else if anchor.offset >= end {
+                anchor.offset = (anchor.offset as isize + delta).max(0) as usize;
+                true
+            } else if anchor.offset <= start {
+                true
+            } else {
+                // The edit deleted/replaced text spanning this anchor.
+                false
+            }
+        });
         let cursor = start + text.len();
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
         self.marked_range = None;
         self.selected_range.clone()
+    }
+
+    /// Create a stable insertion anchor at `offset` (clamped to the content
+    /// and snapped outside any atomic token).
+    pub fn add_anchor(&mut self, id: impl Into<String>, offset: usize) -> usize {
+        let offset = self.snap_offset(offset.min(self.content.len()));
+        self.anchors.push(InputAnchor {
+            id: id.into(),
+            offset,
+        });
+        offset
+    }
+
+    pub fn anchor_offset(&self, id: &str) -> Option<usize> {
+        self.anchors
+            .iter()
+            .find(|anchor| anchor.id == id)
+            .map(|anchor| anchor.offset)
+    }
+
+    pub fn remove_anchor(&mut self, id: &str) -> bool {
+        let before = self.anchors.len();
+        self.anchors.retain(|anchor| anchor.id != id);
+        self.anchors.len() != before
+    }
+
+    /// Insert `text` at `offset` without replacing the user's current
+    /// selection: the selection is shifted past the insertion when it was at
+    /// or after `offset`. Anchors at the same offset shift past the inserted
+    /// text so earlier pastes stay ahead of later ones.
+    fn insert_at(&mut self, offset: usize, text: &str) -> Option<Range<usize>> {
+        let len = self.content.len();
+        let mut offset = clamp_to_char_boundary(&self.content, offset.min(len));
+        if let Some(token) = self.token_containing(offset) {
+            offset = token.range.end;
+        }
+        let selection = self.selected_range.clone();
+        let reversed = self.selection_reversed;
+        let inserted = self.replace_range(offset..offset, text);
+        let delta = text.len();
+        for anchor in &mut self.anchors {
+            if anchor.offset == offset {
+                anchor.offset = anchor.offset.saturating_add(delta);
+            }
+        }
+        let adjust = |value: usize| {
+            if value >= offset {
+                value.saturating_add(delta)
+            } else {
+                value
+            }
+        };
+        self.selected_range = adjust(selection.start)..adjust(selection.end);
+        self.selection_reversed = reversed;
+        Some(inserted)
+    }
+
+    /// Insert plain text at a specific offset while preserving the user's
+    /// cursor/selection. Used by async paste fallbacks.
+    pub fn insert_text_at(&mut self, offset: usize, text: &str) -> Option<Range<usize>> {
+        self.insert_at(offset, text)
+    }
+
+    /// Insert an atomic token at a specific content offset (not the current
+    /// selection), preserving the user's cursor/selection and shifting it
+    /// past the inserted token when it was at or after `offset`.
+    pub fn insert_token_at(
+        &mut self,
+        offset: usize,
+        id: impl Into<String>,
+        label: impl Into<String>,
+    ) -> Option<Range<usize>> {
+        let label = label.into();
+        let cursor = self.insert_at(offset, &label)?;
+        let range = (cursor.end - label.len())..cursor.end;
+        self.atomic_tokens.push(AtomicToken {
+            id: id.into(),
+            label,
+            range: range.clone(),
+        });
+        self.atomic_tokens.sort_by_key(|token| token.range.start);
+        Some(range)
+    }
+
+    /// Replace the current selection with an atomic token reference. Returns
+    /// the inserted token's range.
+    pub fn insert_token(
+        &mut self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+    ) -> Range<usize> {
+        let label = label.into();
+        let selection = self.selected_range.clone();
+        let inserted = self.replace_range(selection, &label);
+        let range = (inserted.start - label.len())..inserted.end;
+        self.atomic_tokens.push(AtomicToken {
+            id: id.into(),
+            label,
+            range: range.clone(),
+        });
+        self.atomic_tokens.sort_by_key(|token| token.range.start);
+        range
+    }
+
+    /// Remove an atomic token (and its text) by id. Returns whether found.
+    pub fn remove_token(&mut self, id: &str) -> bool {
+        let Some(token) = self
+            .atomic_tokens
+            .iter()
+            .find(|token| token.id == id)
+            .cloned()
+        else {
+            return false;
+        };
+        self.replace_range(token.range, "");
+        true
+    }
+
+    /// Restore validated token spans after `set_content`, e.g. when loading a
+    /// persisted draft. Spans whose text no longer matches the label, fall
+    /// outside the content, or overlap earlier tokens are discarded.
+    pub fn restore_tokens(&mut self, tokens: Vec<AtomicToken>) {
+        self.atomic_tokens.clear();
+        let len = self.content.len();
+        let mut accepted: Vec<AtomicToken> = Vec::new();
+        for token in tokens {
+            if token.range.start >= token.range.end || token.range.end > len {
+                continue;
+            }
+            if !self.content.is_char_boundary(token.range.start)
+                || !self.content.is_char_boundary(token.range.end)
+            {
+                continue;
+            }
+            if self.content.get(token.range.clone()) != Some(token.label.as_str()) {
+                continue;
+            }
+            if accepted.iter().any(|existing| {
+                token.range.start < existing.range.end && token.range.end > existing.range.start
+            }) {
+                continue;
+            }
+            accepted.push(token);
+        }
+        accepted.sort_by_key(|token| token.range.start);
+        self.atomic_tokens = accepted;
     }
 
     pub fn replace_selection(&mut self, text: &str) {
@@ -139,6 +399,13 @@ impl InputState {
 
     pub fn previous_boundary(&self, offset: usize) -> usize {
         let offset = clamp_to_char_boundary(&self.content, offset);
+        if let Some(token) = self
+            .atomic_tokens
+            .iter()
+            .find(|token| token.range.start < offset && offset <= token.range.end)
+        {
+            return token.range.start;
+        }
         self.content
             .grapheme_indices(true)
             .rev()
@@ -148,6 +415,13 @@ impl InputState {
 
     pub fn next_boundary(&self, offset: usize) -> usize {
         let offset = clamp_to_char_boundary(&self.content, offset);
+        if let Some(token) = self
+            .atomic_tokens
+            .iter()
+            .find(|token| token.range.start <= offset && offset < token.range.end)
+        {
+            return token.range.end;
+        }
         self.content
             .grapheme_indices(true)
             .find_map(|(idx, _)| (idx > offset).then_some(idx))
@@ -171,6 +445,11 @@ impl InputState {
     pub fn backspace(&mut self) {
         if self.selected_range.is_empty() {
             let cursor = self.cursor_offset();
+            if let Some(token) = self.token_ending_at(cursor) {
+                let range = token.range.clone();
+                self.replace_range(range, "");
+                return;
+            }
             let prev = self.previous_boundary(cursor);
             if prev < cursor {
                 self.replace_range(prev..cursor, "");
@@ -183,6 +462,11 @@ impl InputState {
     pub fn delete_forward(&mut self) {
         if self.selected_range.is_empty() {
             let cursor = self.cursor_offset();
+            if let Some(token) = self.token_starting_at(cursor) {
+                let range = token.range.clone();
+                self.replace_range(range, "");
+                return;
+            }
             let next = self.next_boundary(cursor);
             if next > cursor {
                 self.replace_range(cursor..next, "");
@@ -196,11 +480,20 @@ impl InputState {
         let len = self.content.len();
         let start = clamp_to_char_boundary(&self.content, self.selected_range.start.min(len));
         let end = clamp_to_char_boundary(&self.content, self.selected_range.end.min(len));
-        self.selected_range = start.min(end)..start.max(end);
+        self.selected_range = self.snap_offset(start.min(end))..self.snap_offset(start.max(end));
+        if self.selected_range.end < self.selected_range.start {
+            self.selected_range = self.selected_range.end..self.selected_range.start;
+        }
         if let Some(marked) = self.marked_range.clone() {
             let s = clamp_to_char_boundary(&self.content, marked.start.min(len));
             let e = clamp_to_char_boundary(&self.content, marked.end.max(s).min(len));
             self.marked_range = (s < e).then_some(s..e);
+        }
+        let tokens = self.atomic_tokens.clone();
+        self.restore_tokens(tokens);
+        let len = self.content.len();
+        for anchor in &mut self.anchors {
+            anchor.offset = clamp_to_char_boundary(&self.content, anchor.offset.min(len));
         }
     }
 }
@@ -286,53 +579,106 @@ pub fn build_field_layout(
     let mut runs: Vec<TextRun> = Vec::new();
     if !is_placeholder {
         let font = ui_font();
-        match marked_range {
-            Some(marked) if marked.start < marked.end && marked.end <= display.len() => {
-                let underline = UnderlineStyle {
+        let token_ranges: Vec<Range<usize>> = if masked {
+            Vec::new()
+        } else {
+            input
+                .atomic_tokens
+                .iter()
+                .filter(|token| {
+                    token.range.start < token.range.end && token.range.end <= display.len()
+                })
+                .map(|token| token.range.clone())
+                .collect()
+        };
+        if token_ranges.is_empty() {
+            match marked_range {
+                Some(marked) if marked.start < marked.end && marked.end <= display.len() => {
+                    let underline = UnderlineStyle {
+                        color: Some(text_secondary()),
+                        thickness: px(1.0),
+                        wavy: false,
+                    };
+                    if marked.start > 0 {
+                        runs.push(TextRun {
+                            len: marked.start,
+                            font: font.clone(),
+                            color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        });
+                    }
+                    runs.push(TextRun {
+                        len: marked.end - marked.start,
+                        font: font.clone(),
+                        color,
+                        background_color: None,
+                        underline: Some(underline),
+                        strikethrough: None,
+                    });
+                    if marked.end < display.len() {
+                        runs.push(TextRun {
+                            len: display.len() - marked.end,
+                            font: font.clone(),
+                            color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        });
+                    }
+                }
+                _ => {
+                    if !display.is_empty() {
+                        runs.push(TextRun {
+                            len: display.len(),
+                            font,
+                            color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        });
+                    }
+                }
+            }
+        } else {
+            let underline = marked_range
+                .as_ref()
+                .filter(|marked| marked.start < marked.end && marked.end <= display.len())
+                .map(|_| UnderlineStyle {
                     color: Some(text_secondary()),
                     thickness: px(1.0),
                     wavy: false,
-                };
-                if marked.start > 0 {
-                    runs.push(TextRun {
-                        len: marked.start,
-                        font: font.clone(),
-                        color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    });
+                });
+            let mut cursor = 0usize;
+            let push_segment = |runs: &mut Vec<TextRun>, start: usize, end: usize| {
+                if end <= start {
+                    return;
                 }
+                let in_token = token_ranges
+                    .iter()
+                    .any(|range| start >= range.start && end <= range.end);
+                let is_marked = marked_range.as_ref().is_some_and(|marked| {
+                    start < marked.end && end > marked.start && marked.start < marked.end
+                });
                 runs.push(TextRun {
-                    len: marked.end - marked.start,
+                    len: end - start,
                     font: font.clone(),
-                    color,
-                    background_color: None,
-                    underline: Some(underline),
+                    color: if in_token { accent() } else { color },
+                    background_color: in_token.then(accent_soft),
+                    underline: if is_marked { underline } else { None },
                     strikethrough: None,
                 });
-                if marked.end < display.len() {
-                    runs.push(TextRun {
-                        len: display.len() - marked.end,
-                        font: font.clone(),
-                        color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    });
+            };
+            for range in &token_ranges {
+                if range.start > cursor {
+                    push_segment(&mut runs, cursor, range.start);
                 }
+                push_segment(&mut runs, range.start, range.end);
+                cursor = range.end;
             }
-            _ => {
-                if !display.is_empty() {
-                    runs.push(TextRun {
-                        len: display.len(),
-                        font,
-                        color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    });
-                }
+            if cursor < display.len() {
+                push_segment(&mut runs, cursor, display.len());
             }
         }
     } else if !display.is_empty() {
@@ -620,5 +966,226 @@ mod tests {
             byte_offset_for_mouse("abc", &layout, None, px(0.0), point(px(10.0), px(10.0))),
             3
         );
+    }
+
+    fn token(id: &str, label: &str, range: Range<usize>) -> AtomicToken {
+        AtomicToken {
+            id: id.into(),
+            label: label.into(),
+            range,
+        }
+    }
+
+    fn token_ids(input: &InputState) -> Vec<String> {
+        input
+            .tokens_sorted()
+            .into_iter()
+            .map(|token| token.id)
+            .collect()
+    }
+
+    #[test]
+    fn atomic_reference_tokens_navigate_and_delete_as_whole_units() {
+        let mut input = InputState::new();
+        input.set_content("请对比 ");
+        let first = input.insert_token("img-1", "#图片1");
+        assert_eq!(first, 10..18);
+        input.replace_selection(" ");
+        input.insert_token("img-2", "#图片2");
+        input.replace_selection(" ");
+        input.insert_token("img-3", "#图片3");
+        input.replace_selection(" 的差异");
+        assert_eq!(input.content, "请对比 #图片1 #图片2 #图片3 的差异");
+        assert_eq!(token_ids(&input), ["img-1", "img-2", "img-3"]);
+
+        // Caret snaps to the nearer boundary when placed inside a token.
+        input.move_to(first.start + 1);
+        assert_eq!(input.cursor_offset(), first.start);
+        input.move_to(first.start + 7);
+        assert_eq!(input.cursor_offset(), first.end);
+        // Navigation boundaries skip the entire token.
+        assert_eq!(input.next_boundary(first.start + 1), first.end);
+        assert_eq!(input.previous_boundary(first.end - 1), first.start);
+        assert_eq!(input.next_boundary(first.start), first.end);
+        assert_eq!(input.previous_boundary(first.end), first.start);
+
+        // Deleting the middle reference removes its text and keeps the third
+        // image's token aligned — never renumbering or reusing its slot.
+        assert!(input.remove_token("img-2"));
+        assert_eq!(input.content, "请对比 #图片1  #图片3 的差异");
+        assert_eq!(token_ids(&input), ["img-1", "img-3"]);
+        for token in input.tokens_sorted() {
+            assert_eq!(
+                input.content.get(token.range.clone()),
+                Some(token.label.as_str())
+            );
+        }
+        assert!(!input.remove_token("img-2"));
+
+        // Backspace at a token end and Delete at a token start both remove
+        // the whole atomic reference.
+        let third_range = input
+            .tokens_sorted()
+            .into_iter()
+            .find(|token| token.id == "img-3")
+            .unwrap()
+            .range;
+        input.move_to(third_range.end);
+        input.backspace();
+        assert_eq!(input.content, "请对比 #图片1   的差异");
+        assert_eq!(token_ids(&input), ["img-1"]);
+        let first_range = input.tokens_sorted()[0].range.clone();
+        input.move_to(first_range.start);
+        input.delete_forward();
+        assert_eq!(input.content, "请对比    的差异");
+        assert!(input.atomic_tokens.is_empty());
+    }
+
+    #[test]
+    fn selection_touching_a_token_expands_to_remove_it_whole() {
+        let mut input = InputState::new();
+        input.set_content("ab #图片1 cd");
+        input.restore_tokens(vec![token("img-1", "#图片1", 3..11)]);
+        input.move_to(1);
+        // Endpoint inside the token snaps to the nearest boundary, then the
+        // replacement range expands across the token it touches.
+        input.select_to(10);
+        assert_eq!(input.selected_range, 1..11);
+        input.replace_selection("x");
+        assert_eq!(input.content, "ax cd");
+        assert!(input.atomic_tokens.is_empty());
+    }
+
+    #[test]
+    fn collapsed_insert_inside_token_snaps_past_without_splitting() {
+        let mut input = InputState::new();
+        input.set_content("a #图片1 b");
+        input.restore_tokens(vec![token("img-1", "#图片1", 2..10)]);
+        let cursor = input.replace_range(5..5, "X");
+        assert_eq!(cursor, 11..11);
+        assert_eq!(input.content, "a #图片1X b");
+        assert_eq!(input.atomic_tokens[0].range, 2..10);
+    }
+
+    #[test]
+    fn ime_replace_range_keeps_later_tokens_aligned() {
+        let mut input = InputState::new();
+        input.set_content("请对比 #图片1");
+        input.restore_tokens(vec![token("img-1", "#图片1", 10..18)]);
+        let cursor = input.replace_range(0..10, "看图 ");
+        assert_eq!(input.content, "看图 #图片1");
+        assert_eq!(cursor, 7..7);
+        assert_eq!(input.atomic_tokens[0].range, 7..15);
+        assert_eq!(
+            input.content.get(input.atomic_tokens[0].range.clone()),
+            Some("#图片1")
+        );
+    }
+
+    #[test]
+    fn hand_typed_lookalikes_and_invalid_restored_spans_never_become_tokens() {
+        let mut input = InputState::new();
+        input.set_content("我手打了 #图片1 和 #图片2");
+        assert!(
+            input.atomic_tokens.is_empty(),
+            "set_content must not tokenize"
+        );
+        input.replace_selection(" #图片2");
+        assert!(input.atomic_tokens.is_empty());
+
+        // Restore accepts only exact, in-bounds, non-overlapping spans.
+        input.set_content("#图片1 #图片2");
+        input.restore_tokens(vec![
+            token("ok-1", "#图片1", 0..8),
+            token("overlap", "#图片2", 4..15),
+            token("wrong", "#图片1", 9..19),
+            token("out-of-bounds", "#图片9", 9..40),
+            token("not-boundary", "#图片2", 9..12),
+        ]);
+        assert_eq!(token_ids(&input), ["ok-1"]);
+
+        input.set_content("#图片1 #图片2");
+        input.restore_tokens(vec![
+            token("img-1", "#图片1", 0..8),
+            token("img-2", "#图片2", 9..17),
+        ]);
+        assert_eq!(token_ids(&input), ["img-1", "img-2"]);
+    }
+
+    #[test]
+    fn anchor_survives_typing_and_cursor_moves_and_inserts_at_original_position() {
+        let mut input = InputState::new();
+        input.set_content("AB");
+        input.move_to(1);
+        let anchor = input.add_anchor("paste-1", input.cursor_offset());
+        assert_eq!(anchor, 1);
+
+        // Typing at the anchor keeps the anchor before the typed text.
+        input.replace_selection("X");
+        assert_eq!(input.content, "AXB");
+        assert_eq!(input.anchor_offset("paste-1"), Some(1));
+
+        // Typing before the anchor shifts it; the user's cursor is preserved
+        // when the async paste inserts at the anchor.
+        input.move_to(0);
+        input.replace_selection("前");
+        assert_eq!(input.content, "前AXB");
+        assert_eq!(input.anchor_offset("paste-1"), Some(4));
+        // Caret after the typed prefix (byte 3, before the anchor at byte 4)
+        // stays put when the async paste lands after it.
+        assert_eq!(input.selected_range, 3..3);
+        let token_range = input
+            .insert_token_at(4, "img-1", "#图片1")
+            .expect("insert token at anchor");
+        assert_eq!(input.content, "前A#图片1XB");
+        assert_eq!(token_range, 4..12);
+        assert_eq!(
+            input
+                .content
+                .get(token_range)
+                .map(str::to_string)
+                .as_deref(),
+            Some("#图片1")
+        );
+        assert_eq!(input.selected_range, 3..3);
+        assert_eq!(input.atomic_tokens[0].range, 4..12);
+    }
+
+    #[test]
+    fn anchors_preserve_paste_order_and_cancel_on_spanning_edits() {
+        let mut input = InputState::new();
+        input.set_content("cd");
+        input.move_to(0);
+        input.add_anchor("paste-1", 0);
+        input.add_anchor("paste-2", 0);
+
+        // First paste inserts, shifting the second anchor at the same offset.
+        input.insert_token_at(0, "img-1", "#图片1");
+        assert_eq!(input.anchor_offset("paste-2"), Some(8));
+        input.insert_text_at(8, " ");
+        input.insert_token_at(9, "img-2", "#图片2");
+        assert_eq!(input.content, "#图片1 #图片2cd");
+        assert_eq!(token_ids(&input), ["img-1", "img-2"]);
+        // The caret was at the paste anchor, so it shifts past both pasted
+        // references to the end of the inserted run.
+        assert_eq!(input.selected_range, 17..17);
+
+        // Deleting a range spanning an anchor cancels that pending paste;
+        // deleting adjacent text keeps the anchor alive and shifted.
+        input.set_content("abcd");
+        input.add_anchor("drop", 2);
+        input.add_anchor("keep", 2);
+        input.replace_range(1..3, "X");
+        assert_eq!(input.anchor_offset("drop"), None);
+        assert_eq!(input.content, "aXd");
+        // Backspace immediately before an anchor shifts it; Delete right after
+        // it leaves it in place.
+        input.set_content("abcd");
+        input.add_anchor("back", 2);
+        input.replace_range(1..2, "");
+        assert_eq!(input.anchor_offset("back"), Some(1));
+        input.add_anchor("fwd", 1);
+        input.replace_range(1..2, "");
+        assert_eq!(input.anchor_offset("fwd"), Some(1));
     }
 }

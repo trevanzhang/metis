@@ -72,6 +72,7 @@ fn scenario(sessions: usize, messages: usize) {
                     format_version: 1,
                     provider_metadata: None,
                     created_at: time,
+                    attachments: Vec::new(),
                 })
                 .unwrap();
             if j % 2 == 1 {

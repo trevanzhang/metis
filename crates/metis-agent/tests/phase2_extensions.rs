@@ -32,6 +32,7 @@ fn chat(id: &str, role: MessageRole, content: &str) -> ChatMessage {
         format_version: 1,
         provider_metadata: None,
         created_at: chrono::Utc::now(),
+        attachments: Vec::new(),
     }
 }
 
@@ -58,6 +59,7 @@ async fn follow_up_restores_durable_history_and_empty_history_clears_previous_co
             format_version: 1,
             provider_metadata: None,
             created_at: chrono::Utc::now(),
+            attachments: Vec::new(),
         },
     ];
     let (tx, _rx) = mpsc::unbounded_channel();

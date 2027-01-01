@@ -11,8 +11,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::contracts::{
-    AppEvent, AppEventKind, ChatMessage, MessageRole, RunId, RunStatus, SessionId, ToolCallId,
-    ToolPhase, ToolPolicyDecision,
+    AppEvent, AppEventKind, ChatMessage, ImageAttachment, MessageRole, RunId, RunStatus, SessionId,
+    ToolCallId, ToolPhase, ToolPolicyDecision,
 };
 use crate::events::{EventGate, EventRejection};
 use crate::queue::{MessageQueue, QueueError, QueueState, QueuedMessage};
@@ -50,6 +50,12 @@ pub struct Draft {
     pub session_id: SessionId,
     pub content: String,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub attachments: Vec<ImageAttachment>,
+    /// Next composer-local image ordinal. Monotonic within the draft so a
+    /// deleted image number is never reused.
+    #[serde(default)]
+    pub next_number: u32,
 }
 
 impl Draft {
@@ -62,6 +68,8 @@ impl Draft {
             session_id: session_id.into(),
             content: content.into(),
             updated_at,
+            attachments: Vec::new(),
+            next_number: 0,
         }
     }
 }
@@ -149,6 +157,7 @@ impl TranslationContext {
             format_version: CURRENT_MESSAGE_FORMAT_VERSION,
             provider_metadata: Some(json!({ "kind": "translation_commit" })),
             created_at: Utc::now(),
+            attachments: Vec::new(),
         })
     }
 
@@ -198,6 +207,8 @@ pub enum CoordinatorError {
     },
     #[error("session {0} has no active run")]
     NoActiveRun(SessionId),
+    #[error("session {0} is busy or its queue is not empty")]
+    SessionBusy(SessionId),
     #[error("message content cannot be empty")]
     EmptyMessage,
     #[error(transparent)]
@@ -411,6 +422,33 @@ impl SessionCoordinator {
 
         let run = inner.start_run_locked(session_id);
         Ok(SubmitOutcome::RunStarted(run))
+    }
+
+    /// Submit a message that must start immediately and must never enter the
+    /// queue. Busy sessions, paused queues, and non-empty queues are rejected
+    /// atomically under the coordinator lock, so callers that carry payloads
+    /// the queue cannot preserve (image attachments) can give the draft back
+    /// instead of racing a separate pre-check and losing it.
+    pub fn submit_message_immediate(
+        &self,
+        session_id: &str,
+        content: impl Into<String>,
+    ) -> Result<RunState, CoordinatorError> {
+        let content = content.into();
+        let mut inner = self.lock();
+        inner.ensure_session(session_id)?;
+        if content.trim().is_empty() {
+            return Err(CoordinatorError::EmptyMessage);
+        }
+        let busy = inner.active_runs.contains_key(session_id);
+        let queue = inner
+            .queues
+            .get(session_id)
+            .expect("session queue exists for known session");
+        if busy || queue.is_paused() || !queue.is_empty() {
+            return Err(CoordinatorError::SessionBusy(session_id.to_string()));
+        }
+        Ok(inner.start_run_locked(session_id))
     }
 
     /// Explicitly start a run for an idle session. Fails when the session
@@ -975,6 +1013,50 @@ mod tests {
             coordinator.switch_session("missing"),
             Err(CoordinatorError::SessionNotFound(_))
         ));
+    }
+
+    #[test]
+    fn submit_message_immediate_is_atomic_under_contention_and_rejects_paused_queue() {
+        let coordinator = Arc::new(SessionCoordinator::new());
+        let session = coordinator.create_session("immediate");
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let coordinator = Arc::clone(&coordinator);
+            let barrier = Arc::clone(&barrier);
+            let session_id = session.id.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let result =
+                    coordinator.submit_message_immediate(&session_id, format!("image-{index}"));
+                result.is_ok()
+            }));
+        }
+        let started = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|started| *started)
+            .count();
+        assert_eq!(started, 1, "exactly one immediate submit may start a run");
+        assert!(coordinator.active_run(&session.id).unwrap().is_some());
+        assert!(
+            coordinator.queued_messages(&session.id).unwrap().is_empty(),
+            "rejected image submits must never enter the queue"
+        );
+
+        let paused = coordinator.create_session("paused-immediate");
+        coordinator.pause_queue(&paused.id).unwrap();
+        assert!(matches!(
+            coordinator.submit_message_immediate(&paused.id, "image"),
+            Err(CoordinatorError::SessionBusy(_))
+        ));
+        assert!(coordinator.queued_messages(&paused.id).unwrap().is_empty());
+        coordinator.resume_queue(&paused.id).unwrap();
+        assert!(
+            coordinator
+                .submit_message_immediate(&paused.id, "image-after-resume")
+                .is_ok()
+        );
     }
 
     #[test]

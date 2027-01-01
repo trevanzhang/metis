@@ -6,6 +6,7 @@
 //! Pinyin, etc.) composes directly into the composer.
 
 pub mod appearance;
+pub mod composer_images;
 mod conversation;
 pub mod fields;
 pub mod icons;
@@ -17,7 +18,7 @@ pub mod text_layout;
 pub mod theme;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -33,6 +34,7 @@ use gpui::{
 };
 use metis_agent::ConnectionErrorKind;
 use metis_agent::connection::{ConnectionTestResult, FetchModelsResult};
+use metis_core::contracts::{ImageAttachment, ImageReference, MAX_IMAGE_ATTACHMENTS};
 use metis_core::{
     AccessMode, AppEvent, AppEventKind, AppPaths, MessageRole, RunStatus, SourceLink, ToolPhase,
 };
@@ -44,6 +46,7 @@ use crate::backend::{
     parse_model_id_input,
 };
 use crate::platform::PlatformEvent;
+use crate::platform::clipboard::{clipboard_sequence_number, read_clipboard_payload_if_sequence};
 
 use crate::metrics::{BenchRecorder, WakeTrace};
 use crate::platform::TrayAction;
@@ -68,6 +71,10 @@ use crate::state::{
     filter_model_menu_items, is_model_command_input, model_short_name, model_tooltip,
     parse_command_input, resolve_enter, resolve_esc, scroll_offset_for_message_top,
     should_show_welcome, slash_menu_entries_with_models, truncate_single_line,
+};
+use composer_images::{
+    ComposerState, DecodedImage, PreparedClipboard, THUMB_SIZE, decode_attachment_preview,
+    prepare_clipboard_payload,
 };
 
 use crate::markdown::MarkdownCache;
@@ -105,6 +112,28 @@ pub enum TemporaryCard {
     Tasks,
     Resume,
     Settings,
+}
+
+#[derive(Debug, Default)]
+struct PasteApplyReport {
+    inserted_images: usize,
+    inserted_text: bool,
+    skipped: usize,
+    errors: Vec<String>,
+    clipboard_changed: bool,
+}
+
+impl PasteApplyReport {
+    fn changed_content(&self) -> bool {
+        self.inserted_images > 0 || self.inserted_text
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.changed_content()
+            && self.skipped == 0
+            && self.errors.is_empty()
+            && !self.clipboard_changed
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +264,25 @@ struct PendingSubmit {
     session_hint: Option<String>,
     session_epoch: u64,
     content: String,
+    attachments: Vec<ImageAttachment>,
+    next_number: u32,
+}
+
+/// Snapshot of a composer draft carrying images, retained for failed submits
+/// and async model-run failures so the user never loses attached images.
+#[derive(Debug, Clone)]
+struct SentImageDraft {
+    content: String,
+    attachments: Vec<ImageAttachment>,
+    next_number: u32,
+}
+
+/// Composer state saved while editing a queued text message.
+#[derive(Debug, Clone)]
+struct ComposerDraftSnapshot {
+    content: String,
+    attachments: Vec<ImageAttachment>,
+    next_number: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -296,7 +344,16 @@ pub struct MetisView {
     field_layouts: HashMap<FieldId, InputLayout>,
     field_bounds: HashMap<FieldId, Bounds<Pixels>>,
     active_field: FieldId,
-    composer_before_edit: Option<String>,
+    composer_before_edit: Option<ComposerDraftSnapshot>,
+    composer_images: ComposerState,
+    history_image_previews: HashMap<String, Arc<RenderImage>>,
+    history_image_pending: HashSet<String>,
+    history_image_failed: HashSet<String>,
+    history_preview: Option<String>,
+    sent_image_drafts: HashMap<String, SentImageDraft>,
+    /// Session ids whose image-bearing run reported `RunFinished::Failed`
+    /// before the matching `UiEvent::Submit` success was handled.
+    failed_image_run_sessions: HashSet<String>,
 
     snapshot: StateSnapshot,
     demo_mode: bool,
@@ -410,6 +467,13 @@ impl MetisView {
             field_bounds: HashMap::new(),
             active_field: FieldId::Composer,
             composer_before_edit: None,
+            composer_images: ComposerState::new(),
+            history_image_previews: HashMap::new(),
+            history_image_pending: HashSet::new(),
+            history_image_failed: HashSet::new(),
+            history_preview: None,
+            sent_image_drafts: HashMap::new(),
+            failed_image_run_sessions: HashSet::new(),
             snapshot: StateSnapshot::empty(),
             demo_mode,
             loaded_session_id: Some("__uninitialized__".into()),
@@ -795,7 +859,7 @@ impl MetisView {
             PlatformEvent::SecondInstanceWake => {
                 self.show_window("second-instance", window, cx);
             }
-            PlatformEvent::Backend(event) => self.handle_backend_event(event, cx),
+            PlatformEvent::Backend(event) => self.handle_backend_event(event, window, cx),
             PlatformEvent::Ui(event) => self.handle_ui_event(event, window, cx),
         }
     }
@@ -1215,7 +1279,12 @@ impl MetisView {
             {
                 self.editing_queue_id = None;
                 if let Some(restored) = self.composer_before_edit.take() {
-                    self.input.set_content(restored);
+                    self.apply_composer_draft(
+                        restored.content.clone(),
+                        &restored.attachments,
+                        restored.next_number,
+                        cx,
+                    );
                     self.last_loaded_draft = self.input.content.clone();
                 }
             }
@@ -1243,6 +1312,7 @@ impl MetisView {
                     }
                 } else {
                     self.session_epoch = self.session_epoch.wrapping_add(1);
+                    self.failed_image_run_sessions.clear();
                     let (first, offset) =
                         conversation::restore(&self.messages, current.scroll_anchor.as_deref());
                     self.history_start = first;
@@ -1256,8 +1326,13 @@ impl MetisView {
                         self.scroll_handle.scroll_to_bottom();
                         self.reading = ReadingState::default();
                     }
-                    self.input.set_content(current.draft.clone());
                     self.last_loaded_draft = current.draft.clone();
+                    self.apply_composer_draft(
+                        current.draft.clone(),
+                        &current.draft_attachments,
+                        current.draft_next_number,
+                        cx,
+                    );
                     self.loaded_session_id = active.clone();
                     if self.temporary_card.is_none() {
                         self.active_field = FieldId::Composer;
@@ -1287,6 +1362,8 @@ impl MetisView {
             self.editing_queue_id = None;
             self.composer_before_edit = None;
             self.input.set_content("");
+            self.composer_images.reset();
+            self.history_preview = None;
             self.last_loaded_draft.clear();
             self.scroll_handle = ScrollHandle::new();
             self.reading = ReadingState::default();
@@ -1320,7 +1397,12 @@ impl MetisView {
         cx.notify();
     }
 
-    fn handle_backend_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
+    fn handle_backend_event(
+        &mut self,
+        event: BackendEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.demo_mode {
             return;
         }
@@ -1328,7 +1410,7 @@ impl MetisView {
             BackendEvent::Snapshot(snapshot) => {
                 self.apply_snapshot(*snapshot, cx);
             }
-            BackendEvent::App(event) => self.handle_app_event(event, cx),
+            BackendEvent::App(event) => self.handle_app_event(event, window, cx),
             BackendEvent::Translation(event) => self.handle_translation_event(event, cx),
             BackendEvent::ModelTest(result) => {
                 self.model_test_running = false;
@@ -1363,7 +1445,31 @@ impl MetisView {
         }
     }
 
-    fn handle_app_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {
+    fn handle_app_event(&mut self, event: AppEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let AppEventKind::RunFinished { status, .. } = &event.kind {
+            if matches!(status, RunStatus::Failed) {
+                if let Some(sent) = self.sent_image_drafts.remove(&event.session_id) {
+                    if !self.demo_mode {
+                        self.restore_failed_image_draft(&event.session_id, sent, window, cx);
+                    }
+                } else if !self.demo_mode
+                    && self.pending_submits.values().any(|pending| {
+                        !pending.attachments.is_empty()
+                            && (pending.session_hint.as_deref() == Some(event.session_id.as_str())
+                                || pending.session_hint.is_none())
+                    })
+                {
+                    // A fast failure can beat `UiEvent::Submit` to the UI
+                    // queue; remember it so the pending submit restores its
+                    // image draft as soon as the session id is known.
+                    self.failed_image_run_sessions
+                        .insert(event.session_id.clone());
+                }
+            } else {
+                self.sent_image_drafts.remove(&event.session_id);
+                self.failed_image_run_sessions.remove(&event.session_id);
+            }
+        }
         if self.demo_mode
             || event.session_id != self.session_id
             || self.active_run_id.as_deref() != Some(event.run_id.as_str())
@@ -1445,6 +1551,7 @@ impl MetisView {
                 session_hint: _,
                 resolved_session_id,
                 content: _,
+                attachments: _,
                 result,
             } => {
                 let pending = self.pending_submits.remove(&request_id);
@@ -1453,6 +1560,25 @@ impl MetisView {
                     .is_some_and(|entry| entry.session_epoch == self.session_epoch);
                 match result {
                     Ok(outcome) => {
+                        let outcome_session_id = match &outcome {
+                            SubmitOutcomeView::Started { session_id, .. } => session_id.clone(),
+                            SubmitOutcomeView::Queued { session_id, .. } => session_id.clone(),
+                        };
+                        let failed_before_submit =
+                            self.failed_image_run_sessions.remove(&outcome_session_id);
+                        if let Some(entry) = pending.as_ref()
+                            && !entry.attachments.is_empty()
+                            && !failed_before_submit
+                        {
+                            self.sent_image_drafts.insert(
+                                outcome_session_id.clone(),
+                                SentImageDraft {
+                                    content: entry.content.clone(),
+                                    attachments: entry.attachments.clone(),
+                                    next_number: entry.next_number,
+                                },
+                            );
+                        }
                         if same_session {
                             // For a first-turn send, bind the new backend
                             // session before its snapshot is applied so the
@@ -1491,8 +1617,30 @@ impl MetisView {
                             // typed after the send (even if it happens to
                             // equal the sent text) and must be kept.
                         }
+                        if failed_before_submit
+                            && let Some(entry) = pending.as_ref()
+                            && !entry.attachments.is_empty()
+                        {
+                            self.restore_failed_image_draft(
+                                &outcome_session_id,
+                                SentImageDraft {
+                                    content: entry.content.clone(),
+                                    attachments: entry.attachments.clone(),
+                                    next_number: entry.next_number,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
                     }
                     Err(error) => {
+                        if let Some(session_id) = resolved_session_id.as_ref().or_else(|| {
+                            pending
+                                .as_ref()
+                                .and_then(|entry| entry.session_hint.as_ref())
+                        }) {
+                            self.failed_image_run_sessions.remove(session_id);
+                        }
                         if let Some(entry) = pending.as_ref().filter(|_| same_session) {
                             // A first-turn failure may still have created a
                             // backend session before failing. Adopt its id so
@@ -1508,7 +1656,18 @@ impl MetisView {
                             if self.editing_queue_id.is_none() {
                                 let restored =
                                     merged_failed_submit_text(&entry.content, &self.input.content);
-                                self.input.set_content(restored);
+                                if !entry.attachments.is_empty()
+                                    && self.composer_images.items.is_empty()
+                                {
+                                    self.apply_composer_draft(
+                                        restored,
+                                        &entry.attachments,
+                                        entry.next_number,
+                                        cx,
+                                    );
+                                } else {
+                                    self.input.set_content(restored);
+                                }
                                 self.last_loaded_draft = self.input.content.clone();
                                 self.command_dismissed = false;
                                 self.command_selected = 0;
@@ -1521,14 +1680,24 @@ impl MetisView {
                             if let Some(session_id) =
                                 entry.session_hint.as_ref().or(resolved_session_id.as_ref())
                             {
-                                let _ = self
-                                    .runtime
-                                    .queue_draft(session_id.clone(), entry.content.clone());
+                                if entry.attachments.is_empty() {
+                                    let _ = self
+                                        .runtime
+                                        .queue_draft(session_id.clone(), entry.content.clone());
+                                } else {
+                                    let _ = self.runtime.queue_draft_with_attachments(
+                                        session_id.clone(),
+                                        entry.content.clone(),
+                                        entry.attachments.clone(),
+                                        entry.next_number,
+                                    );
+                                }
                             }
                         }
                         match error {
                             SubmitError::Empty => {}
-                            SubmitError::ModelNotConfigured(message) => {
+                            SubmitError::ModelNotConfigured(message)
+                            | SubmitError::VisionUnsupported(message) => {
                                 self.set_notice(
                                     NoticeLevel::Warning,
                                     message,
@@ -1890,6 +2059,201 @@ impl MetisView {
         }
     }
 
+    fn composer_token_ranges(&self) -> HashMap<String, Range<usize>> {
+        self.input
+            .atomic_tokens
+            .iter()
+            .map(|token| (token.id.clone(), token.range.clone()))
+            .collect()
+    }
+
+    fn composer_attachments(&self) -> Vec<ImageAttachment> {
+        self.composer_images
+            .attachments_with_ranges(&self.composer_token_ranges())
+    }
+
+    fn composer_attachments_for_content(&self, content: &str) -> Vec<ImageAttachment> {
+        let ranges = shifted_token_ranges(content, &self.input.content, &self.input.atomic_tokens);
+        self.composer_images.attachments_with_ranges(&ranges)
+    }
+
+    fn sync_composer_token_images(&mut self) {
+        let ids: HashSet<String> = self
+            .input
+            .atomic_tokens
+            .iter()
+            .map(|token| token.id.clone())
+            .collect();
+        self.composer_images.retain_tokens(&ids);
+    }
+
+    /// Restore the composer content, atomic references and image thumbnails
+    /// from a persisted or failed draft. Previews decode asynchronously.
+    fn apply_composer_draft(
+        &mut self,
+        content: String,
+        attachments: &[ImageAttachment],
+        next_number: u32,
+        cx: &mut Context<Self>,
+    ) {
+        restore_composer_draft_state(
+            &mut self.input,
+            &mut self.composer_images,
+            content,
+            attachments,
+            next_number,
+        );
+        self.input_layout = None;
+        self.history_preview = None;
+        self.spawn_composer_previews(cx);
+    }
+
+    fn spawn_composer_previews(&mut self, cx: &mut Context<Self>) {
+        let generation = self.composer_images.generation;
+        let missing: Vec<(String, Vec<u8>)> = self
+            .composer_images
+            .items
+            .iter()
+            .filter(|item| item.preview.is_none())
+            .map(|item| (item.id.clone(), item.bytes.clone()))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let executor = cx.background_executor().clone();
+        for (id, bytes) in missing {
+            let executor = executor.clone();
+            cx.spawn(async move |weak, cx| {
+                let decoded = executor
+                    .spawn(async move { decode_attachment_preview(&bytes) })
+                    .await;
+                let _ = weak.update(cx, |view, cx| {
+                    if view.composer_images.generation != generation {
+                        return;
+                    }
+                    let Ok(decoded) = decoded else {
+                        return;
+                    };
+                    let Some(preview) = composer_images::render_image_from_bgra(
+                        decoded.preview_width,
+                        decoded.preview_height,
+                        decoded.preview_bgra,
+                    ) else {
+                        return;
+                    };
+                    let Some(item) = view
+                        .composer_images
+                        .items
+                        .iter_mut()
+                        .find(|item| item.id == id)
+                    else {
+                        return;
+                    };
+                    if item.preview.is_some() {
+                        return;
+                    }
+                    item.preview = Some(preview.clone());
+                    view.composer_images.previews.insert(id.clone(), preview);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn ensure_history_image_previews(&mut self, cx: &mut Context<Self>) {
+        let mut missing: Vec<(String, Vec<u8>)> = Vec::new();
+        for message in &self.messages {
+            for attachment in &message.attachments {
+                if attachment.id.is_empty() || attachment.bytes.is_empty() {
+                    continue;
+                }
+                if self.history_image_previews.contains_key(&attachment.id)
+                    || self.history_image_pending.contains(&attachment.id)
+                    || self.history_image_failed.contains(&attachment.id)
+                {
+                    continue;
+                }
+                self.history_image_pending.insert(attachment.id.clone());
+                missing.push((attachment.id.clone(), attachment.bytes.clone()));
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let executor = cx.background_executor().clone();
+        for (id, bytes) in missing {
+            let executor = executor.clone();
+            cx.spawn(async move |weak, cx| {
+                let decoded = executor
+                    .spawn(async move { decode_attachment_preview(&bytes) })
+                    .await;
+                let _ = weak.update(cx, |view, cx| {
+                    view.history_image_pending.remove(&id);
+                    match decoded {
+                        Ok(decoded) => {
+                            if let Some(preview) = composer_images::render_image_from_bgra(
+                                decoded.preview_width,
+                                decoded.preview_height,
+                                decoded.preview_bgra,
+                            ) {
+                                view.history_image_previews.insert(id.clone(), preview);
+                                cx.notify();
+                            } else {
+                                view.history_image_failed.insert(id.clone());
+                            }
+                        }
+                        Err(_) => {
+                            view.history_image_failed.insert(id.clone());
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn restore_failed_image_draft(
+        &mut self,
+        session_id: &str,
+        sent: SentImageDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_session = session_id == self.session_id;
+        if same_session && self.editing_queue_id.is_none() && self.composer_images.items.is_empty()
+        {
+            let restored = merged_failed_submit_text(&sent.content, &self.input.content);
+            self.apply_composer_draft(restored, &sent.attachments, sent.next_number, cx);
+            self.last_loaded_draft = self.input.content.clone();
+            self.command_dismissed = false;
+            self.command_selected = 0;
+            self.after_field_changed(FieldId::Composer, window, cx);
+            self.set_notice(
+                NoticeLevel::Warning,
+                "本轮发送失败，已恢复含图片的草稿；若当前模型不支持图片输入，请更换支持视觉的模型后重试。",
+                Some(NoticeAction::OpenModelSettings),
+            );
+        } else {
+            if !self.demo_mode {
+                let _ = self.runtime.queue_draft_with_attachments(
+                    session_id.to_string(),
+                    sent.content.clone(),
+                    sent.attachments.clone(),
+                    sent.next_number,
+                );
+            }
+            if same_session {
+                self.set_notice(
+                    NoticeLevel::Warning,
+                    "本轮发送失败；当前输入已保留，含图片的草稿已保存到会话草稿。",
+                    None,
+                );
+            }
+        }
+        cx.notify();
+    }
+
     fn save_composer_draft(&mut self) {
         if self.demo_mode || self.editing_queue_id.is_some() {
             return;
@@ -1901,22 +2265,36 @@ impl MetisView {
             .clone()
             .or_else(|| (!self.session_id.is_empty()).then(|| self.session_id.clone()));
         if let Some(session_id) = session_id {
-            let _ = self
-                .runtime
-                .queue_draft(session_id, self.input.content.clone());
+            let attachments = self.composer_attachments();
+            let next_number = self.composer_images.next_number;
+            let _ = self.runtime.queue_draft_with_attachments(
+                session_id,
+                self.input.content.clone(),
+                attachments,
+                next_number,
+            );
         }
     }
 
-    /// Attach text typed while a first-turn submit was creating its session
-    /// to the newly created session so it is not left without a draft target.
+    /// Attach text and images typed while a first-turn submit was creating
+    /// its session to the newly created session so they are not left without
+    /// a draft target.
     fn bind_composer_draft_to_session(&mut self, session_id: &str) {
-        if self.demo_mode || self.editing_queue_id.is_some() || self.input.content.is_empty() {
+        if self.demo_mode
+            || self.editing_queue_id.is_some()
+            || (self.input.content.is_empty() && self.composer_images.items.is_empty())
+        {
             return;
         }
         self.last_loaded_draft = self.input.content.clone();
-        let _ = self
-            .runtime
-            .queue_draft(session_id.to_string(), self.input.content.clone());
+        let attachments = self.composer_attachments();
+        let next_number = self.composer_images.next_number;
+        let _ = self.runtime.queue_draft_with_attachments(
+            session_id.to_string(),
+            self.input.content.clone(),
+            attachments,
+            next_number,
+        );
     }
 
     fn resume_search_query(&self) -> Option<String> {
@@ -1951,6 +2329,15 @@ impl MetisView {
     }
 
     fn after_field_changed(&mut self, field: FieldId, window: &Window, cx: &mut Context<Self>) {
+        if field == FieldId::Composer {
+            self.prune_pending_paste_anchors();
+            let report = self.drain_ready_pending_pastes();
+            if report.changed_content() {
+                self.command_dismissed = false;
+                self.mark_first_char();
+            }
+            self.report_paste_feedback(&report);
+        }
         let masked = field.is_masked();
         let composer_width = self.composer_text_width(window.viewport_size().width);
         let form_width = form_field_text_width(f32::from(window.viewport_size().width));
@@ -1976,6 +2363,7 @@ impl MetisView {
         if field == FieldId::Composer {
             self.input_layout = Some(layout);
             self.command_selected = 0;
+            self.sync_composer_token_images();
             self.save_composer_draft();
             self.sync_resume_search();
         } else {
@@ -2309,6 +2697,9 @@ impl MetisView {
         self.hotkey_capture = false;
         self.hotkey_capture_error = None;
         self.input.set_content("");
+        self.composer_images.reset();
+        self.history_preview = None;
+        self.sent_image_drafts.clear();
         self.snapshot.model = crate::backend::ModelView {
             configured: true,
             active_provider_id: Some("local".into()),
@@ -2402,6 +2793,77 @@ impl MetisView {
                 self.busy = true;
                 self.tool_status = Some("本地回显 · 正在检索公开来源…".into());
                 self.start_simulated_streaming(cx);
+            }
+            DemoState::Images => {
+                self.session_id = "session-images".into();
+                self.session_title = Some("图片附件演示".into());
+                self.is_new_session = false;
+                let (bytes1, _) = demo_attachment_image(240, 140, [206, 122, 92]);
+                let (bytes2, _) = demo_attachment_image(240, 140, [112, 150, 208]);
+                let first_label = "#图片1";
+                let second_label = "#图片2";
+                let first_range = 0..first_label.len();
+                let second_start = first_range.end + 1;
+                let second_range = second_start..second_start + second_label.len();
+                let mut user_message = DisplayMessage::user("user-demo-images-1", "#图片1 #图片2");
+                user_message.attachments = vec![
+                    ImageAttachment {
+                        id: "demo-msg-img-1".into(),
+                        number: 1,
+                        mime_type: "image/png".into(),
+                        width: 240,
+                        height: 140,
+                        bytes: bytes1,
+                        reference: Some(ImageReference {
+                            start: first_range.start,
+                            end: first_range.end,
+                        }),
+                    },
+                    ImageAttachment {
+                        id: "demo-msg-img-2".into(),
+                        number: 2,
+                        mime_type: "image/png".into(),
+                        width: 240,
+                        height: 140,
+                        bytes: bytes2,
+                        reference: Some(ImageReference {
+                            start: second_range.start,
+                            end: second_range.end,
+                        }),
+                    },
+                ];
+                self.messages.push(user_message);
+                self.messages.push(DisplayMessage::assistant(
+                    "assistant-demo-images-1",
+                    "已收到 2 张图片（#图片1、#图片2）。演示图片由本地生成，不会发送给任何模型。",
+                ));
+                // Composer draft: insert three images at the cursor, then
+                // delete the middle reference so the third keeps #图片3 and
+                // the removed #图片2 is never reused within the draft.
+                self.input.set_content("请对比 ");
+                let palette = [[206, 122, 92], [112, 150, 208], [116, 184, 138]];
+                let mut ids = Vec::new();
+                for (index, color) in palette.into_iter().enumerate() {
+                    let (_, decoded) = demo_attachment_image(240, 140, color);
+                    let id = format!("demo-draft-img-{}", index + 1);
+                    if let Some(number) = self.composer_images.insert_decoded(id.clone(), decoded) {
+                        if index > 0 {
+                            self.input.replace_selection(" ");
+                        }
+                        self.input
+                            .insert_token(id.clone(), format!("#图片{number}"));
+                        ids.push(id);
+                    }
+                }
+                self.input.replace_selection(" 的差异");
+                if let Some(second) = ids.get(1) {
+                    self.input.remove_token(second);
+                }
+                if let Some(double_space) = self.input.content.find("  ") {
+                    self.input
+                        .replace_range(double_space..double_space + 2, " ");
+                }
+                self.sync_composer_token_images();
             }
         }
         self.reading = ReadingState::default();
@@ -2700,17 +3162,24 @@ impl MetisView {
         cx.notify();
     }
 
-    fn start_demo_echo(&mut self, content: String, cx: &mut Context<Self>) {
+    fn start_demo_echo(
+        &mut self,
+        content: String,
+        attachments: Vec<ImageAttachment>,
+        cx: &mut Context<Self>,
+    ) {
         self.is_new_session = false;
         let user_id = format!("user-{}", self.next_message_id());
-        self.messages
-            .push(DisplayMessage::user(user_id, content.clone()));
+        let mut user_message = DisplayMessage::user(user_id, content.clone());
+        user_message.attachments = attachments;
+        self.messages.push(user_message);
         let assistant_id = format!("assistant-{}", self.next_message_id());
         self.messages.push(DisplayMessage {
             id: assistant_id.clone(),
             role: MessageRole::Assistant,
             content: String::new(),
             sources: Vec::new(),
+            attachments: Vec::new(),
             streaming: true,
             created_at: Utc::now(),
         });
@@ -2787,15 +3256,24 @@ impl MetisView {
             cx.notify();
             return;
         }
-        let text = self.input.content.trim().to_string();
-        if text.is_empty() {
+        if self.composer_images.pending_loads() > 0 {
+            self.set_notice(NoticeLevel::Info, "粘贴内容正在处理中，请稍候…", None);
+            cx.notify();
             return;
         }
-        if text.eq_ignore_ascii_case("/memory") || text.eq_ignore_ascii_case("/skills") {
+        let text = self.input.content.trim().to_string();
+        let attachments = self.composer_attachments_for_content(&text);
+        let has_images = !attachments.is_empty();
+        if text.is_empty() && !has_images {
+            return;
+        }
+        if !has_images
+            && (text.eq_ignore_ascii_case("/memory") || text.eq_ignore_ascii_case("/skills"))
+        {
             self.open_memory_skills_tab(window, cx);
             return;
         }
-        if is_model_command_input(&text) {
+        if !has_images && is_model_command_input(&text) {
             let query = text.get(6..).unwrap_or("").trim().to_string();
             self.input.set_content("");
             self.command_dismissed = false;
@@ -2822,11 +3300,18 @@ impl MetisView {
             return;
         }
         if self.demo_mode {
+            let mut demo_content = text;
+            let mut demo_attachments = attachments;
+            if demo_content.is_empty() && !demo_attachments.is_empty() {
+                demo_content = synthesize_image_only_content(&mut demo_attachments);
+            }
             self.input.set_content("");
+            self.composer_images.reset();
+            self.input_layout = None;
             self.command_dismissed = false;
             self.command_selected = 0;
             self.mark_first_char();
-            self.start_demo_echo(text, cx);
+            self.start_demo_echo(demo_content, demo_attachments, cx);
             cx.notify();
             return;
         }
@@ -2847,25 +3332,32 @@ impl MetisView {
             .clone()
             .or_else(|| (!self.session_id.is_empty()).then(|| self.session_id.clone()));
         let submitted = text.clone();
-        if !self
-            .runtime
-            .submit_message(request_id, session_hint.clone(), submitted.clone())
-        {
+        if !self.runtime.submit_message_with_attachments(
+            request_id,
+            session_hint.clone(),
+            submitted.clone(),
+            attachments.clone(),
+        ) {
             self.set_notice(NoticeLevel::Error, "后台运行时未启动", None);
             cx.notify();
             return;
         }
+        let next_number = self.composer_images.next_number;
         self.pending_submits.insert(
             request_id,
             PendingSubmit {
                 session_hint,
                 session_epoch: self.session_epoch,
                 content: submitted,
+                attachments,
+                next_number,
             },
         );
         // Clear the composer optimistically; a failed submit restores the
-        // text if the user has not typed something newer in the meantime.
+        // text and images if the user has not attached something newer.
         self.input.set_content("");
+        self.composer_images.reset();
+        self.input_layout = None;
         self.command_dismissed = false;
         self.command_selected = 0;
         self.selection = None;
@@ -2888,8 +3380,21 @@ impl MetisView {
             }
             self.queue.commit_edit(&id);
         }
-        let restored = self.composer_before_edit.take().unwrap_or_default();
-        self.input.set_content(restored);
+        match self.composer_before_edit.take() {
+            Some(snapshot) => {
+                self.apply_composer_draft(
+                    snapshot.content,
+                    &snapshot.attachments,
+                    snapshot.next_number,
+                    cx,
+                );
+            }
+            None => {
+                self.input.set_content("");
+                self.composer_images.reset();
+                self.input_layout = None;
+            }
+        }
         self.last_loaded_draft = self.input.content.clone();
         self.save_composer_draft();
         self.sync_resume_search();
@@ -2900,8 +3405,21 @@ impl MetisView {
         if let Some(id) = self.editing_queue_id.take() {
             self.queue.cancel_edit(&id);
         }
-        let restored = self.composer_before_edit.take().unwrap_or_default();
-        self.input.set_content(restored);
+        match self.composer_before_edit.take() {
+            Some(snapshot) => {
+                self.apply_composer_draft(
+                    snapshot.content,
+                    &snapshot.attachments,
+                    snapshot.next_number,
+                    cx,
+                );
+            }
+            None => {
+                self.input.set_content("");
+                self.composer_images.reset();
+                self.input_layout = None;
+            }
+        }
         self.last_loaded_draft = self.input.content.clone();
         self.sync_resume_search();
         cx.notify();
@@ -2918,9 +3436,15 @@ impl MetisView {
             .find(|item| item.id == id)
             .map(|item| item.draft.clone())
             .unwrap_or_default();
-        self.composer_before_edit = Some(self.input.content.clone());
+        self.composer_before_edit = Some(ComposerDraftSnapshot {
+            content: self.input.content.clone(),
+            attachments: self.composer_attachments(),
+            next_number: self.composer_images.next_number,
+        });
         self.editing_queue_id = Some(id.to_string());
         self.input.set_content(draft);
+        self.composer_images.reset();
+        self.input_layout = None;
         self.active_field = FieldId::Composer;
         window.focus(&self.focus_handle);
         cx.notify();
@@ -3231,10 +3755,184 @@ impl MetisView {
         if !self.field_accepts_input(field) {
             return;
         }
+        #[cfg(target_os = "windows")]
+        if field == FieldId::Composer
+            && !self.demo_mode
+            && self.temporary_card.is_none()
+            && self.editing_queue_id.is_none()
+        {
+            // Capture the clipboard sequence number on the UI thread and take
+            // a stable anchor at the current caret; the clipboard copy and
+            // image decoding run on the background executor.
+            self.begin_clipboard_paste(window, cx);
+            return;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
         self.paste_into_field(field, &text, window, cx);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn begin_clipboard_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sequence = clipboard_sequence_number();
+        let slots = self.composer_images.slots_available();
+        let paste_id = format!("paste-{}", uuid::Uuid::new_v4());
+        let anchor_offset = self.input.selected_range.start;
+        self.input.add_anchor(paste_id.clone(), anchor_offset);
+        self.composer_images.queue_pending_paste(paste_id.clone());
+        let epoch = self.session_epoch;
+        let generation = self.composer_images.generation;
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let prepared = executor
+                .spawn(async move {
+                    let payload = read_clipboard_payload_if_sequence(Some(sequence));
+                    prepare_clipboard_payload(payload, slots)
+                })
+                .await;
+            let _ = weak.update_in(cx, |view, window, cx| {
+                view.complete_clipboard_paste(paste_id, prepared, epoch, generation, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn complete_clipboard_paste(
+        &mut self,
+        paste_id: String,
+        prepared: PreparedClipboard,
+        epoch: u64,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_epoch != epoch
+            || self.composer_images.generation != generation
+            || self.editing_queue_id.is_some()
+            || self.demo_mode
+            || self.temporary_card.is_some()
+        {
+            self.composer_images.drop_pending_paste(&paste_id);
+            self.input.remove_anchor(&paste_id);
+            cx.notify();
+            return;
+        }
+        if !self
+            .composer_images
+            .complete_pending_paste(&paste_id, prepared)
+        {
+            self.input.remove_anchor(&paste_id);
+            cx.notify();
+            return;
+        }
+        self.after_field_changed(FieldId::Composer, window, cx);
+    }
+
+    fn prune_pending_paste_anchors(&mut self) {
+        let live_anchors: HashSet<String> = self
+            .input
+            .anchors
+            .iter()
+            .map(|anchor| anchor.id.clone())
+            .collect();
+        self.composer_images.retain_pending_anchors(&live_anchors);
+    }
+
+    fn drain_ready_pending_pastes(&mut self) -> PasteApplyReport {
+        let mut report = PasteApplyReport::default();
+        while let Some((paste_id, prepared)) = self.composer_images.take_next_ready_paste() {
+            let Some(mut anchor_offset) = self.input.anchor_offset(&paste_id) else {
+                continue;
+            };
+            let PreparedClipboard {
+                images,
+                text,
+                skipped,
+                errors,
+                clipboard_changed,
+            } = prepared;
+            report.skipped += skipped;
+            report.errors.extend(errors);
+            report.clipboard_changed |= clipboard_changed;
+            if self.input.is_composing() {
+                self.input.marked_range = None;
+            }
+            let mut inserted_here = 0usize;
+            for decoded in images {
+                let image_id = format!("img-{}", uuid::Uuid::new_v4());
+                let Some(number) = self
+                    .composer_images
+                    .insert_decoded(image_id.clone(), decoded)
+                else {
+                    report.skipped += 1;
+                    continue;
+                };
+                if inserted_here > 0 {
+                    self.input.insert_text_at(anchor_offset, " ");
+                    anchor_offset = self.input.anchor_offset(&paste_id).unwrap_or(anchor_offset);
+                }
+                self.input
+                    .insert_token_at(anchor_offset, image_id, format!("#图片{number}"));
+                anchor_offset = self.input.anchor_offset(&paste_id).unwrap_or(anchor_offset);
+                inserted_here += 1;
+                report.inserted_images += 1;
+            }
+            self.input.remove_anchor(&paste_id);
+            if inserted_here == 0
+                && let Some(text) = text.as_deref()
+            {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                if !normalized.is_empty() {
+                    self.input.insert_text_at(anchor_offset, &normalized);
+                    report.inserted_text = true;
+                }
+            }
+        }
+        report
+    }
+
+    fn report_paste_feedback(&mut self, report: &PasteApplyReport) {
+        if report.is_empty() {
+            return;
+        }
+        if !report.errors.is_empty() {
+            let message = if report.inserted_images > 0 {
+                format!(
+                    "已添加 {} 张图片，另有图片无法读取：{}",
+                    report.inserted_images, report.errors[0]
+                )
+            } else if report.inserted_text {
+                format!("已粘贴文本，另有内容无法读取：{}", report.errors[0])
+            } else {
+                format!("无法读取图片：{}", report.errors[0])
+            };
+            self.set_notice(
+                if report.changed_content() {
+                    NoticeLevel::Warning
+                } else {
+                    NoticeLevel::Error
+                },
+                message,
+                None,
+            );
+        } else if report.skipped > 0 {
+            self.set_notice(
+                NoticeLevel::Warning,
+                format!(
+                    "单条消息最多附带 {MAX_IMAGE_ATTACHMENTS} 张图片，已忽略 {} 张。",
+                    report.skipped
+                ),
+                None,
+            );
+        } else if report.clipboard_changed && !report.changed_content() {
+            self.set_notice(
+                NoticeLevel::Warning,
+                "剪贴板内容已变化，未粘贴旧内容。",
+                None,
+            );
+        }
     }
 
     fn handle_navigation_key(
@@ -3491,6 +4189,8 @@ impl MetisView {
             let outcome = resolve_esc(EscContext {
                 ime_composing: self.state(self.active_field).is_composing(),
                 command_menu_open: self.command_menu_visible(),
+                image_preview_open: self.composer_images.preview_open.is_some()
+                    || self.history_preview.is_some(),
                 temporary_card_open: self.temporary_card.is_some()
                     || self.editing_queue_id.is_some(),
                 ime_commit_guard: editable && guard,
@@ -3499,6 +4199,11 @@ impl MetisView {
                 EscOutcome::ImeConsumed => {}
                 EscOutcome::CloseCommandMenu => {
                     self.command_dismissed = true;
+                    cx.notify();
+                }
+                EscOutcome::CloseImagePreview => {
+                    self.composer_images.clear_preview();
+                    self.history_preview = None;
                     cx.notify();
                 }
                 EscOutcome::CloseTemporaryCard => {
@@ -3999,6 +4704,7 @@ impl MetisView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.ensure_history_image_previews(cx);
         let view = cx.entity();
         let selection = self.selection.clone();
         let copied_key = self.copied_code_key.clone();
@@ -4079,6 +4785,12 @@ impl MetisView {
                 }
                 MessageRole::User => {
                     let wrap = (conv_width * 0.84 - 28.0).max(80.0);
+                    let attachment_strip = if !message.attachments.is_empty() {
+                        Some(self.render_history_attachments(&message.attachments, wrap, cx))
+                    } else {
+                        None
+                    };
+                    let has_text = !message.content.trim().is_empty() || attachment_strip.is_none();
                     let content = render_parsed_blocks(
                         &view,
                         &message.id,
@@ -4142,8 +4854,8 @@ impl MetisView {
                                     .flex_col()
                                     .items_end()
                                     .gap(px(4.0))
-                                    .child(
-                                        div()
+                                    .child({
+                                        let mut bubble = div()
                                             .rounded_tl(px(16.0))
                                             .rounded_tr(px(16.0))
                                             .rounded_bl(px(16.0))
@@ -4152,9 +4864,18 @@ impl MetisView {
                                             .border_1()
                                             .border_color(user_bubble_border())
                                             .px(px(14.0))
-                                            .py(px(10.0))
-                                            .child(content),
-                                    )
+                                            .py(px(10.0));
+                                        if attachment_strip.is_some() {
+                                            bubble = bubble.flex().flex_col().gap(px(6.0));
+                                        }
+                                        if let Some(strip) = attachment_strip {
+                                            bubble = bubble.child(strip);
+                                        }
+                                        if has_text {
+                                            bubble = bubble.child(content);
+                                        }
+                                        bubble
+                                    })
                                     .child(action_row),
                             )
                             .into_any_element(),
@@ -5006,7 +5727,411 @@ impl MetisView {
         )
     }
 
+    fn render_composer_thumbnail_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.composer_images.items.is_empty() || self.editing_queue_id.is_some() {
+            return None;
+        }
+        let mut tiles = Vec::new();
+        for item in &self.composer_images.items {
+            let id = item.id.clone();
+            let label = item.label();
+            let preview = item.preview.clone();
+            let (width, height) = (item.width, item.height);
+            let media: AnyElement = match preview {
+                Some(image) => canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _cx| {
+                        paint_image_contained(bounds, &image, width, height, window);
+                    },
+                )
+                .size_full()
+                .into_any_element(),
+                None => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_muted())
+                    .child("…")
+                    .into_any_element(),
+            };
+            let open_id = id.clone();
+            let open_listener = cx.listener(
+                move |this: &mut MetisView,
+                      _event: &ClickEvent,
+                      _window: &mut Window,
+                      cx: &mut Context<MetisView>| {
+                    if this.composer_images.find(&open_id).is_some() {
+                        this.composer_images.preview_open = Some(open_id.clone());
+                        cx.notify();
+                    }
+                },
+            );
+            let remove_id = id.clone();
+            let remove_listener = cx.listener(
+                move |this: &mut MetisView,
+                      _event: &ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<MetisView>| {
+                    cx.stop_propagation();
+                    if !this.input.remove_token(&remove_id) {
+                        this.composer_images.remove(&remove_id);
+                    }
+                    this.command_dismissed = false;
+                    this.input_layout = None;
+                    this.after_field_changed(FieldId::Composer, window, cx);
+                },
+            );
+            tiles.push(
+                div()
+                    .id(SharedString::from(format!("composer-image-tile-{id}")))
+                    .relative()
+                    .flex_none()
+                    .size(px(THUMB_SIZE))
+                    .rounded(px(8.0))
+                    .overflow_hidden()
+                    .bg(surface_raised())
+                    .border_1()
+                    .border_color(border())
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(border_strong()))
+                    .on_click(open_listener)
+                    .child(media)
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(2.0))
+                            .left(px(2.0))
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(popup_bg())
+                            .border_1()
+                            .border_color(popup_border())
+                            .text_size(px(9.0))
+                            .line_height(px(11.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_primary())
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("composer-image-remove-{id}")))
+                            .absolute()
+                            .top(px(2.0))
+                            .right(px(2.0))
+                            .size(px(16.0))
+                            .rounded_full()
+                            .bg(popup_bg())
+                            .border_1()
+                            .border_color(popup_border())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(surface_hover()))
+                            .on_click(remove_listener)
+                            .child(icons::render_ui_icon(
+                                icons::UiIcon::Close,
+                                8.0,
+                                8.0,
+                                text_primary(),
+                            )),
+                    ),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .w_full()
+                .children(tiles)
+                .into_any_element(),
+        )
+    }
+
+    fn render_history_attachments(
+        &self,
+        attachments: &[ImageAttachment],
+        max_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const MESSAGE_THUMB: f32 = 72.0;
+        let mut tiles = Vec::new();
+        for attachment in attachments {
+            let id = attachment.id.clone();
+            let label = attachment.label();
+            let preview = self.history_image_previews.get(&id).cloned();
+            let (width, height) = (attachment.width, attachment.height);
+            let media: AnyElement = match preview {
+                Some(image) => canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _cx| {
+                        paint_image_contained(bounds, &image, width, height, window);
+                    },
+                )
+                .size_full()
+                .into_any_element(),
+                None => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.0))
+                    .font_family(UI_FONT)
+                    .text_color(text_muted())
+                    .child("…")
+                    .into_any_element(),
+            };
+            let open_id = id.clone();
+            let open_listener = cx.listener(
+                move |this: &mut MetisView,
+                      _event: &ClickEvent,
+                      _window: &mut Window,
+                      cx: &mut Context<MetisView>| {
+                    this.history_preview = Some(open_id.clone());
+                    cx.notify();
+                },
+            );
+            tiles.push(
+                div()
+                    .id(SharedString::from(format!("msg-image-tile-{id}")))
+                    .relative()
+                    .flex_none()
+                    .size(px(MESSAGE_THUMB))
+                    .rounded(px(10.0))
+                    .overflow_hidden()
+                    .bg(surface_raised())
+                    .border_1()
+                    .border_color(border())
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(border_strong()))
+                    .on_click(open_listener)
+                    .child(media)
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(3.0))
+                            .left(px(3.0))
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(popup_bg())
+                            .border_1()
+                            .border_color(popup_border())
+                            .text_size(px(9.0))
+                            .line_height(px(11.0))
+                            .font_family(UI_FONT)
+                            .text_color(text_primary())
+                            .child(label),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.0))
+            .max_w(px(max_width.min(360.0)))
+            .children(tiles)
+            .into_any_element()
+    }
+
+    fn render_image_preview_overlays(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<AnyElement>> {
+        struct PreviewTarget {
+            label: String,
+            width: u32,
+            height: u32,
+            image: Option<Arc<RenderImage>>,
+        }
+        let target = if let Some(open) = self.composer_images.preview_open.as_ref() {
+            self.composer_images.find(open).map(|item| PreviewTarget {
+                label: item.label(),
+                width: item.width,
+                height: item.height,
+                image: item.preview.clone(),
+            })
+        } else if let Some(open) = self.history_preview.as_ref() {
+            self.messages
+                .iter()
+                .flat_map(|message| message.attachments.iter())
+                .find(|attachment| &attachment.id == open)
+                .map(|attachment| PreviewTarget {
+                    label: attachment.label(),
+                    width: attachment.width,
+                    height: attachment.height,
+                    image: self.history_image_previews.get(&attachment.id).cloned(),
+                })
+        } else {
+            None
+        }?;
+
+        let viewport = window.viewport_size();
+        let window_width = f32::from(viewport.width).max(1.0);
+        let window_height = f32::from(viewport.height).max(1.0);
+        let max_width = (window_width - 96.0).clamp(200.0, 860.0);
+        let max_height = (window_height - 170.0).clamp(140.0, 720.0);
+        let image_width = target.width.max(1) as f32;
+        let image_height = target.height.max(1) as f32;
+        let scale = (max_width / image_width)
+            .min(max_height / image_height)
+            .clamp(0.01, 2.0);
+        let fit_width = (image_width * scale).round().max(1.0);
+        let fit_height = (image_height * scale).round().max(1.0);
+        let (width, height) = (target.width, target.height);
+
+        let close_backdrop = cx.listener(
+            |this: &mut MetisView,
+             _event: &MouseDownEvent,
+             _window: &mut Window,
+             cx: &mut Context<MetisView>| {
+                this.composer_images.clear_preview();
+                this.history_preview = None;
+                cx.notify();
+            },
+        );
+        let close_button = cx.listener(
+            |this: &mut MetisView,
+             _event: &ClickEvent,
+             _window: &mut Window,
+             cx: &mut Context<MetisView>| {
+                cx.stop_propagation();
+                this.composer_images.clear_preview();
+                this.history_preview = None;
+                cx.notify();
+            },
+        );
+
+        let media: AnyElement = match target.image {
+            Some(image) => canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _cx| {
+                    paint_image_contained(bounds, &image, width, height, window);
+                },
+            )
+            .size_full()
+            .into_any_element(),
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .font_family(UI_FONT)
+                .text_color(text_secondary())
+                .child("图片解码中…")
+                .into_any_element(),
+        };
+
+        let backdrop = div()
+            .id("image-preview-backdrop")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .bg(backdrop_scrim())
+            .occlude()
+            .on_mouse_down(MouseButton::Left, close_backdrop)
+            .into_any_element();
+
+        let card = div()
+            .id("image-preview-card")
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .occlude()
+                    .p(px(12.0))
+                    .rounded(px(16.0))
+                    .bg(popup_bg())
+                    .border_1()
+                    .border_color(popup_border())
+                    .shadow(shadow_popup())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        |_event: &MouseDownEvent, _window: &mut Window, _cx: &mut App| {},
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_family(UI_FONT)
+                                    .text_color(text_primary())
+                                    .child(target.label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_family(UI_FONT)
+                                    .text_color(text_muted())
+                                    .child(format!("{} × {}", target.width, target.height)),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("image-preview-close")
+                                    .flex_none()
+                                    .size(px(24.0))
+                                    .rounded_full()
+                                    .bg(surface_subtle())
+                                    .border_1()
+                                    .border_color(border())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(surface_hover()))
+                                    .on_click(close_button)
+                                    .child(icons::render_ui_icon(
+                                        icons::UiIcon::Close,
+                                        11.0,
+                                        11.0,
+                                        text_primary(),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(fit_width))
+                            .h(px(fit_height))
+                            .rounded(px(10.0))
+                            .overflow_hidden()
+                            .bg(surface_raised())
+                            .border_1()
+                            .border_color(divider())
+                            .child(media),
+                    ),
+            )
+            .into_any_element();
+
+        Some(vec![backdrop, card])
+    }
+
     fn render_composer(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let thumbnail_strip = self.render_composer_thumbnail_strip(cx);
         let composer_width = self.composer_text_width(window.viewport_size().width);
         let layout = self.input_layout.clone().unwrap_or_else(|| {
             build_input_layout(window, &self.input, INPUT_PLACEHOLDER, composer_width)
@@ -5242,7 +6367,7 @@ impl MetisView {
 
         let has_text = !self.input.content.trim().is_empty();
         let editing_queue = self.editing_queue_id.is_some();
-        let send_enabled = has_text || editing_queue;
+        let send_enabled = has_text || editing_queue || !self.composer_images.items.is_empty();
         let send_stop_button = if self.busy {
             div()
                 .id("composer-stop")
@@ -5306,6 +6431,7 @@ impl MetisView {
                      cx: &mut Context<MetisView>| {
                         if this.editing_queue_id.is_some()
                             || !this.input.content.trim().is_empty()
+                            || !this.composer_images.items.is_empty()
                             || this.command_menu_visible()
                         {
                             this.activate_send(window, cx);
@@ -5350,6 +6476,7 @@ impl MetisView {
                 composer_border()
             })
             .shadow(shadow_composer())
+            .children(thumbnail_strip)
             .child(input_wrap)
             .child(controls_row);
 
@@ -9092,6 +10219,10 @@ impl MetisView {
             );
             return overlays;
         }
+        if let Some(mut image_overlays) = self.render_image_preview_overlays(window, cx) {
+            overlays.append(&mut image_overlays);
+            return overlays;
+        }
         let any_overlay = self.more_menu_open
             || self.plus_menu_open
             || self.model_menu_open
@@ -9279,22 +10410,24 @@ impl EntityInputHandler for MetisView {
         let end = crate::ui::text_layout::clamp_to_char_boundary(&content, range.end).max(start);
         {
             let state = self.state_mut(field);
-            state.content.replace_range(start..end, &normalized);
+            let inserted = state.replace_range(start..end, &normalized);
             if normalized.is_empty() {
                 state.marked_range = None;
-                state.selected_range = start..start;
+                state.selected_range = inserted.start..inserted.start;
             } else {
-                state.marked_range = Some(start..start + normalized.len());
                 let new_len = normalized.len();
+                let insert_start = inserted.end - new_len;
+                state.marked_range = Some(insert_start..inserted.end);
                 state.selected_range = match new_selected_range_utf16 {
                     Some(selected) => {
-                        let selected_start =
-                            start + utf8_from_utf16(&normalized, selected.start.min(new_len));
-                        let selected_end = start + utf8_from_utf16(&normalized, selected.end);
+                        let selected_start = insert_start
+                            + utf8_from_utf16(&normalized, selected.start.min(new_len));
+                        let selected_end =
+                            insert_start + utf8_from_utf16(&normalized, selected.end);
                         selected_start.min(selected_end)..selected_start.max(selected_end)
                     }
                     None => {
-                        let cursor = start + new_len;
+                        let cursor = insert_start + new_len;
                         cursor..cursor
                     }
                 };
@@ -9422,9 +10555,19 @@ impl Render for MetisView {
         let approval_bar = self.render_approval_bar(cx);
         let composer = self.render_composer(window, cx);
 
-        // Composer capsule height (top padding 12 + input + gap 8 + controls
-        // row 30 + bottom padding 10) for anchoring the upward popups.
-        let composer_height = input_height + 12.0 + 8.0 + 30.0 + 10.0;
+        // Composer capsule height (top padding 12 + thumbnails + input + gap
+        // 8 + controls row 30 + bottom padding 10) for anchoring upward popups.
+        let thumb_count = self.composer_images.items.len();
+        let thumbs_height = if thumb_count == 0 || self.editing_queue_id.is_some() {
+            0.0
+        } else {
+            let per_row = (f32::from(self.composer_text_width(viewport.width)) / (THUMB_SIZE + 8.0))
+                .floor()
+                .max(1.0) as usize;
+            let rows = thumb_count.div_ceil(per_row);
+            rows as f32 * THUMB_SIZE + (rows.saturating_sub(1)) as f32 * 8.0 + 8.0
+        };
+        let composer_height = input_height + 12.0 + 8.0 + 30.0 + 10.0 + thumbs_height;
 
         let focus_handle = self.focus_handle.clone();
 
@@ -9531,6 +10674,150 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 /// Restore a failed submit without dropping text typed after pressing Enter.
 /// If the user retyped identical or superset text, keep the current input;
 /// otherwise put the original before the newer draft.
+fn paint_image_contained(
+    bounds: Bounds<Pixels>,
+    image: &Arc<RenderImage>,
+    image_width: u32,
+    image_height: u32,
+    window: &mut Window,
+) {
+    if image_width == 0 || image_height == 0 {
+        return;
+    }
+    let box_width = f32::from(bounds.size.width);
+    let box_height = f32::from(bounds.size.height);
+    if box_width <= 0.0 || box_height <= 0.0 {
+        return;
+    }
+    let scale = (box_width / image_width as f32).min(box_height / image_height as f32);
+    let width = image_width as f32 * scale;
+    let height = image_height as f32 * scale;
+    let left = f32::from(bounds.origin.x) + (box_width - width) / 2.0;
+    let top = f32::from(bounds.origin.y) + (box_height - height) / 2.0;
+    let target = Bounds::from_corners(
+        point(px(left), px(top)),
+        point(px(left + width), px(top + height)),
+    );
+    let _ = window.paint_image(target, Corners::default(), image.clone(), 0, false);
+}
+
+/// Translate atomic token ranges in the raw composer text into byte ranges
+/// relative to the `trim_start`ped submission text. Only tokens whose label
+/// still matches the trimmed content are kept, so hand-typed lookalike text
+/// is never associated with an image.
+fn shifted_token_ranges(
+    content: &str,
+    raw: &str,
+    tokens: &[input::AtomicToken],
+) -> HashMap<String, Range<usize>> {
+    let lead = raw.len() - raw.trim_start().len();
+    let mut ranges: HashMap<String, Range<usize>> = HashMap::new();
+    for token in tokens {
+        let start = token.range.start.saturating_sub(lead);
+        let end = token.range.end.saturating_sub(lead);
+        if start < end
+            && end <= content.len()
+            && content.get(start..end) == Some(token.label.as_str())
+        {
+            ranges.insert(token.id.clone(), start..end);
+        }
+    }
+    ranges
+}
+
+/// Restore composer text, validated atomic references and image thumbnails
+/// from a persisted or failed draft. Images without a matching reference
+/// (attachment-only sends) are kept as non-tokenized draft items.
+fn restore_composer_draft_state(
+    input: &mut InputState,
+    images: &mut ComposerState,
+    content: String,
+    attachments: &[ImageAttachment],
+    next_number: u32,
+) {
+    input.set_content(content);
+    let mut tokens = Vec::new();
+    for attachment in attachments {
+        let Some(reference) = attachment.reference.as_ref() else {
+            continue;
+        };
+        let label = attachment.label();
+        if reference.start < reference.end
+            && reference.end <= input.content.len()
+            && input.content.is_char_boundary(reference.start)
+            && input.content.is_char_boundary(reference.end)
+            && input.content.get(reference.start..reference.end) == Some(label.as_str())
+        {
+            tokens.push(input::AtomicToken {
+                id: attachment.id.clone(),
+                label,
+                range: reference.start..reference.end,
+            });
+        }
+    }
+    input.restore_tokens(tokens);
+    images.restore(attachments, next_number);
+    let token_ids: HashSet<String> = input
+        .atomic_tokens
+        .iter()
+        .map(|token| token.id.clone())
+        .collect();
+    images.retain_tokens(&token_ids);
+}
+
+fn synthesize_image_only_content(attachments: &mut [ImageAttachment]) -> String {
+    let mut content = String::new();
+    for (index, attachment) in attachments.iter_mut().enumerate() {
+        if index > 0 {
+            content.push(' ');
+        }
+        let label = attachment.label();
+        let start = content.len();
+        content.push_str(&label);
+        let end = content.len();
+        attachment.reference = Some(ImageReference { start, end });
+    }
+    content
+}
+
+fn demo_attachment_image(width: u32, height: u32, base: [u8; 3]) -> (Vec<u8>, DecodedImage) {
+    let mut rgba = image::RgbaImage::new(width, height);
+    for (x, y, pixel) in rgba.enumerate_pixels_mut() {
+        let shade = if (x / 24 + y / 24) % 2 == 0 {
+            0u32
+        } else {
+            18u32
+        };
+        let r = (u32::from(base[0]) * x.max(1) / width.max(1)).min(255) as u8;
+        let g = (u32::from(base[1]) * y.max(1) / height.max(1)).min(255) as u8;
+        let b = (u32::from(base[2]).saturating_sub(shade)).min(255) as u8;
+        *pixel = image::Rgba([r.max(shade.min(255) as u8), g, b, 255]);
+    }
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba.clone())
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("demo PNG encodes");
+    let mut bgra = rgba.into_raw();
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    (
+        bytes.clone(),
+        DecodedImage {
+            mime_type: "image/png".into(),
+            width,
+            height,
+            bytes,
+            preview_width: width,
+            preview_height: height,
+            preview_bgra: bgra,
+        },
+    )
+}
+
 fn merged_failed_submit_text(original: &str, current: &str) -> String {
     if current.is_empty() {
         original.to_string()
@@ -9790,6 +11077,177 @@ mod tests {
             let bytes = image.as_bytes(0).expect("render image frame 0 bytes");
             assert_eq!(bytes.len(), 512 * 512 * 4);
             assert!(bytes.chunks_exact(4).any(|px| px[3] > 0));
+        }
+    }
+
+    #[test]
+    fn shifted_token_ranges_follow_trim_and_drop_lookalikes() {
+        let mut input = InputState::new();
+        input.set_content("  请对比 #图片1 和 #图片3  ");
+        let first_start = input.content.find("#图片1").unwrap();
+        let third_start = input.content.find("#图片3").unwrap();
+        let mut first = input::AtomicToken {
+            id: "img-1".into(),
+            label: "#图片1".into(),
+            range: first_start..first_start + "#图片1".len(),
+        };
+        let third = input::AtomicToken {
+            id: "img-3".into(),
+            label: "#图片3".into(),
+            range: third_start..third_start + "#图片3".len(),
+        };
+        // A token whose stored label no longer matches the text is ignored.
+        let stale = input::AtomicToken {
+            id: "img-2".into(),
+            label: "#图片2".into(),
+            range: first_start..first_start + "#图片2".len(),
+        };
+        let trimmed = input.content.trim().to_string();
+        let ranges = shifted_token_ranges(
+            &trimmed,
+            &input.content,
+            &[first.clone(), third.clone(), stale],
+        );
+        assert_eq!(ranges.len(), 2);
+        let range = ranges.get("img-1").unwrap();
+        assert_eq!(trimmed.get(range.clone()), Some("#图片1"));
+        let range = ranges.get("img-3").unwrap();
+        assert_eq!(trimmed.get(range.clone()), Some("#图片3"));
+        assert!(!ranges.contains_key("img-2"));
+        // Hand-typed identical text without a token yields no range at all.
+        first.range = 0..3;
+        assert!(
+            shifted_token_ranges("#图片1", "  #图片1  ", std::slice::from_ref(&first)).is_empty()
+        );
+    }
+
+    #[test]
+    fn restoring_failed_or_persisted_draft_keeps_noncontiguous_and_only_images() {
+        let png = {
+            let rgba = image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+            let mut bytes = Vec::new();
+            image::DynamicImage::ImageRgba8(rgba)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+            bytes
+        };
+        let attachment = |id: &str, number: u32, reference: Option<Range<usize>>| ImageAttachment {
+            id: id.into(),
+            number,
+            mime_type: "image/png".into(),
+            width: 2,
+            height: 2,
+            bytes: png.clone(),
+            reference: reference.map(|range| ImageReference {
+                start: range.start,
+                end: range.end,
+            }),
+        };
+
+        // Failed send with #图片1 and #图片3 (deleted middle) restores both
+        // tokens and thumbnails, keeping the third image's number.
+        let mut input = InputState::new();
+        let mut images = ComposerState::new();
+        let content = "#图片1 与 #图片3";
+        let start1 = content.find("#图片1").unwrap();
+        let start3 = content.find("#图片3").unwrap();
+        restore_composer_draft_state(
+            &mut input,
+            &mut images,
+            content.to_string(),
+            &[
+                attachment("img-1", 1, Some(start1..start1 + 8)),
+                attachment("img-3", 3, Some(start3..start3 + 8)),
+            ],
+            4,
+        );
+        assert_eq!(input.content, content);
+        let tokens: Vec<(String, Range<usize>)> = input
+            .tokens_sorted()
+            .into_iter()
+            .map(|token| (token.id, token.range))
+            .collect();
+        assert_eq!(
+            tokens,
+            [
+                ("img-1".to_string(), start1..start1 + 8),
+                ("img-3".to_string(), start3..start3 + 8),
+            ]
+        );
+        let numbers: Vec<u32> = images.items.iter().map(|item| item.number).collect();
+        assert_eq!(numbers, [1, 3]);
+        assert_eq!(images.next_number, 4);
+        // Deleting the restored first reference drops only its thumbnail.
+        assert!(input.remove_token("img-1"));
+        let remaining: HashSet<String> = input
+            .atomic_tokens
+            .iter()
+            .map(|token| token.id.clone())
+            .collect();
+        let removed = images.retain_tokens(&remaining);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id, "img-1");
+        assert_eq!(images.items[0].id, "img-3");
+        assert_eq!(images.items[0].number, 3);
+
+        // Attachment-only draft (empty text, no reference) keeps its image.
+        let mut input = InputState::new();
+        let mut images = ComposerState::new();
+        restore_composer_draft_state(
+            &mut input,
+            &mut images,
+            String::new(),
+            &[attachment("only", 2, None)],
+            3,
+        );
+        assert!(input.atomic_tokens.is_empty());
+        assert_eq!(images.items.len(), 1);
+        assert_eq!(images.items[0].id, "only");
+        assert!(!images.items[0].tokenized);
+        assert_eq!(images.next_number, 3);
+    }
+
+    #[test]
+    fn synthesizing_only_image_content_assigns_contiguous_references() {
+        let mut attachments = vec![
+            ImageAttachment {
+                id: "a".into(),
+                number: 1,
+                mime_type: "image/png".into(),
+                width: 1,
+                height: 1,
+                bytes: vec![1],
+                reference: None,
+            },
+            ImageAttachment {
+                id: "c".into(),
+                number: 3,
+                mime_type: "image/png".into(),
+                width: 1,
+                height: 1,
+                bytes: vec![2],
+                reference: None,
+            },
+        ];
+        let content = synthesize_image_only_content(&mut attachments);
+        assert_eq!(content, "#图片1 #图片3");
+        assert_eq!(
+            attachments[0].reference,
+            Some(ImageReference { start: 0, end: 8 })
+        );
+        assert_eq!(
+            attachments[1].reference,
+            Some(ImageReference { start: 9, end: 17 })
+        );
+        for attachment in &attachments {
+            let reference = attachment.reference.unwrap();
+            assert_eq!(
+                content.get(reference.start..reference.end),
+                Some(attachment.label().as_str())
+            );
         }
     }
 }

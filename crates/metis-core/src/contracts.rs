@@ -68,6 +68,42 @@ pub struct SourceLink {
     pub provider: Option<String>,
 }
 
+/// Maximum number of images attached to one composer draft or message.
+pub const MAX_IMAGE_ATTACHMENTS: usize = 8;
+/// Maximum encoded byte size of a single image attachment.
+pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// Byte range of an atomic `#图片N` reference inside a message's text content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageReference {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// One image attached to a user message or saved with a composer draft.
+///
+/// `number` is the 1-based composer-local ordinal rendered as `#图片{number}`.
+/// It is never reused while the draft or message lives, and the original
+/// encoded bytes are kept so history re-renders and multi-turn model requests
+/// keep the real image payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub id: String,
+    pub number: u32,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+    #[serde(default)]
+    pub reference: Option<ImageReference>,
+}
+
+impl ImageAttachment {
+    pub fn label(&self) -> String {
+        format!("#图片{}", self.number)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
@@ -78,6 +114,8 @@ pub struct ChatMessage {
     pub format_version: u32,
     pub provider_metadata: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub attachments: Vec<ImageAttachment>,
 }
 
 /// Persisted parts of one session that changed since the previous UI snapshot.

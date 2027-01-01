@@ -50,6 +50,7 @@ fn user_message(
         format_version: 1,
         provider_metadata: None,
         created_at,
+        attachments: Vec::new(),
     }
 }
 
@@ -76,6 +77,7 @@ fn isolated_layout_config_sandbox_history_and_clear_flow() {
         endpoint: "https://example.invalid/v1".into(),
         model_name: "test-model".into(),
         credential_ref: Some("metis/model".into()),
+        image_input: None,
     };
     config_store.save(&config).unwrap();
     assert_eq!(config_store.load().unwrap(), config);

@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::contracts::{
-    ChatMessage, HistoryChange, MessageRole, RunId, RunStatus, SessionId, SourceLink, ToolCallId,
-    ToolPhase, ToolPolicyDecision,
+    ChatMessage, HistoryChange, ImageAttachment, ImageReference, MessageRole, RunId, RunStatus,
+    SessionId, SourceLink, ToolCallId, ToolPhase, ToolPolicyDecision,
 };
 use crate::queue::{QueueState, QueuedMessage};
 use crate::run::{RunState, ToolCallRecord};
@@ -397,44 +397,72 @@ impl Store {
     // ---- drafts and atomic session switching --------------------------------
 
     pub fn save_draft(&self, session_id: &str, content: &str) -> Result<Draft, StoreError> {
+        self.save_draft_with_attachments(session_id, content, &[], 0)
+    }
+
+    /// Atomically save draft text, image attachments, and the composer's next
+    /// image ordinal.
+    pub fn save_draft_with_attachments(
+        &self,
+        session_id: &str,
+        content: &str,
+        attachments: &[ImageAttachment],
+        next_number: u32,
+    ) -> Result<Draft, StoreError> {
         let now = Utc::now();
         let mut conn = self.lock_conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|source| db_err("begin save draft transaction", source))?;
         ensure_session_exists(&tx, session_id)?;
-        upsert_draft(&tx, session_id, content, now)?;
+        upsert_draft(&tx, session_id, content, next_number, now)?;
+        replace_draft_attachments(&tx, session_id, attachments)?;
         touch_session(&tx, session_id, now)?;
         tx.commit()
             .map_err(|source| db_err("commit save draft", source))?;
         self.mark_history(session_id, false, false);
-        Ok(Draft::new(session_id, content, now))
+        Ok(Draft {
+            session_id: session_id.to_string(),
+            content: content.to_string(),
+            updated_at: now,
+            attachments: attachments.to_vec(),
+            next_number,
+        })
     }
 
     pub fn get_draft(&self, session_id: &str) -> Result<Option<Draft>, StoreError> {
         let conn = self.lock_conn();
         let raw = conn
             .query_row(
-                "SELECT session_id, content, updated_at FROM drafts WHERE session_id = ?1",
+                "SELECT session_id, content, updated_at, next_number
+                 FROM drafts WHERE session_id = ?1",
                 [session_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
                     ))
                 },
             )
             .optional()
             .map_err(|source| db_err("read draft", source))?;
-        raw.map(|(session_id, content, updated_at)| {
-            Ok(Draft {
-                session_id,
-                content,
-                updated_at: parse_ts(&updated_at, "drafts", "updated_at")?,
-            })
-        })
-        .transpose()
+        let Some((session_id, content, updated_at, next_number)) = raw else {
+            return Ok(None);
+        };
+        let next_number = u32::try_from(next_number).map_err(|_| StoreError::CorruptRow {
+            table: "drafts",
+            detail: format!("invalid next_number {next_number}"),
+        })?;
+        let attachments = load_draft_attachments(&conn, &session_id)?;
+        Ok(Some(Draft {
+            session_id,
+            content,
+            updated_at: parse_ts(&updated_at, "drafts", "updated_at")?,
+            attachments,
+            next_number,
+        }))
     }
 
     pub fn delete_draft(&self, session_id: &str) -> Result<bool, StoreError> {
@@ -469,7 +497,10 @@ impl Store {
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
-                "SELECT session_id, content FROM drafts WHERE session_id IN ({placeholders})"
+                "SELECT d.session_id, d.content,
+                        EXISTS(SELECT 1 FROM draft_attachments da
+                               WHERE da.session_id = d.session_id)
+                 FROM drafts d WHERE d.session_id IN ({placeholders})"
             );
             let mut stmt = conn
                 .prepare(&sql)
@@ -477,13 +508,19 @@ impl Store {
             let rows = stmt
                 .query_map(
                     rusqlite::params_from_iter(chunk.iter().map(String::as_str)),
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    },
                 )
                 .map_err(|source| db_err("query draft presence", source))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|source| db_err("collect draft presence", source))?;
-            for (session_id, content) in rows {
-                presence.insert(session_id, !content.trim().is_empty());
+            for (session_id, content, has_attachments) in rows {
+                presence.insert(session_id, !content.trim().is_empty() || has_attachments);
             }
         }
         Ok(presence)
@@ -508,7 +545,8 @@ impl Store {
         ensure_session_exists(&tx, to_session_id)?;
         if let Some((from_session_id, content)) = outgoing_draft {
             ensure_session_exists(&tx, from_session_id)?;
-            upsert_draft(&tx, from_session_id, content, now)?;
+            upsert_draft(&tx, from_session_id, content, 0, now)?;
+            replace_draft_attachments(&tx, from_session_id, &[])?;
             touch_session(&tx, from_session_id, now)?;
         }
         set_active_session_in(&tx, Some(to_session_id))?;
@@ -578,6 +616,7 @@ impl Store {
             ],
         )
         .map_err(|source| db_err("insert message", source))?;
+        insert_message_attachments(&tx, &message.id, &message.attachments)?;
         if clear_draft {
             tx.execute(
                 "DELETE FROM drafts WHERE session_id = ?1",
@@ -634,7 +673,14 @@ impl Store {
             .map_err(|source| db_err("query messages", source))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|source| db_err("collect messages", source))?;
-        rows.into_iter().map(parse_message_raw).collect()
+        let attachments = load_message_attachments(&conn, session_id)?;
+        rows.into_iter()
+            .map(|raw| {
+                let mut message = parse_message_raw(raw)?;
+                message.attachments = attachments.get(&message.id).cloned().unwrap_or_default();
+                Ok(message)
+            })
+            .collect()
     }
 
     /// Atomically truncate the session history at `assistant_message_id`.
@@ -690,9 +736,12 @@ impl Store {
                 .map_err(|source| db_err("collect regenerate messages", source))?
         };
 
+        let attachments = load_message_attachments(&tx, session_id)?;
         let mut messages: Vec<(i64, ChatMessage)> = Vec::with_capacity(rows.len());
         for (seq, raw) in rows {
-            messages.push((seq, parse_message_raw(raw)?));
+            let mut message = parse_message_raw(raw)?;
+            message.attachments = attachments.get(&message.id).cloned().unwrap_or_default();
+            messages.push((seq, message));
         }
 
         let (assistant_index, assistant_seq) = messages
@@ -1403,6 +1452,8 @@ impl Store {
             tx.execute_batch(
                 "DELETE FROM tool_calls;
                  DELETE FROM queued_messages;
+                 DELETE FROM draft_attachments;
+                 DELETE FROM message_attachments;
                  DELETE FROM drafts;
                  DELETE FROM runs;
                  DELETE FROM messages;
@@ -1576,17 +1627,177 @@ fn upsert_draft(
     conn: &Connection,
     session_id: &str,
     content: &str,
+    next_number: u32,
     updated_at: DateTime<Utc>,
 ) -> Result<(), StoreError> {
     conn.execute(
-        "INSERT INTO drafts(session_id, content, updated_at) VALUES (?1, ?2, ?3)
+        "INSERT INTO drafts(session_id, content, updated_at, next_number)
+         VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(session_id) DO UPDATE SET
             content = excluded.content,
-            updated_at = excluded.updated_at",
-        params![session_id, content, format_ts(updated_at)],
+            updated_at = excluded.updated_at,
+            next_number = excluded.next_number",
+        params![
+            session_id,
+            content,
+            format_ts(updated_at),
+            i64::from(next_number)
+        ],
     )
     .map_err(|source| db_err("upsert draft", source))?;
     Ok(())
+}
+
+fn replace_draft_attachments(
+    conn: &Connection,
+    session_id: &str,
+    attachments: &[ImageAttachment],
+) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM draft_attachments WHERE session_id = ?1",
+        [session_id],
+    )
+    .map_err(|source| db_err("clear draft attachments", source))?;
+    for (position, attachment) in attachments.iter().enumerate() {
+        let (ref_start, ref_end) = reference_columns(attachment.reference);
+        conn.execute(
+            "INSERT INTO draft_attachments(
+                session_id, attachment_id, position, number, mime_type,
+                width, height, ref_start, ref_end, bytes
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                session_id,
+                &attachment.id,
+                position as i64,
+                i64::from(attachment.number),
+                &attachment.mime_type,
+                i64::from(attachment.width),
+                i64::from(attachment.height),
+                ref_start,
+                ref_end,
+                attachment.bytes.as_slice(),
+            ],
+        )
+        .map_err(|source| db_err("insert draft attachment", source))?;
+    }
+    Ok(())
+}
+
+fn insert_message_attachments(
+    conn: &Connection,
+    message_id: &str,
+    attachments: &[ImageAttachment],
+) -> Result<(), StoreError> {
+    for (position, attachment) in attachments.iter().enumerate() {
+        let (ref_start, ref_end) = reference_columns(attachment.reference);
+        conn.execute(
+            "INSERT INTO message_attachments(
+                message_id, attachment_id, position, number, mime_type,
+                width, height, ref_start, ref_end, bytes
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                message_id,
+                &attachment.id,
+                position as i64,
+                i64::from(attachment.number),
+                &attachment.mime_type,
+                i64::from(attachment.width),
+                i64::from(attachment.height),
+                ref_start,
+                ref_end,
+                attachment.bytes.as_slice(),
+            ],
+        )
+        .map_err(|source| db_err("insert message attachment", source))?;
+    }
+    Ok(())
+}
+
+fn reference_columns(reference: Option<ImageReference>) -> (Option<i64>, Option<i64>) {
+    match reference {
+        Some(reference) => (Some(reference.start as i64), Some(reference.end as i64)),
+        None => (None, None),
+    }
+}
+
+fn read_attachment_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImageAttachment> {
+    read_attachment_row_at(row, 0)
+}
+
+fn load_draft_attachments(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<ImageAttachment>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT attachment_id, number, mime_type, width, height,
+                    ref_start, ref_end, bytes
+             FROM draft_attachments WHERE session_id = ?1 ORDER BY position ASC",
+        )
+        .map_err(|source| db_err("prepare draft attachments", source))?;
+    let rows = stmt
+        .query_map([session_id], read_attachment_row)
+        .map_err(|source| db_err("query draft attachments", source))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| db_err("collect draft attachments", source))?;
+    Ok(rows)
+}
+
+fn load_message_attachments(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<HashMap<String, Vec<ImageAttachment>>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.message_id,
+                    a.attachment_id, a.number, a.mime_type, a.width, a.height,
+                    a.ref_start, a.ref_end, a.bytes
+             FROM message_attachments a
+             JOIN messages m ON m.id = a.message_id
+             WHERE m.session_id = ?1
+             ORDER BY m.seq ASC, a.position ASC",
+        )
+        .map_err(|source| db_err("prepare message attachments", source))?;
+    let rows = stmt
+        .query_map([session_id], |row| {
+            let message_id: String = row.get(0)?;
+            let attachment = read_attachment_row_at(row, 1)?;
+            Ok((message_id, attachment))
+        })
+        .map_err(|source| db_err("query message attachments", source))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| db_err("collect message attachments", source))?;
+    let mut grouped: HashMap<String, Vec<ImageAttachment>> = HashMap::new();
+    for (message_id, attachment) in rows {
+        grouped.entry(message_id).or_default().push(attachment);
+    }
+    Ok(grouped)
+}
+
+fn read_attachment_row_at(
+    row: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<ImageAttachment> {
+    let number: i64 = row.get(offset + 1)?;
+    let width: i64 = row.get(offset + 3)?;
+    let height: i64 = row.get(offset + 4)?;
+    let ref_start: Option<i64> = row.get(offset + 5)?;
+    let ref_end: Option<i64> = row.get(offset + 6)?;
+    Ok(ImageAttachment {
+        id: row.get(offset)?,
+        number: u32::try_from(number).unwrap_or(0),
+        mime_type: row.get(offset + 2)?,
+        width: u32::try_from(width).unwrap_or(0),
+        height: u32::try_from(height).unwrap_or(0),
+        bytes: row.get(offset + 7)?,
+        reference: match (ref_start, ref_end) {
+            (Some(start), Some(end)) => Some(ImageReference {
+                start: usize::try_from(start).unwrap_or(0),
+                end: usize::try_from(end).unwrap_or(0),
+            }),
+            _ => None,
+        },
+    })
 }
 
 fn count_rows(conn: &Connection, table: &'static str) -> Result<u64, StoreError> {
@@ -1798,6 +2009,7 @@ fn parse_message_raw(raw: MessageRaw) -> Result<ChatMessage, StoreError> {
         format_version,
         provider_metadata,
         created_at: parse_ts(&raw.created_at, "messages", "created_at")?,
+        attachments: Vec::new(),
     })
 }
 
@@ -1982,6 +2194,7 @@ mod tests {
             format_version: 1,
             provider_metadata: None,
             created_at,
+            attachments: Vec::new(),
         }
     }
 
@@ -2000,6 +2213,7 @@ mod tests {
             format_version: 1,
             provider_metadata: None,
             created_at,
+            attachments: Vec::new(),
         }
     }
 
@@ -2049,7 +2263,9 @@ mod tests {
             names,
             vec![
                 "app_state",
+                "draft_attachments",
                 "drafts",
+                "message_attachments",
                 "messages",
                 "queued_messages",
                 "runs",
@@ -2189,6 +2405,7 @@ mod tests {
             format_version: 1,
             provider_metadata: None,
             created_at: ts("2026-12-30T10:01:00Z"),
+            attachments: Vec::new(),
         };
         assert_eq!(store.append_message(&assistant).unwrap(), 2);
         assert_eq!(
@@ -2242,6 +2459,7 @@ mod tests {
             format_version: 1,
             provider_metadata: None,
             created_at: ts("2026-12-30T10:02:00Z"),
+            attachments: Vec::new(),
         };
         store.append_message(&notice).unwrap();
         let mut run = RunState::with_id("r1", &session.id, t0);
@@ -2371,6 +2589,7 @@ mod tests {
             format_version: 2,
             provider_metadata: Some(json!({"provider": "test", "finish_reason": "stop"})),
             created_at: ts("2026-12-30T10:00:00.123456789Z"),
+            attachments: Vec::new(),
         };
         store.append_message(&message).unwrap();
         assert_eq!(store.list_messages(&session.id).unwrap(), vec![message]);
@@ -3045,7 +3264,7 @@ mod tests {
             error,
             StoreError::UnsupportedSchemaVersion {
                 found: 99,
-                latest: 1
+                latest: LATEST_SCHEMA_VERSION
             }
         ));
         let conn = rusqlite::Connection::open(&future_path).unwrap();
@@ -3057,5 +3276,164 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sentinel", [], |row| row.get(0))
             .unwrap();
         assert_eq!(sentinel, 0);
+    }
+
+    fn sample_image_attachment(
+        id: &str,
+        number: u32,
+        reference: Option<(usize, usize)>,
+    ) -> ImageAttachment {
+        ImageAttachment {
+            id: id.to_string(),
+            number,
+            mime_type: "image/png".to_string(),
+            width: 64,
+            height: 48,
+            bytes: vec![0x89, b'P', b'N', b'G', number as u8, 0x42],
+            reference: reference.map(|(start, end)| ImageReference { start, end }),
+        }
+    }
+
+    #[test]
+    fn draft_attachments_round_trip_replace_and_presence() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session("images").unwrap();
+        let content = "请对比 #图片1 和 #图片3";
+        let first = content.find("#图片1").unwrap();
+        let third = content.find("#图片3").unwrap();
+        let attachments = vec![
+            sample_image_attachment("a1", 1, Some((first, first + "#图片1".len()))),
+            sample_image_attachment("a3", 3, Some((third, third + "#图片3".len()))),
+        ];
+        store
+            .save_draft_with_attachments(&session.id, content, &attachments, 4)
+            .unwrap();
+        let draft = store.get_draft(&session.id).unwrap().unwrap();
+        assert_eq!(draft.content, content);
+        assert_eq!(draft.attachments, attachments);
+        assert_eq!(draft.next_number, 4);
+
+        let presence = store
+            .draft_presence(std::slice::from_ref(&session.id))
+            .unwrap();
+        assert_eq!(presence.get(&session.id), Some(&true));
+
+        // Only-image draft (content empty, attachment without reference).
+        let only_image = vec![sample_image_attachment("a5", 5, None)];
+        let saved = store
+            .save_draft_with_attachments(&session.id, "", &only_image, 6)
+            .unwrap();
+        assert!(saved.content.is_empty());
+        assert_eq!(saved.next_number, 6);
+        let draft = store.get_draft(&session.id).unwrap().unwrap();
+        assert_eq!(draft.attachments, only_image);
+        assert_eq!(draft.attachments[0].reference, None);
+        let presence = store
+            .draft_presence(std::slice::from_ref(&session.id))
+            .unwrap();
+        assert_eq!(presence.get(&session.id), Some(&true));
+
+        // Replacing with plain text removes stale attachment rows.
+        store.save_draft(&session.id, "纯文本").unwrap();
+        let draft = store.get_draft(&session.id).unwrap().unwrap();
+        assert!(draft.attachments.is_empty());
+        let conn = store.lock_conn();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM draft_attachments", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn message_attachments_round_trip_regenerate_truncate_and_clear() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session("msg-images").unwrap();
+        let content = "#图片1 #图片3";
+        let first = content.find("#图片1").unwrap();
+        let third = content.find("#图片3").unwrap();
+        let attachments = vec![
+            sample_image_attachment("m1", 1, Some((first, first + "#图片1".len()))),
+            sample_image_attachment("m3", 3, Some((third, third + "#图片3".len()))),
+        ];
+        let mut user = user_message(&session.id, "u1", content, ts("2026-12-30T10:00:00Z"));
+        user.attachments = attachments.clone();
+        store.commit_message(&user).unwrap();
+        let assistant = assistant_message(
+            &session.id,
+            "assistant-r1",
+            "answer",
+            ts("2026-12-30T10:01:00Z"),
+        );
+        store.append_message(&assistant).unwrap();
+        let listed = store.list_messages(&session.id).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].attachments, attachments);
+        assert!(listed[1].attachments.is_empty());
+
+        // Old sessions without attachments still list cleanly.
+        let legacy = store.create_session("legacy").unwrap();
+        let legacy_msg = user_message(&legacy.id, "l1", "plain", ts("2026-12-30T10:02:00Z"));
+        store.commit_message(&legacy_msg).unwrap();
+        assert!(
+            store.list_messages(&legacy.id).unwrap()[0]
+                .attachments
+                .is_empty()
+        );
+
+        // Regenerating keeps the target user message's images and returns them.
+        let truncated = store
+            .truncate_for_regenerate(&session.id, "assistant-r1")
+            .unwrap();
+        assert_eq!(truncated.target_user_message.attachments, attachments);
+        let remaining = store.list_messages(&session.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].attachments, attachments);
+
+        store.clear_history().unwrap();
+        let conn = store.lock_conn();
+        let message_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM message_attachments", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let draft_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM draft_attachments", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!((message_rows, draft_rows), (0, 0));
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2_preserving_existing_history() {
+        let dir = TempDir::new();
+        let path = dir.path.join("v1.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(crate::store::migrations::INITIAL_SCHEMA)
+                .unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 1;
+                 INSERT INTO sessions(id, title, created_at, updated_at)
+                 VALUES ('s1', '旧会话', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO messages(id, session_id, seq, role, content, created_at)
+                 VALUES ('m1', 's1', 1, 'user', '旧消息', '2026-01-01T00:00:00Z');
+                 INSERT INTO drafts(session_id, content, updated_at)
+                 VALUES ('s1', '旧草稿', '2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let messages = store.list_messages("s1").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "旧消息");
+        assert!(messages[0].attachments.is_empty());
+        let draft = store.get_draft("s1").unwrap().unwrap();
+        assert_eq!(draft.content, "旧草稿");
+        assert!(draft.attachments.is_empty());
+        assert_eq!(draft.next_number, 0);
     }
 }

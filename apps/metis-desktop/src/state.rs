@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use metis_core::contracts::ImageAttachment;
 use metis_core::{AccessMode, MessageRole, SourceLink};
 
 /// How long after an IME composition commit the same physical key press is
@@ -21,6 +22,8 @@ pub enum EscOutcome {
     ImeConsumed,
     /// Close the local command menu (draft stays in place).
     CloseCommandMenu,
+    /// Close the enlarged image preview overlay.
+    CloseImagePreview,
     /// Close the temporary card (translation or settings).
     CloseTemporaryCard,
     /// Hide the floating window.
@@ -32,17 +35,20 @@ pub enum EscOutcome {
 pub struct EscContext {
     pub ime_composing: bool,
     pub command_menu_open: bool,
+    pub image_preview_open: bool,
     pub temporary_card_open: bool,
     pub ime_commit_guard: bool,
 }
 
 /// Esc consumption order:
-/// IME composition -> command menu -> temporary card -> hide window.
+/// IME composition -> command menu -> image preview -> temporary card -> hide window.
 pub fn resolve_esc(ctx: EscContext) -> EscOutcome {
     if ctx.ime_composing || ctx.ime_commit_guard {
         EscOutcome::ImeConsumed
     } else if ctx.command_menu_open {
         EscOutcome::CloseCommandMenu
+    } else if ctx.image_preview_open {
+        EscOutcome::CloseImagePreview
     } else if ctx.temporary_card_open {
         EscOutcome::CloseTemporaryCard
     } else {
@@ -770,21 +776,23 @@ pub fn truncate_single_line(text: &str, max_chars: usize) -> String {
     short
 }
 
-/// Four visual preview states selectable from the "more" menu.
+/// Visual preview states selectable from the "more" menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemoState {
     Empty,
     Resume,
     LongDraft,
     Running,
+    Images,
 }
 
 impl DemoState {
-    pub const ALL: [DemoState; 4] = [
+    pub const ALL: [DemoState; 5] = [
         DemoState::Empty,
         DemoState::Resume,
         DemoState::LongDraft,
         DemoState::Running,
+        DemoState::Images,
     ];
 
     pub fn label(self) -> &'static str {
@@ -793,6 +801,7 @@ impl DemoState {
             DemoState::Resume => "续聊",
             DemoState::LongDraft => "长草稿",
             DemoState::Running => "运行中",
+            DemoState::Images => "图片附件",
         }
     }
 
@@ -801,7 +810,8 @@ impl DemoState {
             DemoState::Empty => DemoState::Resume,
             DemoState::Resume => DemoState::LongDraft,
             DemoState::LongDraft => DemoState::Running,
-            DemoState::Running => DemoState::Empty,
+            DemoState::Running => DemoState::Images,
+            DemoState::Images => DemoState::Empty,
         }
     }
 
@@ -811,6 +821,7 @@ impl DemoState {
             "resume" | "continuation" | "1" => Some(DemoState::Resume),
             "long-draft" | "longdraft" | "draft" | "2" => Some(DemoState::LongDraft),
             "running" | "streaming" | "3" => Some(DemoState::Running),
+            "images" | "image" | "attachments" | "4" => Some(DemoState::Images),
             _ => None,
         }
     }
@@ -823,6 +834,7 @@ pub struct DisplayMessage {
     pub role: MessageRole,
     pub content: String,
     pub sources: Vec<SourceLink>,
+    pub attachments: Vec<ImageAttachment>,
     pub streaming: bool,
     pub created_at: DateTime<Utc>,
 }
@@ -834,6 +846,7 @@ impl DisplayMessage {
             role: MessageRole::User,
             content: content.into(),
             sources: Vec::new(),
+            attachments: Vec::new(),
             streaming: false,
             created_at: Utc::now(),
         }
@@ -845,6 +858,7 @@ impl DisplayMessage {
             role: MessageRole::Assistant,
             content: content.into(),
             sources: Vec::new(),
+            attachments: Vec::new(),
             streaming: false,
             created_at: Utc::now(),
         }
@@ -856,6 +870,7 @@ impl DisplayMessage {
             role: MessageRole::System,
             content: content.into(),
             sources: Vec::new(),
+            attachments: Vec::new(),
             streaming: false,
             created_at: Utc::now(),
         }
@@ -1285,6 +1300,7 @@ mod tests {
             resolve_esc(EscContext {
                 ime_composing: true,
                 command_menu_open: true,
+                image_preview_open: false,
                 temporary_card_open: true,
                 ime_commit_guard: false,
             }),
@@ -1294,6 +1310,7 @@ mod tests {
             resolve_esc(EscContext {
                 ime_composing: false,
                 command_menu_open: true,
+                image_preview_open: true,
                 temporary_card_open: true,
                 ime_commit_guard: false,
             }),
@@ -1303,10 +1320,19 @@ mod tests {
             resolve_esc(EscContext {
                 ime_composing: false,
                 command_menu_open: false,
+                image_preview_open: false,
                 temporary_card_open: true,
                 ime_commit_guard: false,
             }),
             EscOutcome::CloseTemporaryCard
+        );
+        assert_eq!(
+            resolve_esc(EscContext {
+                image_preview_open: true,
+                temporary_card_open: true,
+                ..Default::default()
+            }),
+            EscOutcome::CloseImagePreview
         );
         assert_eq!(resolve_esc(EscContext::default()), EscOutcome::HideWindow);
         assert_eq!(

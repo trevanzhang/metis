@@ -69,7 +69,14 @@ cargo build --release -p metis-desktop --locked
 - `METIS_SHARED_SKILLS_DIR=<path|none>`：覆盖或禁用 `~/.agents/skills` 公共技能目录。
 - `METIS_THEME=obsidian|ceramic|system`：强制指定 G5 渲染主题。
 
-首次启动后，在右上角「更多 -> 设置」中配置 OpenAI Compatible 模型地址、模型名与 API Key（密钥存于 Windows Credential Manager）即可使用。
+### 首次配置模型
+
+1. 打开右上角「更多 → 模型设置…」，点击「添加服务商」。
+2. 选择 DeepSeek、OpenAI、OpenRouter 或阿里云百炼（北京）预设，或选择「自定义服务商」。核对名称和 OpenAI 兼容接口的 Base URL，再填写 API Key。密钥保存在 Windows Credential Manager。
+3. 点击「添加模型」，输入模型 ID 后按 Enter。也可以点击「拉取列表」，筛选并勾选多个模型，再点击「添加」。如果服务商不支持列举模型，可直接输入 ID。
+4. 点击「保存」。如需验证连接，先在详情页点选测试目标，再点击「测试连接」。测试成功后仍需保存更改。
+
+日常切换模型可用输入框右下角的模型菜单、`/model` 或设置首页的「当前模型」。服务商详情中的「测试目标」只用于连接测试。
 
 ## 文档导航
 

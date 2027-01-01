@@ -13,7 +13,8 @@
 | 3. 桌面端 MVP 与 4 原语工具 | GPUI 窗口、热键/托盘/单实例、Windows Credential Manager、独立翻译卡片、4 内置原语（`read_file`/`write_file`/`edit_file`/`shell`）、`Restricted`/`FullAccess` 双访问模式与审批确认条 | 已完成 |
 | 4. 阅读体验与消息交互 | 完整 GFM Markdown（表格、嵌套/任务列表、代码块、引用、安全链接）、CJK 避头尾折行、原地重做（`Regenerate`）、复制/回顶/来源胶囊/悬浮时间戳 | 已完成 |
 | 5. 记忆与技能 MVP（Memory & Skills） | `SOUL.md` / `MEMORY.md` / `memory/<topic>.md` / `journal/`、宿主防泄密/防误删与撤销历史、标准 `SKILL.md` 多目录发现（含 `~/.agents/skills` 与 `~/.metis/skills`）、Prompt 渐进注入、`/` 技能补全与「记忆与技能」设置页 | 已完成 |
-| 6. G5 品牌与双主题重塑 | Metis G5 银白陶瓷/黑曜石图标全量嵌入、任务栏显示修复、Obsidian & Ceramic 双主题体系、统一 `UiIcon` 矢量图标与分组设置弹窗 | 已完成 |
+| 6. G5 品牌与双主题重塑 | Metis G5 银白陶瓷/黑曜石图标全量嵌入、任务栏显示修复、Obsidian & Ceramic 双主题体系、统一 `UiIcon` 矢量图标与分组设置页 | 已完成 |
+| 7. 模型设置 | 窗口内设置页、当前模型切换、服务商预设与详情、模型添加浮层、草稿保护和独立连接测试 | 已完成 |
 
 ## 下一阶段候选重点（按极简克制原则按需推进）
 

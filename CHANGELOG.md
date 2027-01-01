@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Settings now fills the main window. The Models tab separates the active model picker from provider configuration and connection testing.
+- Provider setup includes four editable presets, custom endpoints, manual model IDs, and a searchable multi-select model list. Unsaved changes prompt on return.
+
+### Fixed
+- Testing or listing models for a new or changed endpoint no longer reuses a saved key from another endpoint.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added

@@ -92,6 +92,8 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 - **Win32 平台层（`platform/windows/*`）**：封装多屏 DPI 位置恢复、全局热键、命名管道单实例、系统托盘、`ShellExecuteW` 本地路径/安全 URL 打开、后台 STA 文件夹选择器，以及窗口 `WS_EX_APPWINDOW & !WS_EX_TOOLWINDOW` 样式与双尺寸图标资源绑定。
 - **输入框工具栏与工作区菜单（`ui/mod.rs` + `state.rs`）**：左侧控件顺序固定为加号、仅图标访问模式盾牌（受限为 `Shield`、完全访问为琥珀色带感叹号的 `ShieldAlert`，均取 `ThemePalette` 对应色板）、文件夹图标与工作区名称；工作区与模型标签按可用宽度预算截断，`ToolbarFocusState` 管理 `Tab`/`Shift + Tab` 与方向键 roving focus；工作区菜单在输入框上方渲染，展示折行完整路径、选择文件夹、恢复默认（默认时禁用）及不可用时的「重新定位原工作区…」（原根不可用且无活动运行才可用，运行中禁用），支持 `↑`/`↓`/`Enter`/`Space`/`Esc`，不可用时切换为警告色；`Esc` 优先级保持输入法组字 -> 命令菜单 -> 输入框弹出菜单 -> 临时卡片 -> 隐藏窗口。
 
+- **模型设置（`ui/mod.rs`、`ui/model_settings.rs`）**：`MetisView` 在设置打开时单独渲染设置页。`Panel` 管理详情、浮层、待添加模型及请求状态。模型编辑字段与 MCP 表单分别同步，后台快照不会重置模型草稿。测试、拉取和保存通过 `RuntimeBridge` 交给 `Backend`。复用密钥须匹配已有服务商及其端点。测试目标变化后丢弃迟到的旧测试结果，关闭添加浮层后丢弃未完成的拉取结果。
+
 ## 5. 架构决策记录（ADR）
 
 - **ADR-01：原生 Rust + `yoagent 0.28.4` 内核**

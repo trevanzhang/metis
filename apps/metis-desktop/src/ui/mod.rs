@@ -106,16 +106,13 @@ use theme::{
 
 const INPUT_PLACEHOLDER: &str = "输入消息，或用 @ 引用工作区文件";
 const MODEL_CHIP_MAX_WIDTH: f32 = 176.0;
-const ACCESS_MENU_WIDTH: f32 = 240.0;
+const ACCESS_MENU_WIDTH: f32 = 232.0;
 const WORKSPACE_MENU_WIDTH: f32 = 300.0;
 const MODEL_MENU_WIDTH: f32 = 276.0;
 const REMOTE_MODELS_VISIBLE_LIMIT: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemporaryCard {
-    Translate,
-    Tasks,
-    Resume,
     Settings,
 }
 
@@ -316,8 +313,6 @@ pub struct ViewDeps {
     pub bench_mode: bool,
 }
 
-type MoreMenuAction = Box<dyn Fn(&mut MetisView, &mut Window, &mut Context<MetisView>)>;
-
 struct TopBarIconSpec {
     id: &'static str,
     icon: icons::UiIcon,
@@ -325,6 +320,59 @@ struct TopBarIconSpec {
     tooltip_text: &'static str,
     active: bool,
     rest_color: Hsla,
+    hover_color: Hsla,
+}
+
+const TITLEBAR_SETTINGS_TAB: SettingsTab = SettingsTab::General;
+
+fn top_bar_button_ids(settings: bool) -> &'static [&'static str] {
+    if settings {
+        &["top-pin", "top-theme", "top-close"]
+    } else {
+        &[
+            "top-new",
+            "top-pin",
+            "top-theme",
+            "top-settings",
+            "top-close",
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeLayer {
+    ClearHistory,
+    Ime,
+    Settings,
+    WorkspaceMenu,
+    AccessMenu,
+    ModelMenu,
+    ResolveEsc,
+}
+
+fn resolve_escape_layer(
+    confirm_clear_history: bool,
+    ime_active: bool,
+    settings_open: bool,
+    workspace_menu_open: bool,
+    access_menu_open: bool,
+    model_menu_open: bool,
+) -> EscapeLayer {
+    if confirm_clear_history {
+        EscapeLayer::ClearHistory
+    } else if ime_active {
+        EscapeLayer::Ime
+    } else if settings_open {
+        EscapeLayer::Settings
+    } else if workspace_menu_open {
+        EscapeLayer::WorkspaceMenu
+    } else if access_menu_open {
+        EscapeLayer::AccessMenu
+    } else if model_menu_open {
+        EscapeLayer::ModelMenu
+    } else {
+        EscapeLayer::ResolveEsc
+    }
 }
 
 mod files;
@@ -424,7 +472,6 @@ pub struct MetisView {
 
     command_dismissed: bool,
     command_selected: usize,
-    more_menu_open: bool,
     model_menu_open: bool,
     access_mode_toggle: AccessModeToggle,
     workspace_menu_open: bool,
@@ -551,7 +598,6 @@ impl MetisView {
             scroll_handle: ScrollHandle::new(),
             command_dismissed: false,
             command_selected: 0,
-            more_menu_open: false,
             model_menu_open: false,
             access_mode_toggle: AccessModeToggle::new(AccessMode::Restricted),
             workspace_menu_open: false,
@@ -878,7 +924,6 @@ impl MetisView {
                     self.set_pinned(pinned, cx);
                 }
                 TrayAction::OpenHotkeySettings => {
-                    self.more_menu_open = false;
                     self.close_composer_menus();
                     self.open_settings_tab(SettingsTab::General);
                     self.show_window("tray", window, cx);
@@ -935,7 +980,6 @@ impl MetisView {
         self.settings_info = None;
         self.settings_dirty = false;
         self.temporary_card = Some(TemporaryCard::Settings);
-        self.more_menu_open = false;
         self.close_composer_menus();
         self.toolbar_focus.clear();
         self.remote_models_result = None;
@@ -1035,7 +1079,6 @@ impl MetisView {
         if self.workspace_change_pending() {
             return;
         }
-        self.more_menu_open = false;
         self.model_menu_open = false;
         self.access_mode_toggle.close_menu();
         self.workspace_menu_open = true;
@@ -1068,14 +1111,12 @@ impl MetisView {
         self.toolbar_focus.focus(control);
         match control {
             ComposerToolbarControl::Plus => {
-                self.more_menu_open = false;
                 self.model_menu_open = false;
                 self.access_mode_toggle.close_menu();
                 self.workspace_menu_open = false;
                 self.choose_files(window, cx);
             }
             ComposerToolbarControl::AccessMode => {
-                self.more_menu_open = false;
                 self.model_menu_open = false;
                 self.workspace_menu_open = false;
                 self.access_mode_toggle.toggle_menu();
@@ -1240,19 +1281,6 @@ impl MetisView {
                 self.active_field = FieldId::Composer;
                 window.focus(&self.focus_handle);
             }
-        }
-    }
-
-    fn open_translate_card(&mut self) {
-        self.more_menu_open = false;
-        self.close_composer_menus();
-        self.toolbar_focus.clear();
-        self.temporary_card = Some(TemporaryCard::Translate);
-        self.active_field = FieldId::TranslateInput;
-        if let Some(state) = self.fields.get_mut(&FieldId::TranslateInput)
-            && state.content.is_empty()
-        {
-            state.set_content("");
         }
     }
 
@@ -2065,10 +2093,15 @@ impl MetisView {
                         self.composer_before_edit = None;
                         self.translation.reset();
                         self.confirm_clear_history = false;
+                        self.settings_error = None;
+                        self.settings_info = Some("已清除本地历史".to_string());
                         self.set_notice(NoticeLevel::Info, "已清除本地历史", None);
                     }
                     Err(error) => {
                         self.confirm_clear_history = false;
+                        if self.temporary_card == Some(TemporaryCard::Settings) {
+                            self.settings_error = Some(error.clone());
+                        }
                         self.set_notice(NoticeLevel::Error, error, None);
                     }
                 },
@@ -2325,7 +2358,7 @@ impl MetisView {
             | FieldId::McpToken
             | FieldId::McpAllowedTools
             | FieldId::MemoryFactInput => self.temporary_card == Some(TemporaryCard::Settings),
-            FieldId::TranslateInput => self.temporary_card == Some(TemporaryCard::Translate),
+            FieldId::TranslateInput => false,
         }
     }
 
@@ -2830,7 +2863,6 @@ impl MetisView {
         }
         if field == FieldId::Composer {
             self.close_mentions();
-            self.more_menu_open = false;
             self.close_composer_menus();
             self.toolbar_focus.clear();
         }
@@ -3042,7 +3074,6 @@ impl MetisView {
         self.copied_code_key = None;
         self.command_dismissed = false;
         self.command_selected = 0;
-        self.more_menu_open = false;
         self.close_composer_menus();
         self.toolbar_focus.clear();
         self.workspace_pick_pending = None;
@@ -4012,8 +4043,7 @@ impl MetisView {
         shift: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.more_menu_open
-            || self.model_menu_open
+        if self.model_menu_open
             || self.access_mode_toggle.menu_open()
             || self.workspace_menu_open
             || self.temporary_card.is_some()
@@ -4474,12 +4504,6 @@ impl MetisView {
     }
 
     fn close_temporary_card(&mut self) {
-        if self.temporary_card == Some(TemporaryCard::Translate) && self.translation.running {
-            if !self.demo_mode {
-                let _ = self.runtime.cancel_translation();
-            }
-            self.translation.running = false;
-        }
         self.temporary_card = None;
         self.hotkey_capture = false;
         self.hotkey_capture_error = None;
@@ -4555,7 +4579,6 @@ impl MetisView {
             && !ctrl
             && !alt
             && !self.composer_menu_open()
-            && !self.more_menu_open
             && self.temporary_card.is_none()
             && self.mention_key(key, window, cx)
         {
@@ -4574,35 +4597,46 @@ impl MetisView {
             if event.is_held {
                 return;
             }
-            if self.confirm_clear_history {
-                self.confirm_clear_history = false;
-                cx.notify();
-                return;
-            }
-            // IME owns Escape while composing or right after a commit; menus
-            // and the hide shortcut must not steal it.
-            if composing || guard || self.state(self.active_field).is_composing() {
-                return;
-            }
-            if self.temporary_card == Some(TemporaryCard::Settings) {
-                self.settings_back(self.settings_tab != SettingsTab::Model || !self.panel.detail);
-                cx.notify();
-                return;
-            }
-            if self.workspace_menu_open {
-                self.workspace_menu_open = false;
-                cx.notify();
-                return;
-            }
-            if self.access_mode_toggle.menu_open() {
-                self.access_mode_toggle.close_menu();
-                cx.notify();
-                return;
-            }
-            if self.model_menu_open {
-                self.model_menu_open = false;
-                cx.notify();
-                return;
+            let ime_active = composing || guard || self.state(self.active_field).is_composing();
+            match resolve_escape_layer(
+                self.confirm_clear_history,
+                // IME owns Escape while composing or right after a commit; menus
+                // and the hide shortcut must not steal it.
+                ime_active,
+                self.temporary_card == Some(TemporaryCard::Settings),
+                self.workspace_menu_open,
+                self.access_mode_toggle.menu_open(),
+                self.model_menu_open,
+            ) {
+                EscapeLayer::ClearHistory => {
+                    self.confirm_clear_history = false;
+                    cx.notify();
+                    return;
+                }
+                EscapeLayer::Ime => return,
+                EscapeLayer::Settings => {
+                    self.settings_back(
+                        self.settings_tab != SettingsTab::Model || !self.panel.detail,
+                    );
+                    cx.notify();
+                    return;
+                }
+                EscapeLayer::WorkspaceMenu => {
+                    self.workspace_menu_open = false;
+                    cx.notify();
+                    return;
+                }
+                EscapeLayer::AccessMenu => {
+                    self.access_mode_toggle.close_menu();
+                    cx.notify();
+                    return;
+                }
+                EscapeLayer::ModelMenu => {
+                    self.model_menu_open = false;
+                    cx.notify();
+                    return;
+                }
+                EscapeLayer::ResolveEsc => {}
             }
             let outcome = resolve_esc(EscContext {
                 ime_composing: false,
@@ -4922,7 +4956,7 @@ impl MetisView {
                 28.0,
                 spec.icon_size,
                 spec.rest_color,
-                text_primary(),
+                spec.hover_color,
             ))
             .into_any_element()
     }
@@ -4930,7 +4964,7 @@ impl MetisView {
     fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let show_welcome = should_show_welcome(&self.messages, self.is_new_session);
         let title_budget =
-            ((f32::from(window.viewport_size().width) - 208.0) / 13.5).clamp(4.0, 40.0) as usize;
+            ((f32::from(window.viewport_size().width) - 238.0) / 13.5).clamp(4.0, 40.0) as usize;
         let settings = self.temporary_card == Some(TemporaryCard::Settings);
         let title_node: AnyElement = if settings {
             div()
@@ -5006,77 +5040,104 @@ impl MetisView {
             .into_any_element();
 
         let pinned = self.settings.pinned;
-        let new_button = Self::top_bar_icon_button(
-            TopBarIconSpec {
-                id: "top-new",
-                icon: icons::UiIcon::Plus,
-                icon_size: 14.0,
-                tooltip_text: "新建对话",
-                active: false,
-                rest_color: text_muted(),
-            },
-            cx,
-            |this, window, cx| {
-                this.new_session(window, cx);
-            },
-        );
-        let more_button = Self::top_bar_icon_button(
-            TopBarIconSpec {
-                id: "top-more",
-                icon: icons::UiIcon::More,
-                icon_size: 15.0,
-                tooltip_text: "更多操作：新建 / 恢复 / 任务 / 快捷键设置 / 四态演示 / 退出",
-                active: self.more_menu_open,
-                rest_color: if self.more_menu_open {
-                    text_primary()
-                } else {
-                    text_muted()
-                },
-            },
-            cx,
-            |this, _window, cx| {
-                this.close_composer_menus();
-                this.more_menu_open = !this.more_menu_open;
-                cx.notify();
-            },
-        );
-        let pin_button = Self::top_bar_icon_button(
-            TopBarIconSpec {
-                id: "top-pin",
-                icon: if pinned {
-                    icons::UiIcon::PinFilled
-                } else {
-                    icons::UiIcon::Pin
-                },
-                icon_size: 14.0,
-                tooltip_text: if pinned {
-                    "取消固定（当前失去焦点不隐藏）"
-                } else {
-                    "固定窗口（失去焦点不隐藏）"
-                },
-                active: pinned,
-                rest_color: if pinned { text_primary() } else { text_muted() },
-            },
-            cx,
-            |this, _window, cx| {
-                let next = !this.settings.pinned;
-                this.set_pinned(next, cx);
-            },
-        );
-        let hide_button = Self::top_bar_icon_button(
-            TopBarIconSpec {
-                id: "top-hide",
-                icon: icons::UiIcon::Minimize,
-                icon_size: 14.0,
-                tooltip_text: "隐藏窗口（Esc），并恢复之前的焦点窗口",
-                active: false,
-                rest_color: text_muted(),
-            },
-            cx,
-            |this, window, cx| {
-                this.hide_window_internal(true, window, cx);
-            },
-        );
+        let theme_target = appearance::titlebar_theme_target(self.resolved_theme);
+        let (theme_icon, theme_tooltip) = match self.resolved_theme {
+            ResolvedTheme::Ceramic => (icons::UiIcon::Moon, "切换深色主题（黑曜石）"),
+            ResolvedTheme::Obsidian => (icons::UiIcon::Sun, "切换浅色主题（银白陶瓷）"),
+        };
+        let right_buttons: Vec<AnyElement> = top_bar_button_ids(settings)
+            .iter()
+            .map(|id| match *id {
+                "top-new" => Self::top_bar_icon_button(
+                    TopBarIconSpec {
+                        id: "top-new",
+                        icon: icons::UiIcon::Plus,
+                        icon_size: 14.0,
+                        tooltip_text: "新建对话",
+                        active: false,
+                        rest_color: text_muted(),
+                        hover_color: text_primary(),
+                    },
+                    cx,
+                    |this, window, cx| {
+                        this.new_session(window, cx);
+                    },
+                ),
+                "top-pin" => Self::top_bar_icon_button(
+                    TopBarIconSpec {
+                        id: "top-pin",
+                        icon: if pinned {
+                            icons::UiIcon::PinFilled
+                        } else {
+                            icons::UiIcon::Pin
+                        },
+                        icon_size: 14.0,
+                        tooltip_text: if pinned {
+                            "取消固定（当前失去焦点不隐藏）"
+                        } else {
+                            "固定窗口（失去焦点不隐藏）"
+                        },
+                        active: pinned,
+                        rest_color: if pinned { text_primary() } else { text_muted() },
+                        hover_color: text_primary(),
+                    },
+                    cx,
+                    |this, _window, cx| {
+                        let next = !this.settings.pinned;
+                        this.set_pinned(next, cx);
+                    },
+                ),
+                "top-theme" => Self::top_bar_icon_button(
+                    TopBarIconSpec {
+                        id: "top-theme",
+                        icon: theme_icon,
+                        icon_size: 14.0,
+                        tooltip_text: theme_tooltip,
+                        active: false,
+                        rest_color: text_muted(),
+                        hover_color: text_primary(),
+                    },
+                    cx,
+                    move |this, window, cx| {
+                        this.set_theme_preference(theme_target, window, cx);
+                    },
+                ),
+                "top-settings" => Self::top_bar_icon_button(
+                    TopBarIconSpec {
+                        id: "top-settings",
+                        icon: icons::UiIcon::Settings,
+                        icon_size: 14.0,
+                        tooltip_text: "设置",
+                        active: false,
+                        rest_color: text_muted(),
+                        hover_color: text_primary(),
+                    },
+                    cx,
+                    |this, window, cx| {
+                        this.close_composer_menus();
+                        this.open_settings_tab(TITLEBAR_SETTINGS_TAB);
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    },
+                ),
+                "top-close" => Self::top_bar_icon_button(
+                    TopBarIconSpec {
+                        id: "top-close",
+                        icon: icons::UiIcon::Close,
+                        icon_size: 14.0,
+                        tooltip_text: "隐藏窗口到托盘（Esc），后台任务继续运行",
+                        active: false,
+                        rest_color: text_muted(),
+                        hover_color: text_primary(),
+                    },
+                    cx,
+                    |this, window, cx| {
+                        this.hide_window_internal(true, window, cx);
+                    },
+                ),
+                _ => unreachable!("unknown top bar button id {id}"),
+            })
+            .collect();
 
         div()
             .flex_none()
@@ -5128,10 +5189,7 @@ impl MetisView {
                     .items_center()
                     .gap(px(2.0))
                     .pr(px(10.0))
-                    .when(!settings, |el| el.child(new_button))
-                    .child(pin_button)
-                    .when(!settings, |el| el.child(more_button))
-                    .child(hide_button),
+                    .children(right_buttons),
             )
             .into_any_element()
     }
@@ -7237,7 +7295,6 @@ impl MetisView {
                     if this.workspace_change_pending() {
                         return;
                     }
-                    this.more_menu_open = false;
                     this.model_menu_open = false;
                     this.access_mode_toggle.close_menu();
                     this.toolbar_focus.focus(ComposerToolbarControl::Workspace);
@@ -7310,7 +7367,6 @@ impl MetisView {
             .on_click(cx.listener(
                 |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
                     if !this.snapshot.model.selectable.is_empty() {
-                        this.more_menu_open = false;
                         this.close_composer_menus();
                         this.toolbar_focus.clear();
                         this.model_menu_open = true;
@@ -7664,184 +7720,6 @@ impl MetisView {
         )
     }
 
-    fn render_more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let menu_width = 256.0;
-        let item = |id: &str, label: String, hint: Option<&'static str>, action: MoreMenuAction| {
-            let listener = cx.listener(
-                move |this: &mut MetisView,
-                      _event: &ClickEvent,
-                      window: &mut Window,
-                      cx: &mut Context<MetisView>| {
-                    action(this, window, cx);
-                },
-            );
-            let mut row = div()
-                .id(SharedString::from(format!("more-menu-{id}")))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .w_full()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(7.0))
-                .text_size(px(13.0))
-                .font_family(UI_FONT)
-                .text_color(text_primary())
-                .hover(|style| style.bg(surface_hover()))
-                .cursor_pointer()
-                .on_click(listener)
-                .child(label);
-            if let Some(hint) = hint {
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_muted())
-                        .child(hint),
-                );
-            }
-            row.into_any_element()
-        };
-
-        let next_demo = self.demo_state.next();
-        let current_theme = self.settings.theme;
-        let next_theme = appearance::next_theme_preference(current_theme);
-        let mut rows = vec![
-            item(
-                "new",
-                "新建".to_string(),
-                Some("/new"),
-                Box::new(|this, window, cx| {
-                    this.more_menu_open = false;
-                    this.new_session(window, cx);
-                }),
-            ),
-            item(
-                "resume",
-                "恢复".to_string(),
-                Some("/resume"),
-                Box::new(|this, _window, cx| {
-                    this.more_menu_open = false;
-                    this.temporary_card = Some(TemporaryCard::Resume);
-                    cx.notify();
-                }),
-            ),
-            item(
-                "translate",
-                "独立翻译".into(),
-                None,
-                Box::new(|this, _, cx| {
-                    this.more_menu_open = false;
-                    this.open_translate_card();
-                    cx.notify();
-                }),
-            ),
-            item(
-                "tasks",
-                "任务".to_string(),
-                None,
-                Box::new(|this, _window, cx| {
-                    this.more_menu_open = false;
-                    this.temporary_card = Some(TemporaryCard::Tasks);
-                    cx.notify();
-                }),
-            ),
-            item(
-                "appearance",
-                "外观与设置".to_string(),
-                None,
-                Box::new(|this, _window, cx| {
-                    this.open_settings_tab(SettingsTab::General);
-                    cx.notify();
-                }),
-            ),
-            item(
-                "theme-cycle",
-                format!("切换主题（{}）", current_theme.label()),
-                Some("主题"),
-                Box::new(move |this, window, cx| {
-                    this.more_menu_open = false;
-                    this.set_theme_preference(next_theme, window, cx);
-                }),
-            ),
-            item(
-                "settings",
-                "模型设置…".to_string(),
-                None,
-                Box::new(|this, _window, cx| {
-                    this.open_settings_tab(SettingsTab::Model);
-                    cx.notify();
-                }),
-            ),
-            item(
-                "clear-history",
-                "清除本地历史".to_string(),
-                None,
-                Box::new(|this, _window, cx| {
-                    this.more_menu_open = false;
-                    this.confirm_clear_history = true;
-                    cx.notify();
-                }),
-            ),
-        ];
-        if self.demo_mode {
-            rows.push(item(
-                "demo",
-                format!("四态演示（{}）", self.demo_state.label()),
-                Some("Ctrl+Shift+D"),
-                Box::new(move |this, _window, cx| {
-                    this.more_menu_open = false;
-                    this.apply_demo_state(next_demo, cx);
-                }),
-            ));
-        }
-
-        let quit_listener = cx.listener(|this, _event: &ClickEvent, window, cx| {
-            this.more_menu_open = false;
-            this.quit_app(window, cx);
-        });
-
-        div()
-            .id("more-menu")
-            .absolute()
-            .top(px(TOP_BAR_HEIGHT - 4.0))
-            .right(px(8.0))
-            .w(px(menu_width))
-            .rounded(px(12.0))
-            .bg(popup_bg())
-            .border_1()
-            .border_color(popup_border())
-            .p(px(5.0))
-            .occlude()
-            .shadow(shadow_popup())
-            .flex()
-            .flex_col()
-            .gap(px(1.0))
-            .children(rows)
-            .child(div().mx(px(6.0)).my(px(4.0)).h(px(1.0)).bg(divider()))
-            .child(
-                div()
-                    .id("more-menu-quit")
-                    .flex()
-                    .items_center()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(7.0))
-                    .text_size(px(13.0))
-                    .font_family(UI_FONT)
-                    .text_color(danger())
-                    .hover(|style| style.bg(surface_hover()))
-                    .cursor_pointer()
-                    .on_click(quit_listener)
-                    .child("退出"),
-            )
-            .into_any_element()
-    }
-
     fn render_access_menu(&self, composer_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let current = self.access_mode_toggle.mode();
         let item = |mode: AccessMode,
@@ -7871,8 +7749,8 @@ impl MetisView {
                 .items_start()
                 .gap(px(6.0))
                 .w_full()
-                .px(px(8.0))
-                .py(px(7.0))
+                .px(px(7.0))
+                .py(px(5.5))
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(if highlighted {
@@ -7887,11 +7765,11 @@ impl MetisView {
                 .child(
                     div()
                         .flex_none()
-                        .w(px(14.0))
+                        .w(px(13.0))
                         .flex()
                         .items_center()
                         .child(if selected {
-                            icons::render_ui_icon(icons::UiIcon::Check, 12.0, 11.0, accent())
+                            icons::render_ui_icon(icons::UiIcon::Check, 11.0, 10.0, accent())
                         } else {
                             div().into_any_element()
                         }),
@@ -7905,14 +7783,14 @@ impl MetisView {
                         .min_w(px(0.0))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(12.0))
                                 .font_family(UI_FONT)
                                 .text_color(text_primary())
                                 .child(title),
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(10.5))
                                 .font_family(UI_FONT)
                                 .text_color(text_muted())
                                 .child(description),
@@ -8606,232 +8484,6 @@ impl MetisView {
         }
     }
 
-    // ----- Independent translation card -----------------------------------
-
-    fn render_translate_card_body(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let running = self.translation.running;
-        let output = self.translation.output.clone();
-        let error = self.translation.error.clone();
-        let committed = self.translation.committed;
-        let has_output = !output.trim().is_empty();
-        let mut children: Vec<AnyElement> = Vec::new();
-        children.push(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .child(
-                    div()
-                        .text_size(px(15.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_primary())
-                        .child("独立翻译"),
-                )
-                .into_any_element(),
-        );
-        children.push(
-            div()
-                .text_size(px(11.0))
-                .font_family(UI_FONT)
-                .text_color(text_muted())
-                .child("不携带主会话历史、不调用 MCP 工具、不写入本地历史；只有点击“加入当前对话”才会写入当前会话。")
-                .into_any_element(),
-        );
-        children.push(self.settings_field(
-            FieldId::TranslateInput,
-            "待翻译文本",
-            Some("Ctrl+Enter 开始翻译 · Esc 关闭"),
-            window,
-            cx,
-        ));
-
-        let translate_button = if running {
-            Self::action_button(
-                "translate-stop",
-                "停止",
-                true,
-                false,
-                cx,
-                |this, _window, cx| {
-                    if !this.demo_mode {
-                        let _ = this.runtime.cancel_translation();
-                    }
-                    this.translation.running = false;
-                    cx.notify();
-                },
-            )
-        } else {
-            Self::action_button(
-                "translate-start",
-                "翻译",
-                true,
-                true,
-                cx,
-                |this, _window, cx| {
-                    let source = this
-                        .state(FieldId::TranslateInput)
-                        .content
-                        .trim()
-                        .to_string();
-                    if source.is_empty() {
-                        this.translation.error = Some("请输入要翻译的文本".to_string());
-                        cx.notify();
-                        return;
-                    }
-                    let request_id = this.next_request_id();
-                    match this.runtime.start_translation(request_id, source.clone()) {
-                        Ok(()) => {
-                            this.translation = TranslationUi {
-                                id: None,
-                                source,
-                                output: String::new(),
-                                running: true,
-                                error: None,
-                                committed: false,
-                            };
-                        }
-                        Err(error) => {
-                            this.translation.error = Some(error);
-                            this.translation.running = false;
-                        }
-                    }
-                    cx.notify();
-                },
-            )
-        };
-        let copy_button = Self::action_button(
-            "translate-copy",
-            "复制译文",
-            has_output && !running,
-            false,
-            cx,
-            |this, _window, cx| {
-                let output = this.translation.output.clone();
-                cx.write_to_clipboard(ClipboardItem::new_string(output));
-                this.settings_info = Some("译文已复制".to_string());
-                cx.notify();
-            },
-        );
-        let clear_button = Self::action_button(
-            "translate-clear",
-            "清空",
-            true,
-            false,
-            cx,
-            |this, window, cx| {
-                if this.translation.running && !this.demo_mode {
-                    let _ = this.runtime.cancel_translation();
-                }
-                this.translation.reset();
-                this.set_field_text(FieldId::TranslateInput, "");
-                this.after_field_changed(FieldId::TranslateInput, window, cx);
-            },
-        );
-        let commit_enabled = has_output && !running && !committed;
-        let commit_button = Self::action_button(
-            "translate-commit",
-            "加入当前对话",
-            commit_enabled,
-            true,
-            cx,
-            |this, _window, cx| {
-                let source = this.translation.source.clone();
-                let output = this.translation.output.clone();
-                let request_id = this.next_request_id();
-                if let Err(error) = this.runtime.commit_translation(request_id, source, output) {
-                    this.translation.error = Some(error);
-                }
-                cx.notify();
-            },
-        );
-        children.push(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .w_full()
-                .child(translate_button)
-                .child(copy_button)
-                .child(clear_button)
-                .child(div().flex_1())
-                .child(commit_button)
-                .into_any_element(),
-        );
-
-        if running && output.is_empty() {
-            children.push(
-                div()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(surface())
-                    .text_size(px(12.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_secondary())
-                    .child("翻译中…")
-                    .into_any_element(),
-            );
-        } else if has_output || error.is_some() {
-            let mut output_box = div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
-                .bg(surface())
-                .border_1()
-                .border_color(divider());
-            if has_output {
-                output_box = output_box.child(
-                    div()
-                        .w_full()
-                        .text_size(px(13.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_primary())
-                        .child(output),
-                );
-            }
-            if let Some(error) = error {
-                output_box = output_box.child(
-                    div()
-                        .w_full()
-                        .text_size(px(11.0))
-                        .font_family(UI_FONT)
-                        .text_color(danger())
-                        .child(error),
-                );
-            }
-            children.push(output_box.into_any_element());
-        }
-        if committed {
-            children.push(
-                div()
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(accent())
-                    .child("译文已加入当前对话")
-                    .into_any_element(),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w_full()
-            .children(children)
-            .into_any_element()
-    }
-
     // ----- Unified settings card ------------------------------------------
 
     fn render_settings_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -8977,6 +8629,45 @@ impl MetisView {
                 .into_any_element(),
         );
         children.push(self.render_hotkey_settings(cx));
+        children.push(
+            div()
+                .pt(px(4.0))
+                .text_size(px(12.0))
+                .font_family(UI_FONT)
+                .text_color(text_secondary())
+                .child("数据与隐私")
+                .into_any_element(),
+        );
+        let clear_history_button = div()
+            .id("general-clear-history")
+            .flex_none()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(surface())
+            .border_1()
+            .border_color(danger().opacity(0.5))
+            .text_size(px(12.0))
+            .font_family(UI_FONT)
+            .text_color(danger())
+            .hover(|style| style.bg(danger().opacity(0.12)).border_color(danger()))
+            .cursor_pointer()
+            .on_click(cx.listener(
+                |this, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                    this.settings_error = None;
+                    this.settings_info = None;
+                    this.confirm_clear_history = true;
+                    cx.notify();
+                },
+            ))
+            .child("清除历史")
+            .into_any_element();
+        children.push(appearance::preference_group([appearance::preference_row(
+            "清除本地历史",
+            Some("物理删除所有本地会话、消息、排队消息与草稿，不可恢复"),
+            clear_history_button,
+            false,
+        )]));
         div()
             .flex()
             .flex_col()
@@ -9657,421 +9348,6 @@ impl MetisView {
             .into_any_element()
     }
 
-    fn render_resume_card_body(&mut self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let sessions = self.resume_sessions.clone();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        if sessions.is_empty() {
-            rows.push(
-                div()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(surface())
-                    .text_size(px(12.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_muted())
-                    .child("暂无历史会话；发送第一条消息后会自动创建并保存。")
-                    .into_any_element(),
-            );
-        }
-        for session in &sessions {
-            let owned = session.clone();
-            let listener = cx.listener(
-                move |this: &mut MetisView,
-                      _event: &ClickEvent,
-                      window: &mut Window,
-                      cx: &mut Context<MetisView>| {
-                    this.resume_session(&owned, window, cx);
-                    window.focus(&this.focus_handle);
-                    cx.notify();
-                },
-            );
-            rows.push(
-                div()
-                    .id(SharedString::from(format!("resume-{}", session.id)))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .hover(|style| style.bg(surface_hover()))
-                    .cursor_pointer()
-                    .on_click(listener)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .w_full()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(13.0))
-                                    .font_family(UI_FONT)
-                                    .text_color(text_primary())
-                                    .child(session.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(11.0))
-                                    .font_family(UI_FONT)
-                                    .text_color(text_muted())
-                                    .child(format!(
-                                        "{} · {}",
-                                        session.updated_label, session.status
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(px(11.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_secondary())
-                            .child(session.summary.clone()),
-                    )
-                    .into_any_element(),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w_full()
-            .child(
-                div()
-                    .text_size(px(15.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_primary())
-                    .child("恢复会话"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_muted())
-                    .child("来自本地 SQLite 的真实会话；也可在输入框键入 /resume 关键词 搜索。"),
-            )
-            .child(div().flex().flex_col().gap(px(2.0)).w_full().children(rows))
-            .into_any_element()
-    }
-
-    fn render_tasks_card_body(&mut self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let mut children: Vec<AnyElement> = Vec::new();
-        children.push(
-            div()
-                .text_size(px(15.0))
-                .font_family(UI_FONT)
-                .text_color(text_primary())
-                .child("任务")
-                .into_any_element(),
-        );
-        if let Some(current) = self.snapshot.current.as_ref() {
-            if let Some(run) = current.active_run.as_ref() {
-                let stop = Self::action_button(
-                    "tasks-stop",
-                    "停止",
-                    true,
-                    false,
-                    cx,
-                    |this, _window, cx| {
-                        this.stop_active_run(cx);
-                    },
-                );
-                children.push(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(accent_soft())
-                        .border_1()
-                        .border_color(accent_border())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_family(UI_FONT)
-                                        .text_color(accent())
-                                        .child(format!(
-                                            "当前会话运行中 · {}",
-                                            status_label(Some(run.status))
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .font_family(MONO_FONT)
-                                        .text_color(text_muted())
-                                        .truncate()
-                                        .child(run.id.clone()),
-                                ),
-                        )
-                        .child(stop)
-                        .into_any_element(),
-                );
-            }
-            if !current.queue.is_empty() {
-                let mut row = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(surface())
-                    .border_1()
-                    .border_color(divider())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(12.0))
-                            .font_family(UI_FONT)
-                            .text_color(text_secondary())
-                            .child(format!(
-                                "待发送队列：{} 条{}",
-                                current.queue.len(),
-                                if current.queue_paused {
-                                    " · 已暂停"
-                                } else {
-                                    ""
-                                }
-                            )),
-                    );
-                if current.queue_paused {
-                    let resume = Self::action_button(
-                        "tasks-resume-queue",
-                        "继续队列",
-                        true,
-                        false,
-                        cx,
-                        |this, _window, cx| {
-                            let session_id = this.session_id.clone();
-                            if let Err(error) = this.runtime.resume_queue(session_id) {
-                                this.set_notice(NoticeLevel::Error, error, None);
-                            }
-                            cx.notify();
-                        },
-                    );
-                    row = row.child(resume);
-                }
-                children.push(row.into_any_element());
-            }
-        }
-        let relevant: Vec<_> = self
-            .snapshot
-            .sessions
-            .iter()
-            .filter(|summary| {
-                summary.queue_len > 0
-                    || matches!(
-                        summary.status,
-                        Some(
-                            RunStatus::Running | RunStatus::WaitingApproval | RunStatus::Unverified
-                        )
-                    )
-            })
-            .collect();
-        if relevant.is_empty() {
-            children.push(
-                div()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(surface())
-                    .text_size(px(12.0))
-                    .font_family(UI_FONT)
-                    .text_color(text_secondary())
-                    .child("当前没有运行中的任务。")
-                    .into_any_element(),
-            );
-        } else {
-            let mut rows: Vec<AnyElement> = Vec::new();
-            for summary in relevant {
-                let resume = summary_to_resume(summary);
-                let owned = resume.clone();
-                let listener = cx.listener(
-                    move |this: &mut MetisView,
-                          _event: &ClickEvent,
-                          window: &mut Window,
-                          cx: &mut Context<MetisView>| {
-                        this.resume_session(&owned, window, cx);
-                        window.focus(&this.focus_handle);
-                        cx.notify();
-                    },
-                );
-                rows.push(
-                    div()
-                        .id(SharedString::from(format!("task-{}", summary.id)))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .hover(|style| style.bg(surface_hover()))
-                        .cursor_pointer()
-                        .on_click(listener)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .truncate()
-                                        .text_size(px(12.0))
-                                        .font_family(UI_FONT)
-                                        .text_color(text_primary())
-                                        .child(summary.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .font_family(UI_FONT)
-                                        .text_color(text_muted())
-                                        .child(format!(
-                                            "{} · {} · 队列 {}",
-                                            resume.updated_label, resume.status, summary.queue_len
-                                        )),
-                                ),
-                        )
-                        .into_any_element(),
-                );
-            }
-            children.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .w_full()
-                    .children(rows)
-                    .into_any_element(),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w_full()
-            .children(children)
-            .into_any_element()
-    }
-
-    fn render_temporary_card(
-        &mut self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let card = self.temporary_card?;
-        let body: AnyElement = match card {
-            TemporaryCard::Translate => self.render_translate_card_body(window, cx),
-            TemporaryCard::Settings => return None,
-            TemporaryCard::Resume => self.render_resume_card_body(window, cx),
-            TemporaryCard::Tasks => self.render_tasks_card_body(window, cx),
-        };
-        let close_listener = cx.listener(
-            |this, _event: &ClickEvent, window: &mut Window, cx: &mut Context<MetisView>| {
-                this.close_temporary_card();
-                window.focus(&this.focus_handle);
-                cx.notify();
-            },
-        );
-        let card_width = (f32::from(window.viewport_size().width) - 48.0).clamp(280.0, 420.0);
-        let mut card_box = div()
-            .id("temporary-card-box")
-            .w(px(card_width))
-            .max_h(px(
-                (f32::from(window.viewport_size().height) - 96.0).max(240.0)
-            ))
-            .overflow_hidden()
-            .rounded(px(14.0))
-            .bg(popup_bg())
-            .border_1()
-            .border_color(popup_border())
-            .p(px(16.0))
-            .shadow(shadow_popup())
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                |_event: &MouseDownEvent, _window: &mut Window, _cx: &mut App| {},
-            )
-            .child(div().flex().flex_col().gap(px(8.0)).child(body));
-
-        if card != TemporaryCard::Settings {
-            card_box = card_box.child(
-                div().flex().flex_row().justify_end().child(
-                    div()
-                        .id("temporary-card-close")
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .bg(surface_subtle())
-                        .border_1()
-                        .border_color(border())
-                        .text_size(px(12.0))
-                        .font_family(UI_FONT)
-                        .text_color(text_primary())
-                        .hover(|style| style.bg(surface_hover()))
-                        .cursor_pointer()
-                        .tooltip(tooltip("关闭（Esc）"))
-                        .on_click(close_listener)
-                        .child("关闭"),
-                ),
-            );
-        }
-
-        Some(
-            div()
-                .id("temporary-card")
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .right(px(0.0))
-                .bottom(px(0.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(backdrop_scrim())
-                .child(card_box)
-                .into_any_element(),
-        )
-    }
-
     fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let notice = self.notice.clone()?;
         let (bg_color, border_color, text_color) = match notice.level {
@@ -10154,7 +9430,6 @@ impl MetisView {
                             }
                         }
                         NoticeAction::ChooseWorkspace => {
-                            this.more_menu_open = false;
                             this.open_workspace_menu();
                             window.focus(&this.focus_handle);
                         }
@@ -10532,139 +9807,147 @@ impl MetisView {
         Some((field, self.state_mut(field)))
     }
 
+    fn render_clear_history_overlays(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut overlays: Vec<AnyElement> = Vec::new();
+        if !self.confirm_clear_history {
+            return overlays;
+        }
+        let cancel_listener = cx.listener(
+            |this, _event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<MetisView>| {
+                this.confirm_clear_history = false;
+                cx.notify();
+            },
+        );
+        overlays.push(
+            div()
+                .id("confirm-clear-backdrop")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .bg(backdrop_scrim())
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cancel_listener)
+                .into_any_element(),
+        );
+        let cancel_button = Self::action_button(
+            "clear-history-cancel",
+            "取消",
+            true,
+            false,
+            cx,
+            |this, _window, cx| {
+                this.confirm_clear_history = false;
+                cx.notify();
+            },
+        );
+        let confirm_button = Self::action_button(
+            "clear-history-confirm",
+            "确认清除",
+            true,
+            true,
+            cx,
+            |this, _window, cx| {
+                if this.demo_mode {
+                    this.messages.clear();
+                    this.history_start = 0;
+                    this.markdown_cache.clear();
+                    this.message_actions.clear();
+                    this.message_layout.borrow_mut().clear();
+                    this.queue = QueueModel::new();
+                    this.session_title = None;
+                    this.is_new_session = true;
+                    this.confirm_clear_history = false;
+                    this.settings_error = None;
+                    this.settings_info = Some("已清除本地历史".to_string());
+                    this.set_notice(NoticeLevel::Info, "已清除本地历史", None);
+                } else {
+                    this.confirm_clear_history = false;
+                    this.settings_error = None;
+                    if let Err(error) = this.runtime.clear_history() {
+                        if this.temporary_card == Some(TemporaryCard::Settings) {
+                            this.settings_error = Some(error.clone());
+                        }
+                        this.set_notice(NoticeLevel::Error, error, None);
+                    }
+                }
+                cx.notify();
+            },
+        );
+        overlays.push(
+            div()
+                .id("confirm-clear-dialog")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(360.0))
+                        .rounded(px(14.0))
+                        .bg(popup_bg())
+                        .border_1()
+                        .border_color(popup_border())
+                        .shadow(shadow_popup())
+                        .p(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            |_event: &MouseDownEvent, _window: &mut Window, _cx: &mut App| {},
+                        )
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_family(UI_FONT)
+                                .text_color(text_primary())
+                                .child("清除本地历史"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_family(UI_FONT)
+                                .text_color(text_secondary())
+                                .child("将物理删除所有本地会话、消息、排队消息、工具记录与草稿（secure_delete + VACUUM），操作不可恢复。"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(cancel_button)
+                                .child(confirm_button),
+                        ),
+                )
+                .into_any_element(),
+        );
+        overlays
+    }
+
     fn render_overlays(
         &mut self,
         window: &Window,
         composer_height: f32,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut overlays: Vec<AnyElement> = Vec::new();
         if self.confirm_clear_history {
-            let cancel_listener = cx.listener(
-                |this,
-                 _event: &MouseDownEvent,
-                 _window: &mut Window,
-                 cx: &mut Context<MetisView>| {
-                    this.confirm_clear_history = false;
-                    cx.notify();
-                },
-            );
-            overlays.push(
-                div()
-                    .id("confirm-clear-backdrop")
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .bottom(px(0.0))
-                    .bg(backdrop_scrim())
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, cancel_listener)
-                    .into_any_element(),
-            );
-            let cancel_button = Self::action_button(
-                "clear-history-cancel",
-                "取消",
-                true,
-                false,
-                cx,
-                |this, _window, cx| {
-                    this.confirm_clear_history = false;
-                    cx.notify();
-                },
-            );
-            let confirm_button = Self::action_button(
-                "clear-history-confirm",
-                "确认清除",
-                true,
-                true,
-                cx,
-                |this, _window, cx| {
-                    if this.demo_mode {
-                        this.messages.clear();
-                        this.history_start = 0;
-                        this.markdown_cache.clear();
-                        this.message_actions.clear();
-                        this.message_layout.borrow_mut().clear();
-                        this.queue = QueueModel::new();
-                        this.session_title = None;
-                        this.is_new_session = true;
-                        this.confirm_clear_history = false;
-                        this.set_notice(NoticeLevel::Info, "已清除本地历史", None);
-                    } else {
-                        this.confirm_clear_history = false;
-                        if let Err(error) = this.runtime.clear_history() {
-                            this.set_notice(NoticeLevel::Error, error, None);
-                        }
-                    }
-                    cx.notify();
-                },
-            );
-            overlays.push(
-                div()
-                    .id("confirm-clear-dialog")
-                    .absolute()
-                    .top(px(0.0))
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .bottom(px(0.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w(px(360.0))
-                            .rounded(px(14.0))
-                            .bg(popup_bg())
-                            .border_1()
-                            .border_color(popup_border())
-                            .shadow(shadow_popup())
-                            .p(px(16.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .occlude()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                |_event: &MouseDownEvent, _window: &mut Window, _cx: &mut App| {},
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .font_family(UI_FONT)
-                                    .text_color(text_primary())
-                                    .child("清除本地历史"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_family(UI_FONT)
-                                    .text_color(text_secondary())
-                                    .child("将物理删除所有本地会话、消息、排队消息、工具记录与草稿（secure_delete + VACUUM），操作不可恢复。"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_end()
-                                    .gap(px(8.0))
-                                    .child(cancel_button)
-                                    .child(confirm_button),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-            return overlays;
+            return self.render_clear_history_overlays(cx);
         }
+        let mut overlays: Vec<AnyElement> = Vec::new();
         if let Some(mut image_overlays) = self.render_image_preview_overlays(window, cx) {
             overlays.append(&mut image_overlays);
             return overlays;
         }
-        let any_overlay = self.more_menu_open
-            || self.model_menu_open
-            || self.access_mode_toggle.menu_open()
-            || self.workspace_menu_open
-            || self.temporary_card.is_some();
+        let any_overlay =
+            self.model_menu_open || self.access_mode_toggle.menu_open() || self.workspace_menu_open;
         if any_overlay {
             let backdrop = div()
                 .id("overlay-backdrop")
@@ -10677,9 +9960,7 @@ impl MetisView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
-                        this.more_menu_open = false;
                         this.close_composer_menus();
-                        this.close_temporary_card();
                         cx.notify();
                     }),
                 )
@@ -10701,12 +9982,6 @@ impl MetisView {
         }
         if self.model_menu_open {
             overlays.push(self.render_model_menu(composer_height, cx));
-        }
-        if self.more_menu_open {
-            overlays.push(self.render_more_menu(cx));
-        }
-        if let Some(card) = self.render_temporary_card(window, cx) {
-            overlays.push(card);
         }
         overlays
     }
@@ -10984,7 +10259,8 @@ impl Render for MetisView {
                 .on_key_down(cx.listener(Self::on_key_down))
                 .child(self.render_top_bar(window, cx))
                 .child(self.render_settings_card_body(window, cx))
-                .children(self.model_overlay(window, cx));
+                .children(self.model_overlay(window, cx))
+                .children(self.render_clear_history_overlays(cx));
         }
         let input_height = self
             .input_layout
@@ -11440,6 +10716,74 @@ mod tests {
             FieldId::MemoryFactInput
         );
         assert_eq!(SettingsTab::Mcp.active_field(), FieldId::McpEndpoint);
+    }
+
+    #[test]
+    fn titlebar_buttons_and_settings_entry_follow_chrome_contract() {
+        assert_eq!(
+            top_bar_button_ids(false),
+            [
+                "top-new",
+                "top-pin",
+                "top-theme",
+                "top-settings",
+                "top-close"
+            ]
+        );
+        assert_eq!(
+            top_bar_button_ids(true),
+            ["top-pin", "top-theme", "top-close"]
+        );
+        for ids in [top_bar_button_ids(false), top_bar_button_ids(true)] {
+            assert!(!ids.contains(&"top-hide"));
+        }
+        assert_eq!(TITLEBAR_SETTINGS_TAB, SettingsTab::General);
+        assert_eq!(TITLEBAR_SETTINGS_TAB.active_field(), FieldId::Composer);
+    }
+
+    #[test]
+    fn titlebar_theme_toggle_targets_opposite_rendered_theme() {
+        assert_eq!(
+            appearance::titlebar_theme_target(ResolvedTheme::Ceramic),
+            ThemePreference::Obsidian
+        );
+        assert_eq!(
+            appearance::titlebar_theme_target(ResolvedTheme::Obsidian),
+            ThemePreference::Ceramic
+        );
+    }
+
+    #[test]
+    fn escape_closes_clear_history_confirmation_before_settings_page() {
+        assert_eq!(
+            resolve_escape_layer(true, false, true, false, false, false),
+            EscapeLayer::ClearHistory
+        );
+        assert_eq!(
+            resolve_escape_layer(false, false, true, false, false, false),
+            EscapeLayer::Settings
+        );
+        // Clear confirmation is dismissed first even while IME composition is
+        // active in the underlying field; once closed, IME keeps its priority.
+        assert_eq!(
+            resolve_escape_layer(true, true, true, false, false, false),
+            EscapeLayer::ClearHistory
+        );
+        assert_eq!(
+            resolve_escape_layer(false, true, true, false, false, false),
+            EscapeLayer::Ime
+        );
+        assert_eq!(
+            resolve_escape_layer(false, false, false, false, false, false),
+            EscapeLayer::ResolveEsc
+        );
+        assert_eq!(
+            resolve_esc(EscContext {
+                temporary_card_open: true,
+                ..EscContext::default()
+            }),
+            EscOutcome::CloseTemporaryCard
+        );
     }
 
     fn resume_session(id: &str, title: &str) -> ResumeSession {

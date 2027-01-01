@@ -169,8 +169,8 @@ fn main() {
             prepare_hidden_window(raw_hwnd);
             view.install(window, cx);
             window.on_window_should_close(cx, move |_window, cx| {
-                // The title-bar close button / Alt+F4 only hides; real quit
-                // happens from the tray menu or the "more" menu.
+                // Native window close / Alt+F4 only hides to the tray; real quit
+                // happens exclusively via the system tray menu.
                 let _ = handle_for_close.update(cx, |view, window, cx| {
                     view.hide_with_restore(window, cx);
                 });

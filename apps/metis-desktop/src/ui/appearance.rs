@@ -11,6 +11,7 @@ use gpui::{AnyElement, ClickEvent, Context, SharedString, Window, div, px, rgb};
 use crate::settings::ThemePreference;
 
 use super::theme;
+use super::theme::ResolvedTheme;
 
 /// Canonical swatch colours used by the theme selector previews.
 pub const CERAMIC_CANVAS: u32 = 0xF3F4F6;
@@ -62,12 +63,12 @@ pub fn theme_options() -> [ThemeOptionMeta; 3] {
     ]
 }
 
-/// Cycle order used by the quick theme switcher.
-pub fn next_theme_preference(current: ThemePreference) -> ThemePreference {
-    match current {
-        ThemePreference::System => ThemePreference::Obsidian,
-        ThemePreference::Obsidian => ThemePreference::Ceramic,
-        ThemePreference::Ceramic => ThemePreference::System,
+/// Explicit target preference for the titlebar quick theme toggle: switches to
+/// the opposite of the currently rendered theme (including when following OS).
+pub fn titlebar_theme_target(resolved: ResolvedTheme) -> ThemePreference {
+    match resolved {
+        ResolvedTheme::Obsidian => ThemePreference::Ceramic,
+        ResolvedTheme::Ceramic => ThemePreference::Obsidian,
     }
 }
 
@@ -281,16 +282,28 @@ mod tests {
     }
 
     #[test]
-    fn theme_preference_cycles_through_all_modes() {
-        let mut current = ThemePreference::System;
-        for expected in [
-            ThemePreference::System,
-            ThemePreference::Obsidian,
-            ThemePreference::Ceramic,
-        ] {
-            assert_eq!(current, expected);
-            current = next_theme_preference(current);
-        }
-        assert_eq!(current, ThemePreference::System);
+    fn titlebar_theme_target_inverts_rendered_theme_including_system() {
+        use gpui::WindowAppearance;
+
+        assert_eq!(
+            titlebar_theme_target(ResolvedTheme::Ceramic),
+            ThemePreference::Obsidian
+        );
+        assert_eq!(
+            titlebar_theme_target(ResolvedTheme::Obsidian),
+            ThemePreference::Ceramic
+        );
+
+        let system_light =
+            theme::resolve_theme(ThemePreference::System, WindowAppearance::Light, None);
+        let system_dark =
+            theme::resolve_theme(ThemePreference::System, WindowAppearance::Dark, None);
+        assert_eq!(system_light, ResolvedTheme::Ceramic);
+        assert_eq!(system_dark, ResolvedTheme::Obsidian);
+        assert_eq!(
+            titlebar_theme_target(system_light),
+            ThemePreference::Obsidian
+        );
+        assert_eq!(titlebar_theme_target(system_dark), ThemePreference::Ceramic);
     }
 }

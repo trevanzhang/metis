@@ -32,6 +32,9 @@ pub enum UiIcon {
     StopSquare,
     Eye,
     EyeOff,
+    Sun,
+    Moon,
+    Settings,
 }
 
 /// Build a scaled vector path centered within `bounds` using a 16×16 logical viewbox.
@@ -230,6 +233,59 @@ pub fn build_ui_icon_path(
             b.move_to(at(12.0, 4.0));
             b.line_to(at(4.0, 12.0));
         }
+        UiIcon::Sun => {
+            push_circle(&mut b, &at, 8.0, 8.0, 2.8);
+            for angle_deg in [0.0_f32, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
+                let (sin, cos) = angle_deg.to_radians().sin_cos();
+                b.move_to(at(8.0 + 4.7 * cos, 8.0 + 4.7 * sin));
+                b.line_to(at(8.0 + 6.5 * cos, 8.0 + 6.5 * sin));
+            }
+        }
+        UiIcon::Moon => {
+            // Crescent silhouette: outer arc through the left side, then a
+            // tighter inner arc back to the top cusp. Shifted slightly right so
+            // the visual mass sits on the 16×16 centre.
+            let r_outer = 5.6 * scale;
+            let r_inner = 4.86 * scale;
+            b.move_to(at(12.9, 3.15));
+            b.arc_to(
+                point(px(r_outer), px(r_outer)),
+                px(0.0),
+                true,
+                false,
+                at(12.9, 12.85),
+            );
+            b.arc_to(
+                point(px(r_inner), px(r_inner)),
+                px(0.0),
+                false,
+                true,
+                at(12.9, 3.15),
+            );
+            b.close();
+        }
+        UiIcon::Settings => {
+            // Eight-tooth gear outline with a centred bore, drawn on the same
+            // 1.5px stroke so it stays legible at 14px.
+            let polar = |deg: f32, radius: f32| {
+                let (sin, cos) = deg.to_radians().sin_cos();
+                at(8.0 + radius * cos, 8.0 + radius * sin)
+            };
+            for tooth in 0..8_u32 {
+                let base = -90.0 + tooth as f32 * 45.0;
+                let valley_start = polar(base - 16.0, 4.85);
+                if tooth == 0 {
+                    b.move_to(valley_start);
+                } else {
+                    b.line_to(valley_start);
+                }
+                b.line_to(polar(base - 10.0, 6.45));
+                b.line_to(polar(base + 10.0, 6.45));
+                b.line_to(polar(base + 16.0, 4.85));
+            }
+            b.close();
+            push_circle(&mut b, &at, 8.0, 8.0, 2.25);
+        }
         UiIcon::More | UiIcon::PinFilled | UiIcon::StopSquare => {}
     }
 
@@ -356,7 +412,7 @@ mod tests {
     use super::*;
     use gpui::{Bounds, point, px, size};
 
-    const ALL_ICONS: [UiIcon; 23] = [
+    const ALL_ICONS: [UiIcon; 26] = [
         UiIcon::Plus,
         UiIcon::Pin,
         UiIcon::PinFilled,
@@ -380,6 +436,9 @@ mod tests {
         UiIcon::StopSquare,
         UiIcon::Eye,
         UiIcon::EyeOff,
+        UiIcon::Sun,
+        UiIcon::Moon,
+        UiIcon::Settings,
     ];
 
     #[test]
@@ -413,6 +472,19 @@ mod tests {
                 let path = build_ui_icon_path(kind, bounds, icon_size);
                 assert!(
                     path.is_some(),
+                    "icon {kind:?} failed to build at {icon_size}px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn titlebar_theme_and_settings_icons_build_at_compact_sizes() {
+        for icon_size in [12.0_f32, 13.5, 14.0, 16.0] {
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(28.0), px(28.0)));
+            for kind in [UiIcon::Sun, UiIcon::Moon, UiIcon::Settings] {
+                assert!(
+                    build_ui_icon_path(kind, bounds, icon_size).is_some(),
                     "icon {kind:?} failed to build at {icon_size}px"
                 );
             }

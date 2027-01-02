@@ -50,7 +50,7 @@ pub(super) fn heading(label: impl Into<String>) -> Div {
     div()
         .flex_1()
         .font(ui_font_semibold())
-        .text_size(px(15.))
+        .text_size(px(14.))
         .child(label.into())
 }
 

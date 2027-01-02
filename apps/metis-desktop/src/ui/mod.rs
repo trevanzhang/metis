@@ -5761,6 +5761,7 @@ impl MetisView {
                 el.child(
                     div()
                         .id("settings-close")
+                        .text_size(px(14.))
                         .ml(px(10.))
                         .flex()
                         .items_center()

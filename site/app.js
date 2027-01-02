@@ -41,12 +41,12 @@
       key: 'welcome',
       zh: {
         title: '静候一念',
-        desc: '不到 10 MB 单文件启动即达，静默常驻系统托盘，热键随唤随走。没有角色选择器，打开就能直接开始。',
+        desc: '不到 10 MB 单文件启动即达，极简界面一看就会。没有多如牛毛的配置与角色选择器，常驻托盘、热键随唤随走。',
         alt: 'Metis 欢迎页界面截图，展示圆形狐狸徽章、狐狸暗纹、以简驭繁随心而动标语与胶囊输入框'
       },
       en: {
         title: 'Waiting for a thought',
-        desc: 'Under 10 MB as a single executable, resting quietly in the system tray until summoned. No persona pickers — open and start right away.',
+        desc: 'Under 10 MB as a single executable with an interface clear at a glance. No clutter of settings or persona pickers — quiet in the tray until summoned.',
         alt: 'Metis welcome screen screenshot showing the circular fox medallion, fox watermark, bilingual motto, and capsule composer'
       }
     },
@@ -67,12 +67,12 @@
       key: 'models',
       zh: {
         title: '开箱配好模型',
-        desc: '除添加模型外无需特别配置。内置 DeepSeek、OpenAI、OpenRouter 与阿里云百炼预设，也支持任意 OpenAI 兼容端点。',
+        desc: '除添加模型外无需折腾任何复杂配置。内置 DeepSeek、OpenAI、OpenRouter 与阿里云百炼预设，也支持任意 OpenAI 兼容端点。',
         alt: 'Metis 设置页模型标签截图，展示当前模型与 DeepSeek、OpenAI、OpenRouter 服务商列表'
       },
       en: {
         title: 'Add a model, ready to go',
-        desc: 'No extra setup beyond adding a model. Built-in presets for DeepSeek, OpenAI, OpenRouter, and Alibaba Bailian, plus any custom OpenAI-compatible endpoint.',
+        desc: 'No maze of settings — just pick a model and go. Built-in presets for DeepSeek, OpenAI, OpenRouter, and Alibaba Bailian, plus any custom OpenAI-compatible endpoint.',
         alt: 'Metis Models settings screenshot showing the active model and the DeepSeek, OpenAI, and OpenRouter provider list'
       }
     },
@@ -120,7 +120,7 @@
       'hero.ctaPrimary': '从源码构建',
       'hero.ctaSecondary': '查看界面',
       'showcase.title': '优雅克制，随用随走',
-      'showcase.sub': '没有推销弹窗，也没有繁复脚手架。点击窗口放大细看，切换右上角主题即可对照银白陶瓷与黑曜石双外观。',
+      'showcase.sub': '没有多如牛毛的配置项，也没有让人发怵的界面迷宫——极简布局一看就会，开箱就用。点击窗口放大细看，切换右上角主题即可对照双外观。',
       'stage.railLabel': '界面场景',
       'stage.frameAria': '放大查看当前场景截图',
       'stage.zoomHint': '点击窗口放大',
@@ -128,8 +128,8 @@
       'capabilities.title': '为什么顺手',
       'cap.1.title': '不到 10 MB 单文件，小身材大能量',
       'cap.1.body': '无安装包、无 Electron 与脚本运行时，单个原生可执行文件双击即跑；以 4 个核心原语配合模型，释放堪比 Claude Code 与 Codex 的本地执行与协作能力。',
-      'cap.2.title': '开箱即用，小白也能自然上手',
-      'cap.2.body': '除添加一个模型外无需特别配置。填完模型一切自然顺畅，同时原生承接 <code>/</code> 命令、<code>@</code> 文件引用与剪贴板图片（<code>#图片1</code>）等主流 Agent 习惯。',
+      'cap.2.title': '无繁杂配置，一看就会、开箱就用',
+      'cap.2.body': '没有令人发怵的参数墙与多如牛毛的开关，除添加模型外无需折腾任何配置。极简界面让新手打开就会用，同时也自然兼容 <code>/</code> 命令、<code>@</code> 文件引用与剪贴板图片（<code>#图片1</code>）等主流习惯。',
       'cap.3.title': '常驻后台，随唤随走',
       'cap.3.body': '极低开销静默驻留托盘，按 <code>Alt + Shift + X</code> 随时呼出续聊、用完即隐不中断后台任务；支持流式排队、<code>Ctrl + Enter</code> 实时纠偏与历史提问原地修订。',
       'cap.4.title': '开源透明，无后门、无遥测',
@@ -177,7 +177,7 @@
       'hero.ctaPrimary': 'Build from source',
       'hero.ctaSecondary': 'Explore the UI',
       'showcase.title': 'Restrained by design, ready on call',
-      'showcase.sub': 'No pushy popups, no bloated scaffolding. Click the window to inspect up close, or toggle the theme above to compare Ceramic and Obsidian live.',
+      'showcase.sub': 'No endless walls of settings, no intimidating control panels — a clean interface you understand at a glance and use right out of the box. Click the window to enlarge, or toggle the theme above to compare Ceramic and Obsidian.',
       'stage.railLabel': 'Interface scenes',
       'stage.frameAria': 'Enlarge current scene screenshot',
       'stage.zoomHint': 'Click window to enlarge',
@@ -185,8 +185,8 @@
       'capabilities.title': 'Why it feels effortless',
       'cap.1.title': 'Under 10 MB, single-file power',
       'cap.1.body': 'No installer, no Electron, no script runtime — just one native binary. Four core primitives let the model deliver local execution and collaboration rivaling Claude Code and Codex.',
-      'cap.2.title': 'Out of the box, effortless from day one',
-      'cap.2.body': 'Nothing to configure beyond adding a model. Beginners get started naturally while seasoned users keep familiar <code>/</code> commands, <code>@</code> file references, and clipboard images (<code>#图片1</code>).',
+      'cap.2.title': 'Zero config bloat, clear at a glance',
+      'cap.2.body': 'No overwhelming walls of knobs or endless tabs — nothing to tweak beyond adding a model. The minimal UI feels obvious on first sight for newcomers, while keeping familiar <code>/</code> commands, <code>@</code> file references, and clipboard images (<code>#图片1</code>).',
       'cap.3.title': 'Quiet in the tray, instant on call',
       'cap.3.body': 'Stays light in the background; press <code>Alt + Shift + X</code> to summon or dismiss without stopping running tasks. Supports queued prompts, <code>Ctrl + Enter</code> mid-run steering, and inline prompt revision.',
       'cap.4.title': 'Open source, zero telemetry',

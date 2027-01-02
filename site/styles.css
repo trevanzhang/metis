@@ -282,7 +282,7 @@ button:focus-visible, a:focus-visible {
 }
 
 .hero-lead {
-  max-width: 580px;
+  max-width: 620px;
   margin: 28px auto 0;
   color: var(--text-secondary);
   font-size: 15.5px;

@@ -5552,13 +5552,7 @@ impl MetisView {
         let title_budget =
             ((f32::from(window.viewport_size().width) - 238.0) / 13.5).clamp(4.0, 40.0) as usize;
         let settings = self.temporary_card == Some(TemporaryCard::Settings);
-        let title_node: AnyElement = if settings {
-            div()
-                .font_family(WORDMARK_FONT)
-                .text_size(px(15.))
-                .child("Metis")
-                .into_any_element()
-        } else if show_welcome {
+        let title_node: AnyElement = if show_welcome {
             div()
                 .min_w(px(0.0))
                 .flex()
@@ -5642,7 +5636,7 @@ impl MetisView {
             .child(Self::render_brand_mark(self.resolved_theme, 15.0));
         let drag_area = div()
             .id("titlebar-drag-area")
-            .when(!settings, |el| el.flex_1())
+            .flex_1()
             .min_w(px(0.0))
             .h_full()
             .flex()
@@ -5762,39 +5756,38 @@ impl MetisView {
             .items_center()
             .border_b_1()
             .border_color(divider())
-            .child(brand_trigger)
-            .child(drag_area)
+            .when(!settings, |el| el.child(brand_trigger).child(drag_area))
             .when(settings, |el| {
-                el.child(div().h(px(16.)).w(px(1.)).mx(px(7.)).bg(border()))
-                    .child(
-                        div()
-                            .id("settings-close")
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(surface_hover()))
-                            .rounded(px(6.))
-                            .px(px(6.))
-                            .py(px(3.))
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.settings_back_any(true);
-                                cx.notify();
-                            }))
-                            .child(icons::render_ui_icon(
-                                icons::UiIcon::Back,
-                                18.,
-                                15.,
-                                text_primary(),
-                            ))
-                            .child("设置"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag),
-                    )
+                el.child(
+                    div()
+                        .id("settings-close")
+                        .ml(px(10.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(surface_hover()))
+                        .rounded(px(6.))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.settings_back_any(true);
+                            cx.notify();
+                        }))
+                        .child(icons::render_ui_icon(
+                            icons::UiIcon::Back,
+                            18.,
+                            15.,
+                            text_primary(),
+                        ))
+                        .child("返回应用"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
             })
             .child(
                 div()

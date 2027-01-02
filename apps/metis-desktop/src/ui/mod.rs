@@ -9002,7 +9002,7 @@ impl MetisView {
                 .trim()
                 .to_string(),
             endpoint: self.state(FieldId::ModelBaseUrl).content.trim().to_string(),
-            api_key: self.state(FieldId::ModelApiKey).content.trim().to_string(),
+            api_key: self.provider_draft_key(),
             clear_api_key,
             models,
             activate_model,
@@ -9021,7 +9021,7 @@ impl MetisView {
             provider_id: self.editing_provider_id.clone(),
             endpoint: self.state(FieldId::ModelBaseUrl).content.trim().to_string(),
             model_name,
-            api_key: self.state(FieldId::ModelApiKey).content.trim().to_string(),
+            api_key: self.provider_draft_key(),
             clear_api_key: !self.can_reuse_key(),
         }
     }
@@ -9030,7 +9030,7 @@ impl MetisView {
         FetchModelsInput {
             provider_id: self.editing_provider_id.clone(),
             endpoint: self.state(FieldId::ModelBaseUrl).content.trim().to_string(),
-            api_key: self.state(FieldId::ModelApiKey).content.trim().to_string(),
+            api_key: self.provider_draft_key(),
             clear_api_key: !self.can_reuse_key(),
         }
     }

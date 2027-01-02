@@ -29,6 +29,9 @@ struct TestCtx {
 fn open_ctx() -> TestCtx {
     let dir = tempfile::tempdir().expect("create temp dir");
     let paths = AppPaths::from_home(dir.path());
+    metis_core::ConfigStore::from_paths(&paths)
+        .save(&metis_core::AppConfig::default())
+        .unwrap();
     let creds = Arc::new(MemoryCredentialStore::new());
     let (tx, rx) = unbounded_channel();
     let backend = Backend::open(paths.clone(), creds.clone() as Arc<dyn CredentialStore>, tx)

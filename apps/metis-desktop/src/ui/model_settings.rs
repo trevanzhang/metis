@@ -6,7 +6,20 @@ use super::*;
 use gpui::Div;
 use icons::UiIcon;
 
+use metis_core::MAGPIE_MODEL_URL;
+
+// The local OpenAI-compatible gateway accepts a non-secret placeholder.
+// Never replace a user key or forward the placeholder to a custom endpoint.
+fn draft_key(url: &str, typed: &str, saved: bool) -> String {
+    if !saved && typed.trim().is_empty() && url.trim().trim_end_matches('/') == MAGPIE_MODEL_URL {
+        "metis-local-magpie".into()
+    } else {
+        typed.trim().into()
+    }
+}
+
 const PRESETS: &[(&str, &str)] = &[
+    ("Magpie", MAGPIE_MODEL_URL),
     ("DeepSeek", "https://api.deepseek.com/v1"),
     ("OpenAI", "https://api.openai.com/v1"),
     ("OpenRouter", "https://openrouter.ai/api/v1"),
@@ -183,6 +196,14 @@ impl MetisView {
         }
         cx.notify();
     }
+    pub(super) fn provider_draft_key(&self) -> String {
+        draft_key(
+            &self.state(FieldId::ModelBaseUrl).content,
+            &self.state(FieldId::ModelApiKey).content,
+            self.provider_has_key(),
+        )
+    }
+
     fn provider_has_key(&self) -> bool {
         self.snapshot
             .model
@@ -273,7 +294,11 @@ impl MetisView {
                 })
                 .when(i > 0, |d| d.border_t_1().border_color(divider()))
                 .child(lines(p.name.clone(), domain.to_owned()))
-                .child(caption(format!("{} 个模型", p.models.len())))
+                .child(caption(if p.models.is_empty() {
+                    "未启用".to_string()
+                } else {
+                    format!("{} 个模型", p.models.len())
+                }))
                 .child(icon(UiIcon::ChevronRight)),
             );
         }
@@ -314,6 +339,16 @@ impl MetisView {
         }
         let saved = self.provider_has_key();
         let mut label = row().child(form_label("API Key").flex_1());
+        if !saved
+            && self
+                .state(FieldId::ModelBaseUrl)
+                .content
+                .trim()
+                .trim_end_matches('/')
+                == MAGPIE_MODEL_URL
+        {
+            label = label.child(caption("本机 Magpie 可留空"));
+        }
         if saved {
             label = label.child(caption("已配置"));
         }
@@ -645,7 +680,17 @@ impl MetisView {
             Popup::Providers => {
                 body = body.child(caption("选择预设"));
                 let mut list = card();
-                for (i, &(name, url)) in PRESETS.iter().enumerate() {
+                let has_magpie = self
+                    .snapshot
+                    .model
+                    .providers
+                    .iter()
+                    .any(|p| p.endpoint == MAGPIE_MODEL_URL);
+                for (i, &(name, url)) in PRESETS
+                    .iter()
+                    .filter(|(_, url)| !has_magpie || *url != MAGPIE_MODEL_URL)
+                    .enumerate()
+                {
                     list = list.child(
                         entry(format!("preset-{i}"), cx, move |s, _, _| {
                             s.begin_provider(name, url)
@@ -822,6 +867,14 @@ fn same_endpoint(saved: Option<&str>, draft: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn magpie_placeholder_is_local_only() {
+        assert_eq!(draft_key(MAGPIE_MODEL_URL, "", false), "metis-local-magpie");
+        assert_eq!(draft_key(MAGPIE_MODEL_URL, "custom", false), "custom");
+        assert_eq!(draft_key(MAGPIE_MODEL_URL, "", true), "");
+        assert_eq!(draft_key("http://127.0.0.1:3425/v1/other", "", false), "");
+        assert_eq!(draft_key("https://example.test/v1", "", false), "");
+    }
+    #[test]
     fn credentials_stay_with_the_saved_endpoint() {
         let url = "https://example.test/v1";
         assert!(same_endpoint(Some(url), " https://example.test/v1/ "));
@@ -851,7 +904,8 @@ mod tests {
         let urls: HashSet<_> = PRESETS.iter().map(|(_, url)| url).collect();
         assert_eq!(urls.len(), PRESETS.len());
         assert!(PRESETS.iter().all(|(name, url)| !name.is_empty()
-            && url.starts_with("https://")
+            && (url.starts_with("https://")
+                || (*name == "Magpie" && *url == "http://127.0.0.1:3425/v1"))
             && url.ends_with("/v1")));
     }
 }

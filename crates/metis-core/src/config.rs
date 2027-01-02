@@ -924,11 +924,34 @@ pub fn load_config(path: &Path) -> Result<AppConfig, ConfigError> {
     Ok(config)
 }
 
+pub const MAGPIE_MODEL_URL: &str = "http://127.0.0.1:3425/v1";
+pub const MAGPIE_MCP_URL: &str = "http://127.0.0.1:3425/mcp/magpie/hub";
+
+// Seed only a missing file. Serde defaults and recovery must remain empty.
+fn first_run_config() -> AppConfig {
+    AppConfig {
+        model_providers: vec![ModelProviderConfig {
+            id: "magpie".into(),
+            name: "Magpie".into(),
+            endpoint: MAGPIE_MODEL_URL.into(),
+            ..Default::default()
+        }],
+        mcp_servers: vec![McpServerConfig {
+            name: "magpie".into(),
+            transport: Some(McpTransportKind::Http),
+            endpoint: Some(MAGPIE_MCP_URL.into()),
+            enabled: false,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
 pub fn load_or_init_config(path: &Path) -> Result<AppConfig, ConfigError> {
     match load_config(path) {
         Ok(config) => Ok(config),
         Err(ConfigError::NotFound(_)) => {
-            let config = AppConfig::default();
+            let config = first_run_config();
             save_config_atomic(path, &config)?;
             Ok(config)
         }
@@ -1028,9 +1051,11 @@ mod tests {
         let store = ConfigStore::new(&path);
 
         let default = store.load_or_init().unwrap();
-        assert_eq!(default, AppConfig::default());
+        assert_eq!(default, first_run_config());
         assert!(path.is_file());
-        assert!(matches!(store.load(), Ok(config) if config == AppConfig::default()));
+        assert_eq!(store.load().unwrap(), default);
+        store.save(&AppConfig::default()).unwrap();
+        assert_eq!(store.load_or_init().unwrap(), AppConfig::default());
 
         let custom = AppConfig {
             model: ModelConfig {

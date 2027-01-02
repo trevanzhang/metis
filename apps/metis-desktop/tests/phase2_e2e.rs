@@ -44,6 +44,9 @@ struct Context {
 fn open_context() -> Context {
     let dir = tempfile::tempdir().expect("create temp dir");
     let paths = AppPaths::from_home(dir.path());
+    metis_core::ConfigStore::from_paths(&paths)
+        .save(&metis_core::AppConfig::default())
+        .unwrap();
     let creds = Arc::new(MemoryCredentialStore::new());
     let (tx, rx) = unbounded_channel();
     let backend = Backend::open(paths.clone(), creds.clone() as Arc<dyn CredentialStore>, tx)
@@ -55,6 +58,43 @@ fn open_context() -> Context {
         backend,
         rx,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_run_magpie_is_opt_in_and_discovery_grants_no_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::from_home(dir.path());
+    let (tx, _rx) = unbounded_channel();
+    let backend = Backend::open(paths.clone(), Arc::new(MemoryCredentialStore::new()), tx).unwrap();
+    let snap = backend.snapshot();
+    assert!(!snap.model.configured && snap.model.selectable.is_empty());
+    assert_eq!(snap.model.providers[0].name, "Magpie");
+    assert!(!snap.model.providers[0].has_api_key);
+    assert_eq!(snap.mcp_servers.len(), 1);
+    assert!(!snap.mcp.enabled && !snap.mcp.has_token);
+    assert_eq!(snap.mcp.status, McpStateView::Disconnected);
+
+    let mock = MockMcpServer::start().await;
+    mock.set_catalog(&["echo"]);
+    backend
+        .save_mcp_server(
+            Some("magpie".into()),
+            McpSettingsInput {
+                server_name: "magpie".into(),
+                endpoint: mock.base_url(),
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    backend.set_mcp_enabled("magpie".into(), true).unwrap();
+    wait_snapshot(&backend, Duration::from_secs(5), |snap| {
+        matches!(&snap.mcp.status, McpStateView::Connected { advertised_count: 1, allowed_tools, .. } if allowed_tools.is_empty())
+    }).await;
+    backend.delete_mcp_server("magpie".into()).unwrap();
+    backend.delete_model_provider("magpie").unwrap();
+    let saved = ConfigStore::from_paths(&paths).load_or_init().unwrap();
+    assert!(saved.model_providers.is_empty() && saved.mcp_servers.is_empty());
 }
 
 fn configure_model(backend: &Backend, base_url: &str) {
@@ -1761,6 +1801,9 @@ async fn mcp_server_toggle_delete_and_restart_isolate_other_servers() {
     let dir = tempfile::tempdir().expect("temp dir");
     let paths = AppPaths::from_home(dir.path());
     let creds = Arc::new(MemoryCredentialStore::new());
+    ConfigStore::from_paths(&paths)
+        .save(&metis_core::AppConfig::default())
+        .unwrap();
     let (tx, _rx) = unbounded_channel();
     let backend = Backend::open(paths.clone(), creds.clone() as Arc<dyn CredentialStore>, tx)
         .expect("open backend");

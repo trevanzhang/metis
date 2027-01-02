@@ -69,6 +69,13 @@ cargo build --release -p metis-desktop --locked
 - `METIS_SHARED_SKILLS_DIR=<path|none>`：覆盖或禁用 `~/.agents/skills` 公共技能目录。
 - `METIS_THEME=obsidian|ceramic|system`：强制指定 G5 渲染主题。
 
+### 首次使用 Magpie（可选）
+
+新建配置时，Metis 会预填两个独立的本机入口，均未启用。已有配置保持原样，删除后重启不会恢复。
+
+- 模型设置中打开 Magpie（`http://127.0.0.1:3425/v1`），本机默认网关可留空 API Key。点击「添加模型」后拉取列表或输入模型 ID，保存后即可选用。已有当前模型时不会自动切换。
+- 在 Magpie 的「资源库 → MCP」打开 [MCP 路由](https://usemagpie.ai/docs/zh/mcp-router)，在 Metis 的 MCP 页启用 `magpie`（`http://127.0.0.1:3425/mcp/magpie/hub`）。点击服务，勾选工具并保存后才会授权。自定义端口可在详情中修改。
+
 ### 首次配置模型
 
 1. 打开右上角「更多 → 模型设置…」，点击「添加服务商」。

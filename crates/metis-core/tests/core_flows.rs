@@ -72,7 +72,22 @@ fn isolated_layout_config_sandbox_history_and_clear_flow() {
     // Config default creation and round trip.
     let config_store = ConfigStore::from_paths(&paths);
     let mut config = config_store.load_or_init().unwrap();
-    assert_eq!(config, AppConfig::default());
+    assert!(!config.is_model_configured());
+    assert!(config.active_model.is_none());
+    let [provider] = config.model_providers.as_slice() else {
+        panic!("expected one preset")
+    };
+    assert_eq!(provider.endpoint, "http://127.0.0.1:3425/v1");
+    assert!(provider.models.is_empty() && provider.credential_ref.is_none());
+    let [server] = config.mcp_servers.as_slice() else {
+        panic!("expected one preset")
+    };
+    assert_eq!(
+        server.endpoint.as_deref(),
+        Some("http://127.0.0.1:3425/mcp/magpie/hub")
+    );
+    assert!(!server.enabled && server.allowed_tools.is_empty() && server.credential_ref.is_none());
+    config = AppConfig::default();
     config.model = ModelConfig {
         endpoint: "https://example.invalid/v1".into(),
         model_name: "test-model".into(),

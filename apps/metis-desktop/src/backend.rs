@@ -3702,24 +3702,7 @@ fn report_to_mcp_test(
     elapsed: Duration,
     catalog: Vec<(String, String)>,
 ) -> McpTestReport {
-    let state = match &report.status {
-        McpStatus::Connected => McpStateView::Connected {
-            tool_count: report.allowed_tools.len(),
-            allowed_tools: report.allowed_tools.clone(),
-            advertised_count: report.advertised_count,
-            missing_whitelist: report.missing_whitelist.clone(),
-        },
-        McpStatus::Degraded { reason } => McpStateView::Degraded {
-            reason: mcp_degraded_reason_summary(
-                &report.server_name,
-                reason,
-                &report.missing_whitelist,
-            ),
-            allowed_tools: report.allowed_tools.clone(),
-            missing_whitelist: report.missing_whitelist.clone(),
-        },
-        McpStatus::Disconnected => McpStateView::Disconnected,
-    };
+    let state = view_from_report(report);
     // Any ConnectionReport status other than Disconnected means the transport
     // itself is reachable and `catalog` holds the latest full `tools/list`
     // directory. Settings needs that catalog even when the whitelist is empty
@@ -6732,15 +6715,25 @@ fn load_mcp_trust_map(store: &Store) -> HashMap<String, String> {
 
 fn view_from_report(report: &metis_agent::ConnectionReport) -> McpStateView {
     match &report.status {
-        McpStatus::Connected => McpStateView::Connected {
+        // A successful handshake with an empty whitelist is ready for
+        // discovery. The agent still authorizes zero tools.
+        McpStatus::Degraded { reason }
+            if !report.missing_whitelist.is_empty() || !report.allowed_tools.is_empty() =>
+        {
+            McpStateView::Degraded {
+                reason: mcp_degraded_reason_summary(
+                    &report.server_name,
+                    reason,
+                    &report.missing_whitelist,
+                ),
+                allowed_tools: report.allowed_tools.clone(),
+                missing_whitelist: report.missing_whitelist.clone(),
+            }
+        }
+        McpStatus::Connected | McpStatus::Degraded { .. } => McpStateView::Connected {
             tool_count: report.allowed_tools.len(),
             allowed_tools: report.allowed_tools.clone(),
             advertised_count: report.advertised_count,
-            missing_whitelist: report.missing_whitelist.clone(),
-        },
-        McpStatus::Degraded { reason } => McpStateView::Degraded {
-            reason: reason.clone(),
-            allowed_tools: report.allowed_tools.clone(),
             missing_whitelist: report.missing_whitelist.clone(),
         },
         McpStatus::Disconnected => McpStateView::Disconnected,

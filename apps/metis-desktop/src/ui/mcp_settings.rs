@@ -17,6 +17,8 @@ use gpui::{Div, Hsla};
 use icons::UiIcon;
 use metis_core::{ImportedMcpServer, McpImportIssue, McpTransportKind, parse_mcp_servers_json};
 
+use metis_core::MAGPIE_MCP_URL;
+
 const DEFAULT_MCP_NAME: &str = "magpie";
 const MAGPIE_DOCS_URL: &str = "https://usemagpie.ai/docs/zh/mcp-router";
 
@@ -765,7 +767,11 @@ impl MetisView {
         self.mcp_panel.detail = false;
         self.mcp_panel.popup = Popup::None;
         self.mcp_panel.saving = false;
-        self.mcp_panel.disabled_expanded = false;
+        self.mcp_panel.disabled_expanded = self
+            .snapshot
+            .mcp_servers
+            .iter()
+            .any(|view| !view.enabled && view.endpoint == MAGPIE_MCP_URL);
         self.mcp_panel.toggle_pending = None;
     }
 
@@ -1963,11 +1969,24 @@ impl MetisView {
         let cache_key = CatalogKey::from_view(view);
         let cached = self.mcp_panel.catalogs.get(&cache_key);
         let (authorized, total) = tool_counts(view, cached);
-        let sub = format!(
-            "{} · {}",
-            short_status_label(&view.status),
-            counts_label(authorized, total)
-        );
+        let sub = if view.endpoint == MAGPIE_MCP_URL && !checked {
+            "未启用 · 请先在 Magpie 打开 MCP 路由".to_string()
+        } else if view.endpoint == MAGPIE_MCP_URL
+            && matches!(view.status, McpStateView::Connected { .. })
+            && authorized == 0
+        {
+            "已连接 · 点击选择工具".to_string()
+        } else if view.endpoint == MAGPIE_MCP_URL
+            && matches!(view.status, McpStateView::Degraded { .. })
+        {
+            "连接异常 · 点击检查配置并重试".to_string()
+        } else {
+            format!(
+                "{} · {}",
+                short_status_label(&view.status),
+                counts_label(authorized, total)
+            )
+        };
         let dot_color = status_color(&view.status);
         let pending = self.mcp_panel.toggle_pending.is_some()
             || self.mcp_panel.saving
@@ -2019,21 +2038,42 @@ impl MetisView {
         .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
             this.mcp_open_import(cx);
         }));
-        let recommendation = div().w_full().flex().flex_row().min_w(px(0.)).child(
-            link("mcp-magpie-docs", cx, |_this, _window, _cx| {
-                let _ = open_external_url(MAGPIE_DOCS_URL);
-            })
-            .flex_1()
-            .min_w(px(0.))
-            .px(px(0.))
-            .text_size(px(12.))
-            .text_color(text_muted())
+        let recommendation = row()
             .child(
-                div()
-                    .truncate()
-                    .child("推荐使用 Magpie 统一管理 MCP 和 Skills"),
-            ),
-        );
+                link("mcp-magpie-docs", cx, |_this, _window, _cx| {
+                    let _ = open_external_url(MAGPIE_DOCS_URL);
+                })
+                .flex_1()
+                .min_w(px(0.))
+                .px(px(0.))
+                .text_size(px(12.))
+                .text_color(text_muted())
+                .child(div().truncate().child("Magpie 路由设置指南")),
+            )
+            .child(
+                link("download-magpie", cx, |_, _, _| {
+                    let _ = open_external_url("https://usemagpie.ai/");
+                })
+                .child("下载 Magpie"),
+            )
+            .when(
+                !servers.iter().any(|s| {
+                    s.server_name.eq_ignore_ascii_case(DEFAULT_MCP_NAME)
+                        || s.endpoint == MAGPIE_MCP_URL
+                }),
+                |el| {
+                    el.child(
+                        link("add-magpie", cx, |this, window, cx| {
+                            this.open_mcp_detail(None, window, cx);
+                            this.set_field_text(FieldId::McpServerName, DEFAULT_MCP_NAME);
+                            this.set_field_text(FieldId::McpEndpoint, MAGPIE_MCP_URL);
+                            this.mcp_enabled_input = false;
+                            this.settings_dirty = true;
+                        })
+                        .child("添加 Magpie"),
+                    )
+                },
+            );
         let mut body = div()
             .flex()
             .flex_col()

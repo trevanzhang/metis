@@ -91,6 +91,11 @@ fn open_backend(
     creds: Arc<dyn CredentialStore>,
 ) -> (Backend, UnboundedReceiver<BackendEvent>) {
     let (tx, rx) = unbounded_channel();
+    if !paths.config_path().exists() {
+        metis_core::ConfigStore::from_paths(paths)
+            .save(&metis_core::AppConfig::default())
+            .unwrap();
+    }
     let backend = Backend::open(paths.clone(), creds, tx).expect("open backend");
     (backend, rx)
 }

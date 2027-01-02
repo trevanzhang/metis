@@ -6,7 +6,7 @@ use super::*;
 use gpui::Div;
 use icons::UiIcon;
 
-use metis_core::MAGPIE_MODEL_URL;
+use metis_core::{MAGPIE_MODEL_URL, OPENCODE_GO_MODEL, OPENCODE_GO_URL};
 
 // The local OpenAI-compatible gateway accepts a non-secret placeholder.
 // Never replace a user key or forward the placeholder to a custom endpoint.
@@ -20,6 +20,7 @@ fn draft_key(url: &str, typed: &str, saved: bool) -> String {
 
 const PRESETS: &[(&str, &str)] = &[
     ("Magpie", MAGPIE_MODEL_URL),
+    ("OpenCode Go", OPENCODE_GO_URL),
     ("DeepSeek", "https://api.deepseek.com/v1"),
     ("OpenAI", "https://api.openai.com/v1"),
     ("OpenRouter", "https://openrouter.ai/api/v1"),
@@ -159,6 +160,10 @@ impl MetisView {
         self.panel.detail = true;
         self.set_field_text(FieldId::ModelProviderName, name);
         self.set_field_text(FieldId::ModelBaseUrl, url);
+        if url == OPENCODE_GO_URL {
+            self.editing_provider_models.push(OPENCODE_GO_MODEL.into());
+            self.editing_provider_active_model = Some(OPENCODE_GO_MODEL.into());
+        }
         self.active_field = if url.is_empty() {
             FieldId::ModelProviderName
         } else {
@@ -294,11 +299,15 @@ impl MetisView {
                 })
                 .when(i > 0, |d| d.border_t_1().border_color(divider()))
                 .child(lines(p.name.clone(), domain.to_owned()))
-                .child(caption(if p.models.is_empty() {
-                    "未启用".to_string()
-                } else {
-                    format!("{} 个模型", p.models.len())
-                }))
+                .child(caption(
+                    if p.endpoint == OPENCODE_GO_URL && !p.has_api_key {
+                        "待填写 API Key".to_string()
+                    } else if p.models.is_empty() {
+                        "未启用".to_string()
+                    } else {
+                        format!("{} 个模型", p.models.len())
+                    },
+                ))
                 .child(icon(UiIcon::ChevronRight)),
             );
         }
@@ -680,15 +689,13 @@ impl MetisView {
             Popup::Providers => {
                 body = body.child(caption("选择预设"));
                 let mut list = card();
-                let has_magpie = self
-                    .snapshot
-                    .model
-                    .providers
-                    .iter()
-                    .any(|p| p.endpoint == MAGPIE_MODEL_URL);
+                let providers = &self.snapshot.model.providers;
                 for (i, &(name, url)) in PRESETS
                     .iter()
-                    .filter(|(_, url)| !has_magpie || *url != MAGPIE_MODEL_URL)
+                    .filter(|(_, url)| {
+                        !matches!(*url, MAGPIE_MODEL_URL | OPENCODE_GO_URL)
+                            || !providers.iter().any(|p| p.endpoint == *url)
+                    })
                     .enumerate()
                 {
                     list = list.child(

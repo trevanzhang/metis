@@ -76,6 +76,10 @@ cargo build --release -p metis-desktop --locked
 - 模型设置中打开 Magpie（`http://127.0.0.1:3425/v1`），本机默认网关可留空 API Key。点击「添加模型」后拉取列表或输入模型 ID，保存后即可选用。已有当前模型时不会自动切换。
 - 在 Magpie 的「资源库 → MCP」打开 [MCP 路由](https://usemagpie.ai/docs/zh/mcp-router)，在 Metis 的 MCP 页启用 `magpie`（`http://127.0.0.1:3425/mcp/magpie/hub`）。点击服务，勾选工具并保存后才会授权。自定义端口可在详情中修改。
 
+### OpenCode Go（可选）
+
+新建配置会预填 OpenCode Go 的 DeepSeek V4.1 Flash（`deepseek-v4.1-flash`）。在模型设置中打开 OpenCode Go，填入 API Key 并保存即可选用。已有配置可从「添加服务商」选择同一预设。直连地址取自 [Go 官方模型目录](https://opencode.ai/zen/go/v1/models)，无需 Magpie。
+
 ### 首次配置模型
 
 1. 打开右上角「更多 → 模型设置…」，点击「添加服务商」。

@@ -74,11 +74,22 @@ fn isolated_layout_config_sandbox_history_and_clear_flow() {
     let mut config = config_store.load_or_init().unwrap();
     assert!(!config.is_model_configured());
     assert!(config.active_model.is_none());
-    let [provider] = config.model_providers.as_slice() else {
-        panic!("expected one preset")
+    let [provider, go] = config.model_providers.as_slice() else {
+        panic!("expected Magpie and OpenCode Go")
     };
     assert_eq!(provider.endpoint, "http://127.0.0.1:3425/v1");
     assert!(provider.models.is_empty() && provider.credential_ref.is_none());
+    assert_eq!(go.endpoint, "https://opencode.ai/inference/go/openai/v1");
+    assert_eq!(go.models, ["deepseek-v4.1-flash"]);
+    assert!(go.credential_ref.is_none());
+    config.sync_legacy_model_mirror();
+    assert!(config.active_model.is_none());
+    config.model_providers[1].credential_ref = Some("metis/model/test".into());
+    config.sync_legacy_model_mirror();
+    assert_eq!(
+        config.resolved_active_model().unwrap().model_name,
+        "deepseek-v4.1-flash"
+    );
     let [server] = config.mcp_servers.as_slice() else {
         panic!("expected one preset")
     };

@@ -70,7 +70,11 @@ impl ModelProviderConfig {
     }
 
     pub fn is_configured(&self) -> bool {
-        !self.endpoint.trim().is_empty() && self.models.iter().any(|model| !model.trim().is_empty())
+        // A prefilled Go model must not become active until the user adds a key.
+        let endpoint = self.endpoint.trim();
+        !endpoint.is_empty()
+            && (endpoint.trim_end_matches('/') != OPENCODE_GO_URL || self.credential_ref.is_some())
+            && self.models.iter().any(|model| !model.trim().is_empty())
     }
 }
 
@@ -734,7 +738,7 @@ impl AppConfig {
             && let Some(provider) = providers
                 .iter()
                 .find(|provider| provider.id == active.provider_id)
-            && !provider.endpoint.trim().is_empty()
+            && provider.is_configured()
             && provider
                 .models
                 .iter()
@@ -750,7 +754,7 @@ impl AppConfig {
             });
         }
         for provider in &providers {
-            if provider.endpoint.trim().is_empty() {
+            if !provider.is_configured() {
                 continue;
             }
             if let Some(model_name) = provider.models.iter().find(|m| !m.trim().is_empty()) {
@@ -779,7 +783,7 @@ impl AppConfig {
             let provider = self
                 .model_providers
                 .iter()
-                .find(|provider| provider.id == active.provider_id)?;
+                .find(|provider| provider.id == active.provider_id && provider.is_configured())?;
             if provider
                 .models
                 .iter()
@@ -791,12 +795,15 @@ impl AppConfig {
             }
         });
         let chosen = valid_active.or_else(|| {
-            self.model_providers.iter().find_map(|provider| {
-                provider
-                    .models
-                    .first()
-                    .map(|model| (provider.clone(), model.clone()))
-            })
+            self.model_providers
+                .iter()
+                .filter(|p| p.is_configured())
+                .find_map(|provider| {
+                    provider
+                        .models
+                        .first()
+                        .map(|model| (provider.clone(), model.clone()))
+                })
         });
         if let Some((provider, model_name)) = chosen {
             self.active_model = Some(ActiveModelRef {
@@ -924,18 +931,29 @@ pub fn load_config(path: &Path) -> Result<AppConfig, ConfigError> {
     Ok(config)
 }
 
+pub const OPENCODE_GO_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+pub const OPENCODE_GO_MODEL: &str = "deepseek-v4.1-flash";
 pub const MAGPIE_MODEL_URL: &str = "http://127.0.0.1:3425/v1";
 pub const MAGPIE_MCP_URL: &str = "http://127.0.0.1:3425/mcp/magpie/hub";
 
 // Seed only a missing file. Serde defaults and recovery must remain empty.
 fn first_run_config() -> AppConfig {
     AppConfig {
-        model_providers: vec![ModelProviderConfig {
-            id: "magpie".into(),
-            name: "Magpie".into(),
-            endpoint: MAGPIE_MODEL_URL.into(),
-            ..Default::default()
-        }],
+        model_providers: vec![
+            ModelProviderConfig {
+                id: "magpie".into(),
+                name: "Magpie".into(),
+                endpoint: MAGPIE_MODEL_URL.into(),
+                ..Default::default()
+            },
+            ModelProviderConfig {
+                id: "opencode-go".into(),
+                name: "OpenCode Go".into(),
+                endpoint: OPENCODE_GO_URL.into(),
+                models: vec![OPENCODE_GO_MODEL.into()],
+                ..Default::default()
+            },
+        ],
         mcp_servers: vec![McpServerConfig {
             name: "magpie".into(),
             transport: Some(McpTransportKind::Http),

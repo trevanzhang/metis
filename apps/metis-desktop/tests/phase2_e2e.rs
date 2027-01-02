@@ -70,6 +70,9 @@ async fn first_run_magpie_is_opt_in_and_discovery_grants_no_tools() {
     assert!(!snap.model.configured && snap.model.selectable.is_empty());
     assert_eq!(snap.model.providers[0].name, "Magpie");
     assert!(!snap.model.providers[0].has_api_key);
+    assert_eq!(snap.model.providers[1].name, "OpenCode Go");
+    assert_eq!(snap.model.providers[1].models, ["deepseek-v4.1-flash"]);
+    assert!(!snap.model.providers[1].has_api_key);
     assert_eq!(snap.mcp_servers.len(), 1);
     assert!(!snap.mcp.enabled && !snap.mcp.has_token);
     assert_eq!(snap.mcp.status, McpStateView::Disconnected);
@@ -93,6 +96,8 @@ async fn first_run_magpie_is_opt_in_and_discovery_grants_no_tools() {
     }).await;
     backend.delete_mcp_server("magpie".into()).unwrap();
     backend.delete_model_provider("magpie").unwrap();
+    assert!(!backend.snapshot().model.configured);
+    backend.delete_model_provider("opencode-go").unwrap();
     let saved = ConfigStore::from_paths(&paths).load_or_init().unwrap();
     assert!(saved.model_providers.is_empty() && saved.mcp_servers.is_empty());
 }

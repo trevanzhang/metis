@@ -2044,6 +2044,9 @@ impl Backend {
         else {
             return Err(format!("找不到服务商：{target_provider}"));
         };
+        if !provider.is_configured() {
+            return Err("请先完成服务商设置并填写 API Key".into());
+        }
         if !provider.models.iter().any(|model| model == target_model) {
             return Err(format!(
                 "服务商 {} 下不存在模型 {target_model}",
@@ -4545,7 +4548,12 @@ impl BackendInner {
         for provider in &effective_providers {
             let has_api_key = self.provider_api_key(provider, is_legacy_only).is_some();
             let display_name = provider.display_name();
-            for model_name in &provider.models {
+            let selectable_models = if provider.is_configured() {
+                provider.models.as_slice()
+            } else {
+                &[]
+            };
+            for model_name in selectable_models {
                 let is_active = active.as_ref().is_some_and(|current| {
                     current.provider_id == provider.id && current.model_name == *model_name
                 });

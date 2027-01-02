@@ -471,6 +471,7 @@ button:focus-visible, a:focus-visible {
   color: var(--text-secondary);
   font-size: 14.5px;
   line-height: 1.85;
+  text-wrap: pretty;
 }
 
 code {
@@ -483,6 +484,19 @@ code {
   color: var(--text-primary);
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
+}
+
+.inline-link {
+  color: var(--text-primary);
+  text-decoration: none;
+  border-bottom: 1px solid var(--hairline-strong);
+  padding-bottom: 1px;
+  transition: border-color 0.18s ease, color 0.18s ease;
+}
+
+.inline-link:hover {
+  color: var(--text-primary);
+  border-bottom-color: var(--text-primary);
 }
 
 /* Quickstart */

@@ -4,14 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Metis — 以简驭繁 随心而动</title>
-  <meta name="description" content="Metis 是一款极简原生 Windows 桌面 Agent（Rust + GPUI）：4 个冻结内核原语、文件优先的记忆与技能、按需勾选的多服务 MCP 白名单与双主题界面。">
+  <meta name="description" content="Metis 是一款不到 10 MB 的单文件原生桌面 Agent（Rust + GPUI）：添加模型即可用，MIT 开源零遥测；秉承 UNIX 克制哲学，通过标准 SKILL.md 与 MCP 嫁接 Magpie 等专业生态。">
   <meta name="author" content="trevanzhang">
   <meta name="theme-color" content="#F3F4F6">
   <link rel="canonical" href="https://metis.trevan.net/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Metis">
   <meta property="og:title" content="Metis — 以简驭繁 随心而动">
-  <meta property="og:description" content="极简原生桌面 Agent：把推理还给模型，把边界留给宿主。">
+  <meta property="og:description" content="Metis 是一款不到 10 MB 的单文件原生桌面 Agent（Rust + GPUI）：添加模型即可用，MIT 开源零遥测；秉承 UNIX 克制哲学，通过标准 SKILL.md 与 MCP 嫁接 Magpie 等专业生态。">
   <meta property="og:url" content="https://metis.trevan.net/">
   <meta property="og:image" content="https://metis.trevan.net/assets/og-cover.png">
   <meta property="og:image:width" content="1200">
@@ -88,7 +88,7 @@
       <div class="hero-content">
         <h1 class="hero-motto">以简驭繁&nbsp;&nbsp;随心而动</h1>
         <p class="hero-motto-en">Minimal harness &nbsp; Practical wisdom</p>
-        <p class="hero-lead" data-i18n="hero.lead">只留 4 个内核原语，扩展交给标准 SKILL.md 和 MCP。Metis 是安静的 Windows 原生 Agent：懂中文排版，守安全边界，不替模型做决定。</p>
+        <p class="hero-lead" data-i18n="hero.lead">不到 10 MB 的单文件原生桌面 Agent，无安装包、开箱即用。只需添加一个模型，即可释放堪比 Claude Code 与 Codex 的本地协作能力；常驻后台、随唤随走，开源零遥测。</p>
         <div class="hero-ctas">
           <a class="btn btn-primary" href="#quickstart" data-i18n="hero.ctaPrimary">从源码构建</a>
           <a class="btn btn-secondary" href="#showcase" data-i18n="hero.ctaSecondary">查看界面</a>
@@ -98,8 +98,8 @@
 
     <section id="showcase" class="section container">
       <div class="section-head">
-        <h2 data-i18n="showcase.title">界面，如其所是</h2>
-        <p class="section-sub" data-i18n="showcase.sub">点击窗口可放大细看；切换右上角主题，即可在银白陶瓷与黑曜石之间现场对照。</p>
+        <h2 data-i18n="showcase.title">优雅克制，随用随走</h2>
+        <p class="section-sub" data-i18n="showcase.sub">没有推销弹窗，也没有繁复脚手架。点击窗口放大细看，切换右上角主题即可对照银白陶瓷与黑曜石双外观。</p>
       </div>
       <div class="stage">
         <div class="stage-visual" id="stage-panel" role="tabpanel">
@@ -122,69 +122,69 @@
 
     <section id="capabilities" class="section container">
       <div class="section-head">
-        <h2 data-i18n="capabilities.title">顺手于细节</h2>
+        <h2 data-i18n="capabilities.title">为什么顺手</h2>
       </div>
       <div class="hairline-grid capabilities-grid">
         <article class="hairline-item">
-          <h3 data-i18n-html="cap.1.title">逐会话工作区与 <code>@</code> 引用</h3>
-          <p data-i18n-html="cap.1.body">每个会话独立绑定工作目录；输入 <code>@</code> 即时检索项目文件，支持拖入外部文本与剪贴板图片（<code>#图片1</code>）。</p>
+          <h3 data-i18n="cap.1.title">不到 10 MB 单文件，小身材大能量</h3>
+          <p data-i18n-html="cap.1.body">无安装包、无 Electron 与脚本运行时，单个原生可执行文件双击即跑；以 4 个核心原语配合模型，释放堪比 Claude Code 与 Codex 的本地执行与协作能力。</p>
         </article>
         <article class="hairline-item">
-          <h3 data-i18n="cap.2.title">内联修订与流式排队</h3>
-          <p data-i18n-html="cap.2.body">运行中继续输入自动排队，或按 <code>Ctrl + Enter</code> 实时纠偏；任意历史提问支持原地编辑并重新生成。</p>
+          <h3 data-i18n="cap.2.title">开箱即用，小白也能自然上手</h3>
+          <p data-i18n-html="cap.2.body">除添加一个模型外无需特别配置。填完模型一切自然顺畅，同时原生承接 <code>/</code> 命令、<code>@</code> 文件引用与剪贴板图片（<code>#图片1</code>）等主流 Agent 习惯。</p>
         </article>
         <article class="hairline-item">
-          <h3 data-i18n="cap.3.title">分层记忆与一键撤销</h3>
-          <p data-i18n-html="cap.3.body"><code>SOUL.md</code>、<code>MEMORY.md</code> 与 <code>memory/</code> 专题全部纯 Markdown 存储，宿主提供脱敏、防误删与行级撤销历史。</p>
+          <h3 data-i18n="cap.3.title">常驻后台，随唤随走</h3>
+          <p data-i18n-html="cap.3.body">极低开销静默驻留托盘，按 <code>Alt + Shift + X</code> 随时呼出续聊、用完即隐不中断后台任务；支持流式排队、<code>Ctrl + Enter</code> 实时纠偏与历史提问原地修订。</p>
         </article>
         <article class="hairline-item">
-          <h3 data-i18n="cap.4.title">渐进披露技能目录</h3>
-          <p data-i18n-html="cap.4.body">原生兼容 <code>~/.agents/skills</code> 与 <code>~/.metis/skills</code>，按需加载不占上下文；设置页支持检索与单技能即时启停。</p>
+          <h3 data-i18n="cap.4.title">开源透明，无后门、无遥测</h3>
+          <p data-i18n-html="cap.4.body">MIT 开源，基于 Rust 与 GPUI 的跨平台原生架构（首发 Windows，持续补齐 macOS / Linux）。零埋点、零遥测，绝不收集或上传任何用户数据，凭据仅存系统凭据库。</p>
         </article>
         <article class="hairline-item">
-          <h3 data-i18n="cap.5.title">多服务 MCP 白名单</h3>
-          <p data-i18n="cap.5.body">支持多个 Streamable HTTP 服务，工具先发现、后按需勾选授权；Bearer Token 仅存 Windows Credential Manager。</p>
+          <h3 data-i18n="cap.5.title">UNIX 哲学，主动嫁接专业生态</h3>
+          <p data-i18n-html="cap.5.body">克制有边界，只把桌面工具本身做好，不造封闭大平台。专业的事交给专业工具——通过标准 <code>SKILL.md</code> 与 MCP 主动对接 <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> 等成熟基础设施，工具逐项白名单授权。</p>
         </article>
         <article class="hairline-item">
-          <h3 data-i18n="cap.6.title">双主题与中文排版细节</h3>
-          <p data-i18n="cap.6.body">自动跟随系统切换 Ceramic 与 Obsidian，内置 CJK 避头尾折行与精准文本选区，全局热键呼出不打断心流。</p>
+          <h3 data-i18n="cap.6.title">优雅克制，颜值与手感在线</h3>
+          <p data-i18n-html="cap.6.body">G5 银白陶瓷与黑曜石双主题随系统切换，GPU 直绘丝滑响应，内置 CJK 标点避头尾与精准选区；<code>SOUL.md</code>、<code>MEMORY.md</code> 与 <code>memory/</code> 全部纯文本本地留存、支持一键撤销。</p>
         </article>
       </div>
     </section>
 
     <section id="principles" class="section container">
       <div class="section-head">
-        <h2 data-i18n="principles.title">把推理还给模型，把边界留给宿主</h2>
-        <p class="section-sub" data-i18n="principles.sub">能力不断扩展，但内核保持克制。少一层编排魔法，多一份可预期的确定性。</p>
+        <h2 data-i18n="principles.title">秉承 UNIX 哲学：把推理还给模型，把边界留给宿主</h2>
+        <p class="section-sub" data-i18n="principles.sub">只做好一件事，把复杂留给分层协作与开放生态，把确定性与隐私留给本地宿主。</p>
       </div>
       <div class="hairline-grid principles-grid">
         <article class="hairline-item">
           <h3 data-i18n="prin.1.title">四原语内核</h3>
-          <p data-i18n-html="prin.1.body"><code>read_file</code>、<code>write_file</code>、<code>edit_file</code>、<code>shell</code> 四个通用原语覆盖真实工作流，不再为每个场景堆叠专用工具。工具面越窄，模型的选择越笃定，审计的边界也越清晰。</p>
+          <p data-i18n-html="prin.1.body">冻结 <code>read_file</code>、<code>write_file</code>、<code>edit_file</code>、<code>shell</code> 四个通用原语，不为单一场景堆叠窄工具。工具面越克制，模型越能施展与顶级编码 Agent 同等的应变力。</p>
         </article>
         <article class="hairline-item">
-          <h3 data-i18n="prin.2.title">文件优先的记忆与技能</h3>
-          <p data-i18n-html="prin.2.body">记忆不是黑盒数据库，而是你能直接打开、编辑和用 Git 追踪的 Markdown；技能也不用私有格式，一份标准 <code>SKILL.md</code> 就能迁移和复用。</p>
+          <h3 data-i18n="prin.2.title">分层协作，拥抱主流习惯</h3>
+          <p data-i18n-html="prin.2.body">专业的事交给专业的工具。记忆是可读可编辑的 Markdown，技能是社区通用的 <code>SKILL.md</code>（直连 <code>~/.agents/skills</code>），外部服务经 MCP 交给 <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> 等基础设施统一路由，绝不绑架你的工作流。</p>
         </article>
         <article class="hairline-item">
-          <h3 data-i18n="prin.3.title">原生轻量与硬边界</h3>
-          <p data-i18n="prin.3.body">Rust 与 GPUI 直绘桌面，没有内嵌浏览器外壳。模型负责推理，宿主负责权限、凭据与进程隔离——自由发挥的前提是边界不可被语言绕过。</p>
+          <h3 data-i18n="prin.3.title">纯粹工具，隐私零妥协</h3>
+          <p data-i18n-html="prin.3.body">没有账号体系、没有云端中转、没有遥测上报。宿主只守住文件沙箱、系统凭据隔离与进程树回收，你的数据只存在于本机与你亲手配置的模型接口之间。</p>
         </article>
       </div>
     </section>
 
     <section id="quickstart" class="section container">
       <div class="section-head">
-        <h2 data-i18n="quickstart.title">在 Windows 上从源码构建</h2>
+        <h2 data-i18n="quickstart.title">获取不到 10 MB 的单文件程序</h2>
       </div>
       <div class="quickstart-grid">
         <div class="quickstart-notes">
-          <p data-i18n-html="quickstart.lead">准备 <code>Rust 1.96.0</code> 工具链与 PowerShell，依次执行右侧四行命令即可启动。首次编译 GPUI 依赖需要几分钟，之后增量构建很快。</p>
+          <p data-i18n-html="quickstart.lead">当前首发支持 Windows（跨平台持续演进中）。准备 <code>Rust 1.96.0</code> 与 PowerShell，执行右侧四行命令即可编出单一原生 <code>metis.exe</code>，无安装包、拷到任意位置双击即用。</p>
           <ul class="note-list">
-            <li data-i18n-html="quickstart.note1">启动后按 <code>Alt + Shift + X</code> 可随时呼出或隐藏窗口。</li>
-            <li data-i18n-html="quickstart.note2">点击右上角<strong>设置齿轮</strong>，在「模型」页选择内置预设（DeepSeek、OpenAI、OpenRouter、阿里云百炼）或填入自定义 OpenAI 兼容端点。</li>
-            <li data-i18n="quickstart.note3">API Key 与 MCP Bearer Token 只写入 Windows Credential Manager，不落在配置文件中。</li>
-            <li data-i18n="quickstart.note4">项目以 MIT License 开源，欢迎审阅源码与提交 Issue。</li>
+            <li data-i18n-html="quickstart.note1">首次打开只需点击右上角<strong>设置齿轮</strong>添加一个模型（内置 DeepSeek、OpenAI、OpenRouter、阿里云百炼预设），此外无需任何特别配置。</li>
+            <li data-i18n-html="quickstart.note2">常驻系统托盘，按 <code>Alt + Shift + X</code> 随唤随走；隐藏不中断后台任务。</li>
+            <li data-i18n-html="quickstart.note3">如需联网搜索、笔记或日历等扩展，可在「MCP」页按需挂载 <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> 等服务，并逐项勾选允许调用的工具。</li>
+            <li data-i18n-html="quickstart.note4">MIT 开源、无后门无遥测，API Key 与 MCP Token 仅写入 Windows Credential Manager，绝不收集上传用户数据。</li>
           </ul>
         </div>
         <div class="code-panel">

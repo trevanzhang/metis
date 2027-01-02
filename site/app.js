@@ -6,6 +6,7 @@
   var themeLabel = document.getElementById('theme-label');
   var themeColorMeta = document.querySelector('meta[name="theme-color"]');
   var metaDesc = document.querySelector('meta[name="description"]');
+  var ogDesc = document.querySelector('meta[property="og:description"]');
   var langButtons = Array.prototype.slice.call(document.querySelectorAll('.lang-btn'));
 
   var rail = document.getElementById('scene-rail');
@@ -40,12 +41,12 @@
       key: 'welcome',
       zh: {
         title: '静候一念',
-        desc: '干净的欢迎画布，一张胶囊输入框即可开始。工作区与访问模式都在手边，不先用配置淹没你。',
+        desc: '不到 10 MB 单文件启动即达，静默常驻系统托盘，热键随唤随走。没有角色选择器，打开就能直接开始。',
         alt: 'Metis 欢迎页界面截图，展示圆形狐狸徽章、狐狸暗纹、以简驭繁随心而动标语与胶囊输入框'
       },
       en: {
         title: 'Waiting for a thought',
-        desc: 'A quiet starting canvas with a single capsule composer. Workspace and access mode sit close at hand without burying you in settings.',
+        desc: 'Under 10 MB as a single executable, resting quietly in the system tray until summoned. No persona pickers — open and start right away.',
         alt: 'Metis welcome screen screenshot showing the circular fox medallion, fox watermark, bilingual motto, and capsule composer'
       }
     },
@@ -53,51 +54,51 @@
       key: 'conversation',
       zh: {
         title: '真实协作',
-        desc: '引用项目文件梳理架构与访问边界，Markdown 表格与代码块原生排版，依据与结论同屏可读。',
+        desc: '填好模型即可自然上手。支持 @ 引用项目文件、原生 Markdown 表格与代码块，本地执行力直追重型编码 Agent。',
         alt: 'Metis 真实协作对话界面截图，包含 @ 文件引用、Markdown 对照表与代码块'
       },
       en: {
         title: 'Built for real work',
-        desc: 'Trace architecture and boundaries with @ file references. Native Markdown tables and fenced code keep evidence and conclusions legible together.',
+        desc: 'Natural from the moment you add a model. Reference workspace files with @ and read native Markdown tables and code blocks with real local execution power.',
         alt: 'Metis conversation screenshot with an @ file reference, a Markdown comparison table, and a fenced code block'
       }
     },
     {
       key: 'models',
       zh: {
-        title: '模型与服务商',
-        desc: '内置 DeepSeek、OpenAI、OpenRouter 与阿里云百炼预设，也支持自定义 OpenAI 兼容端点，按服务商组织模型。',
+        title: '开箱配好模型',
+        desc: '除添加模型外无需特别配置。内置 DeepSeek、OpenAI、OpenRouter 与阿里云百炼预设，也支持任意 OpenAI 兼容端点。',
         alt: 'Metis 设置页模型标签截图，展示当前模型与 DeepSeek、OpenAI、OpenRouter 服务商列表'
       },
       en: {
-        title: 'Models and providers',
-        desc: 'Built-in presets for DeepSeek, OpenAI, OpenRouter, and Alibaba Bailian, plus custom OpenAI-compatible endpoints, organized by provider.',
+        title: 'Add a model, ready to go',
+        desc: 'No extra setup beyond adding a model. Built-in presets for DeepSeek, OpenAI, OpenRouter, and Alibaba Bailian, plus any custom OpenAI-compatible endpoint.',
         alt: 'Metis Models settings screenshot showing the active model and the DeepSeek, OpenAI, and OpenRouter provider list'
       }
     },
     {
       key: 'memory-skills',
       zh: {
-        title: '分层记忆与技能',
-        desc: '专属技能与公共技能库分层呈现，支持即时检索、来源筛选与单个技能开关，停用项一目了然。',
+        title: '拥抱主流技能习惯',
+        desc: '原生兼容 ~/.agents/skills 公共技能库与 SOUL.md / MEMORY.md 习惯，支持检索与单技能启停，新手零门槛、老玩家零迁移成本。',
         alt: 'Metis 记忆与技能设置页截图，展示技能检索、分组筛选以及 Metis 专属技能与公共技能库列表'
       },
       en: {
-        title: 'Layered memory and skills',
-        desc: 'Private and shared skill libraries side by side, with instant search, source filters, and per-skill toggles that keep disabled items obvious.',
+        title: 'Native to mainstream habits',
+        desc: 'Compatible out of the box with ~/.agents/skills, SOUL.md, and MEMORY.md, with search and per-skill toggles — effortless for newcomers and familiar to seasoned users.',
         alt: 'Metis Memory and Skills settings screenshot showing skill search, group filters, and private and shared skill lists'
       }
     },
     {
       key: 'mcp',
       zh: {
-        title: 'MCP 工具白名单',
-        desc: '多服务连接状态实时可见，工具先发现、再逐个勾选授权，不默认放行整库工具。',
+        title: '嫁接专业生态',
+        desc: '秉承专业的事交给专业工具的分层理念，通过 MCP 主动对接 Magpie 等成熟基础设施，工具先发现、后逐项白名单授权。',
         alt: 'Metis MCP 设置页截图，展示已连接服务的工具授权比例、连接状态与启用开关'
       },
       en: {
-        title: 'MCP tool allowlists',
-        desc: 'Live connection status for multiple Streamable HTTP servers, with tools discovered first and authorized individually — never whole catalogs by default.',
+        title: 'Layered MCP infrastructure',
+        desc: 'Built on UNIX-style layering: bridge mature infrastructure like Magpie over MCP, discovering tools first and granting only what you allow.',
         alt: 'Metis MCP settings screenshot showing connected servers, authorized tool counts, and enable switches'
       }
     }
@@ -106,7 +107,7 @@
   var COPY = {
     zh: {
       'meta.title': 'Metis — 以简驭繁 随心而动',
-      'meta.desc': 'Metis 是一款极简原生 Windows 桌面 Agent（Rust + GPUI）：4 个冻结内核原语、文件优先的记忆与技能、按需勾选的多服务 MCP 白名单与双主题界面。',
+      'meta.desc': 'Metis 是一款不到 10 MB 的单文件原生桌面 Agent（Rust + GPUI）：添加模型即可用，MIT 开源零遥测；秉承 UNIX 克制哲学，通过标准 SKILL.md 与 MCP 嫁接 Magpie 等专业生态。',
       'nav.aria': '主导航',
       'nav.showcase': '界面',
       'nav.capabilities': '能力',
@@ -115,42 +116,42 @@
       'theme.aria': '切换银白陶瓷与黑曜石主题',
       'theme.ceramic': '银白陶瓷',
       'theme.obsidian': '黑曜石',
-      'hero.lead': '只留 4 个内核原语，扩展交给标准 SKILL.md 和 MCP。Metis 是安静的 Windows 原生 Agent：懂中文排版，守安全边界，不替模型做决定。',
+      'hero.lead': '不到 10 MB 的单文件原生桌面 Agent，无安装包、开箱即用。只需添加一个模型，即可释放堪比 Claude Code 与 Codex 的本地协作能力；常驻后台、随唤随走，开源零遥测。',
       'hero.ctaPrimary': '从源码构建',
       'hero.ctaSecondary': '查看界面',
-      'showcase.title': '界面，如其所是',
-      'showcase.sub': '点击窗口可放大细看；切换右上角主题，即可在银白陶瓷与黑曜石之间现场对照。',
+      'showcase.title': '优雅克制，随用随走',
+      'showcase.sub': '没有推销弹窗，也没有繁复脚手架。点击窗口放大细看，切换右上角主题即可对照银白陶瓷与黑曜石双外观。',
       'stage.railLabel': '界面场景',
       'stage.frameAria': '放大查看当前场景截图',
       'stage.zoomHint': '点击窗口放大',
       'stage.compareHint': '右上角切换双主题',
-      'capabilities.title': '顺手于细节',
-      'cap.1.title': '逐会话工作区与 <code>@</code> 引用',
-      'cap.1.body': '每个会话独立绑定工作目录；输入 <code>@</code> 即时检索项目文件，支持拖入外部文本与剪贴板图片（<code>#图片1</code>）。',
-      'cap.2.title': '内联修订与流式排队',
-      'cap.2.body': '运行中继续输入自动排队，或按 <code>Ctrl + Enter</code> 实时纠偏；任意历史提问支持原地编辑并重新生成。',
-      'cap.3.title': '分层记忆与一键撤销',
-      'cap.3.body': '<code>SOUL.md</code>、<code>MEMORY.md</code> 与 <code>memory/</code> 专题全部纯 Markdown 存储，宿主提供脱敏、防误删与行级撤销历史。',
-      'cap.4.title': '渐进披露技能目录',
-      'cap.4.body': '原生兼容 <code>~/.agents/skills</code> 与 <code>~/.metis/skills</code>，按需加载不占上下文；设置页支持检索与单技能即时启停。',
-      'cap.5.title': '多服务 MCP 白名单',
-      'cap.5.body': '支持多个 Streamable HTTP 服务，工具先发现、后按需勾选授权；Bearer Token 仅存 Windows Credential Manager。',
-      'cap.6.title': '双主题与中文排版细节',
-      'cap.6.body': '自动跟随系统切换 Ceramic 与 Obsidian，内置 CJK 避头尾折行与精准文本选区，全局热键呼出不打断心流。',
-      'principles.title': '把推理还给模型，把边界留给宿主',
-      'principles.sub': '能力不断扩展，但内核保持克制。少一层编排魔法，多一份可预期的确定性。',
+      'capabilities.title': '为什么顺手',
+      'cap.1.title': '不到 10 MB 单文件，小身材大能量',
+      'cap.1.body': '无安装包、无 Electron 与脚本运行时，单个原生可执行文件双击即跑；以 4 个核心原语配合模型，释放堪比 Claude Code 与 Codex 的本地执行与协作能力。',
+      'cap.2.title': '开箱即用，小白也能自然上手',
+      'cap.2.body': '除添加一个模型外无需特别配置。填完模型一切自然顺畅，同时原生承接 <code>/</code> 命令、<code>@</code> 文件引用与剪贴板图片（<code>#图片1</code>）等主流 Agent 习惯。',
+      'cap.3.title': '常驻后台，随唤随走',
+      'cap.3.body': '极低开销静默驻留托盘，按 <code>Alt + Shift + X</code> 随时呼出续聊、用完即隐不中断后台任务；支持流式排队、<code>Ctrl + Enter</code> 实时纠偏与历史提问原地修订。',
+      'cap.4.title': '开源透明，无后门、无遥测',
+      'cap.4.body': 'MIT 开源，基于 Rust 与 GPUI 的跨平台原生架构（首发 Windows，持续补齐 macOS / Linux）。零埋点、零遥测，绝不收集或上传任何用户数据，凭据仅存系统凭据库。',
+      'cap.5.title': 'UNIX 哲学，主动嫁接专业生态',
+      'cap.5.body': '克制有边界，只把桌面工具本身做好，不造封闭大平台。专业的事交给专业工具——通过标准 <code>SKILL.md</code> 与 MCP 主动对接 <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> 等成熟基础设施，工具逐项白名单授权。',
+      'cap.6.title': '优雅克制，颜值与手感在线',
+      'cap.6.body': 'G5 银白陶瓷与黑曜石双主题随系统切换，GPU 直绘丝滑响应，内置 CJK 标点避头尾与精准选区；<code>SOUL.md</code>、<code>MEMORY.md</code> 与 <code>memory/</code> 全部纯文本本地留存、支持一键撤销。',
+      'principles.title': '秉承 UNIX 哲学：把推理还给模型，把边界留给宿主',
+      'principles.sub': '只做好一件事，把复杂留给分层协作与开放生态，把确定性与隐私留给本地宿主。',
       'prin.1.title': '四原语内核',
-      'prin.1.body': '<code>read_file</code>、<code>write_file</code>、<code>edit_file</code>、<code>shell</code> 四个通用原语覆盖真实工作流，不再为每个场景堆叠专用工具。工具面越窄，模型的选择越笃定，审计的边界也越清晰。',
-      'prin.2.title': '文件优先的记忆与技能',
-      'prin.2.body': '记忆不是黑盒数据库，而是你能直接打开、编辑和用 Git 追踪的 Markdown；技能也不用私有格式，一份标准 <code>SKILL.md</code> 就能迁移和复用。',
-      'prin.3.title': '原生轻量与硬边界',
-      'prin.3.body': 'Rust 与 GPUI 直绘桌面，没有内嵌浏览器外壳。模型负责推理，宿主负责权限、凭据与进程隔离——自由发挥的前提是边界不可被语言绕过。',
-      'quickstart.title': '在 Windows 上从源码构建',
-      'quickstart.lead': '准备 <code>Rust 1.96.0</code> 工具链与 PowerShell，依次执行右侧四行命令即可启动。首次编译 GPUI 依赖需要几分钟，之后增量构建很快。',
-      'quickstart.note1': '启动后按 <code>Alt + Shift + X</code> 可随时呼出或隐藏窗口。',
-      'quickstart.note2': '点击右上角<strong>设置齿轮</strong>，在「模型」页选择内置预设（DeepSeek、OpenAI、OpenRouter、阿里云百炼）或填入自定义 OpenAI 兼容端点。',
-      'quickstart.note3': 'API Key 与 MCP Bearer Token 只写入 Windows Credential Manager，不落在配置文件中。',
-      'quickstart.note4': '项目以 MIT License 开源，欢迎审阅源码与提交 Issue。',
+      'prin.1.body': '冻结 <code>read_file</code>、<code>write_file</code>、<code>edit_file</code>、<code>shell</code> 四个通用原语，不为单一场景堆叠窄工具。工具面越克制，模型越能施展与顶级编码 Agent 同等的应变力。',
+      'prin.2.title': '分层协作，拥抱主流习惯',
+      'prin.2.body': '专业的事交给专业的工具。记忆是可读可编辑的 Markdown，技能是社区通用的 <code>SKILL.md</code>（直连 <code>~/.agents/skills</code>），外部服务经 MCP 交给 <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> 等基础设施统一路由，绝不绑架你的工作流。',
+      'prin.3.title': '纯粹工具，隐私零妥协',
+      'prin.3.body': '没有账号体系、没有云端中转、没有遥测上报。宿主只守住文件沙箱、系统凭据隔离与进程树回收，你的数据只存在于本机与你亲手配置的模型接口之间。',
+      'quickstart.title': '获取不到 10 MB 的单文件程序',
+      'quickstart.lead': '当前首发支持 Windows（跨平台持续演进中）。准备 <code>Rust 1.96.0</code> 与 PowerShell，执行右侧四行命令即可编出单一原生 <code>metis.exe</code>，无安装包、拷到任意位置双击即用。',
+      'quickstart.note1': '首次打开只需点击右上角<strong>设置齿轮</strong>添加一个模型（内置 DeepSeek、OpenAI、OpenRouter、阿里云百炼预设），此外无需任何特别配置。',
+      'quickstart.note2': '常驻系统托盘，按 <code>Alt + Shift + X</code> 随唤随走；隐藏不中断后台任务。',
+      'quickstart.note3': '如需联网搜索、笔记或日历等扩展，可在「MCP」页按需挂载 <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> 等服务，并逐项勾选允许调用的工具。',
+      'quickstart.note4': 'MIT 开源、无后门无遥测，API Key 与 MCP Token 仅写入 Windows Credential Manager，绝不收集上传用户数据。',
       'quickstart.copyAria': '复制构建命令',
       'quickstart.copy': '复制',
       'quickstart.copied': '已复制',
@@ -163,7 +164,7 @@
     },
     en: {
       'meta.title': 'Metis — Minimal harness, practical wisdom',
-      'meta.desc': 'Metis is a minimal native Windows desktop agent built with Rust and GPUI: four frozen core primitives, file-first memory and skills, opt-in MCP tool allowlists, and dual themes.',
+      'meta.desc': 'Metis is a single-file native desktop agent under 10 MB (Rust + GPUI): ready once you add a model, MIT open source with zero telemetry, and UNIX-style restraint bridging SKILL.md and MCP ecosystems like Magpie.',
       'nav.aria': 'Main navigation',
       'nav.showcase': 'Showcase',
       'nav.capabilities': 'Capabilities',
@@ -172,42 +173,42 @@
       'theme.aria': 'Toggle between Ceramic and Obsidian themes',
       'theme.ceramic': 'Ceramic',
       'theme.obsidian': 'Obsidian',
-      'hero.lead': 'Only four core primitives, with knowledge and tools delegated to standard SKILL.md files and MCP. Metis is a quiet native Windows agent: built with crisp CJK typography, firm on security boundaries, and never making decisions for the model.',
+      'hero.lead': 'A single native executable under 10 MB — no installer, ready out of the box. Add a model to unlock local agent capabilities rivaling Claude Code and Codex; quiet in the background, open source, and zero telemetry.',
       'hero.ctaPrimary': 'Build from source',
       'hero.ctaSecondary': 'Explore the UI',
-      'showcase.title': 'Interface, as it is',
-      'showcase.sub': 'Click the window to inspect it up close, or toggle the theme above to compare Ceramic and Obsidian live.',
+      'showcase.title': 'Restrained by design, ready on call',
+      'showcase.sub': 'No pushy popups, no bloated scaffolding. Click the window to inspect up close, or toggle the theme above to compare Ceramic and Obsidian live.',
       'stage.railLabel': 'Interface scenes',
       'stage.frameAria': 'Enlarge current scene screenshot',
       'stage.zoomHint': 'Click window to enlarge',
       'stage.compareHint': 'Toggle theme at top right',
-      'capabilities.title': 'Crafted for daily flow',
-      'cap.1.title': 'Per-session workspaces and <code>@</code> references',
-      'cap.1.body': 'Each session binds its own working directory. Type <code>@</code> to search project files instantly, or drop in external text and clipboard images (<code>#图片1</code>).',
-      'cap.2.title': 'Inline revision and streaming queue',
-      'cap.2.body': 'Keep typing during a run to queue the next message, or press <code>Ctrl + Enter</code> to steer mid-stream. Edit any past prompt in place and regenerate.',
-      'cap.3.title': 'Layered memory with one-click undo',
-      'cap.3.body': '<code>SOUL.md</code>, <code>MEMORY.md</code>, and topical <code>memory/</code> notes all live as plain Markdown, backed by host-level redaction, delete guards, and line-level undo history.',
-      'cap.4.title': 'Progressive skill disclosure',
-      'cap.4.body': 'Native compatibility with <code>~/.agents/skills</code> and <code>~/.metis/skills</code> loads only what a task needs; search and toggle individual skills instantly in Settings.',
-      'cap.5.title': 'Multi-server MCP allowlists',
-      'cap.5.body': 'Connect multiple Streamable HTTP servers: discover tools first, then grant them selectively. Bearer tokens live only in Windows Credential Manager.',
-      'cap.6.title': 'Dual themes and CJK typography',
-      'cap.6.body': 'Follow the system between Ceramic and Obsidian automatically, with CJK kinsoku line breaking, precise text selection, and a non-intrusive global hotkey.',
-      'principles.title': 'Reasoning to the model, boundaries to the host',
-      'principles.sub': 'Capabilities grow while the kernel stays restrained. Less orchestration magic, more predictable behavior.',
+      'capabilities.title': 'Why it feels effortless',
+      'cap.1.title': 'Under 10 MB, single-file power',
+      'cap.1.body': 'No installer, no Electron, no script runtime — just one native binary. Four core primitives let the model deliver local execution and collaboration rivaling Claude Code and Codex.',
+      'cap.2.title': 'Out of the box, effortless from day one',
+      'cap.2.body': 'Nothing to configure beyond adding a model. Beginners get started naturally while seasoned users keep familiar <code>/</code> commands, <code>@</code> file references, and clipboard images (<code>#图片1</code>).',
+      'cap.3.title': 'Quiet in the tray, instant on call',
+      'cap.3.body': 'Stays light in the background; press <code>Alt + Shift + X</code> to summon or dismiss without stopping running tasks. Supports queued prompts, <code>Ctrl + Enter</code> mid-run steering, and inline prompt revision.',
+      'cap.4.title': 'Open source, zero telemetry',
+      'cap.4.body': 'MIT-licensed native Rust + GPUI architecture built for cross-platform evolution (shipping on Windows first, with macOS and Linux ahead). No backdoors, no tracking, no data collection — credentials stay in the OS vault.',
+      'cap.5.title': 'UNIX restraint, open ecosystem',
+      'cap.5.body': 'Focused strictly on being a great desktop tool rather than a walled garden. Let specialists do their job — bridge mature infrastructure like <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> via standard <code>SKILL.md</code> and opt-in MCP allowlists.',
+      'cap.6.title': 'Minimal craft, built to last',
+      'cap.6.body': 'G5 Ceramic and Obsidian themes follow your OS with native GPU rendering, CJK kinsoku line breaking, and crisp text selection; <code>SOUL.md</code>, <code>MEMORY.md</code>, and <code>memory/</code> stay plain local Markdown with one-click undo.',
+      'principles.title': 'UNIX discipline: reasoning to the model, boundaries to the host',
+      'principles.sub': 'Do one thing well — delegate breadth to open standards and layered tools, and keep determinism and privacy firmly local.',
       'prin.1.title': 'A four-primitive core',
-      'prin.1.body': '<code>read_file</code>, <code>write_file</code>, <code>edit_file</code>, and <code>shell</code> cover real work without piling up narrow task-specific tools. A smaller tool surface makes model choices clearer and audits simpler.',
-      'prin.2.title': 'File-first memory and skills',
-      'prin.2.body': 'Memory is not an opaque database, but Markdown you can open, edit, and track with Git. Skills need no private format either — one standard <code>SKILL.md</code> travels anywhere.',
-      'prin.3.title': 'Native lightness, hard boundaries',
-      'prin.3.body': 'Rust and GPUI render directly to the desktop with no embedded browser shell. Models reason; the host enforces permissions, credentials, and process isolation — boundaries language cannot talk past.',
-      'quickstart.title': 'Build from source on Windows',
-      'quickstart.lead': 'With the <code>Rust 1.96.0</code> toolchain and PowerShell ready, run the four commands to launch. The first GPUI build takes a few minutes; incremental builds are fast afterwards.',
-      'quickstart.note1': 'Once running, press <code>Alt + Shift + X</code> to summon or hide the window from anywhere.',
-      'quickstart.note2': 'Click the <strong>Settings gear</strong> at the top right to pick a preset (DeepSeek, OpenAI, OpenRouter, Alibaba Bailian) or enter any custom OpenAI-compatible endpoint.',
-      'quickstart.note3': 'API keys and MCP Bearer tokens are written only to Windows Credential Manager, never to config files.',
-      'quickstart.note4': 'Open source under the MIT License — read the code and file issues freely.',
+      'prin.1.body': 'Frozen to <code>read_file</code>, <code>write_file</code>, <code>edit_file</code>, and <code>shell</code> instead of piling up narrow tools. A restrained surface lets strong models reason freely and keeps every action auditable.',
+      'prin.2.title': 'Layered tools, mainstream habits',
+      'prin.2.body': 'Specialized work belongs to specialized tools. Memory stays plain Markdown, skills use open <code>SKILL.md</code> files (reading <code>~/.agents/skills</code> directly), and external services connect via MCP hubs like <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> — never locking in your workflow.',
+      'prin.3.title': 'Pure tool, zero compromise on privacy',
+      'prin.3.body': 'No accounts, no cloud relay, no telemetry. The host enforces filesystem boundaries, OS credential isolation, and child-process cleanup — your data travels only between your machine and the model endpoints you choose.',
+      'quickstart.title': 'Build the single < 10 MB executable',
+      'quickstart.lead': 'Shipping first on Windows (with cross-platform support on the roadmap). With <code>Rust 1.96.0</code> and PowerShell ready, four commands produce a single native <code>metis.exe</code> — no installer, place it anywhere and launch.',
+      'quickstart.note1': 'On first launch, click the <strong>Settings gear</strong> at the top right to add a model (presets for DeepSeek, OpenAI, OpenRouter, and Alibaba Bailian included) — no other setup needed.',
+      'quickstart.note2': 'Lives quietly in the system tray: press <code>Alt + Shift + X</code> to summon or dismiss, and hiding never interrupts background tasks.',
+      'quickstart.note3': 'For web search, notes, calendars, and more, attach services like <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> on the MCP page and grant tools one by one.',
+      'quickstart.note4': 'MIT open source with no backdoors or telemetry. API keys and MCP tokens live only in Windows Credential Manager — no user data is ever collected or uploaded.',
       'quickstart.copyAria': 'Copy build commands',
       'quickstart.copy': 'Copy',
       'quickstart.copied': 'Copied',
@@ -362,6 +363,7 @@
     root.setAttribute('lang', state.locale === 'zh' ? 'zh-CN' : 'en');
     document.title = t('meta.title');
     if (metaDesc) metaDesc.setAttribute('content', t('meta.desc'));
+    if (ogDesc) ogDesc.setAttribute('content', t('meta.desc'));
 
     document.querySelectorAll('[data-i18n]').forEach(function (el) {
       el.textContent = t(el.getAttribute('data-i18n'));

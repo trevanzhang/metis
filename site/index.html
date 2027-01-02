@@ -4,14 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Metis — 以简驭繁 随心而动</title>
-  <meta name="description" content="Metis 是一款不到 10 MB 的单文件原生桌面 Agent（Rust + GPUI）：添加模型即可用，MIT 开源零遥测；秉承 UNIX 克制哲学，通过标准 SKILL.md 与 MCP 嫁接 Magpie 等专业生态。">
+  <meta name="description" content="Metis 是一款不到 10 MiB 的单文件原生桌面 Agent（Rust + GPUI）：添加模型即可用，MIT 开源零遥测；秉承 UNIX 克制哲学，通过标准 SKILL.md 与 MCP 嫁接 Magpie 等专业生态。">
   <meta name="author" content="trevanzhang">
   <meta name="theme-color" content="#F3F4F6">
   <link rel="canonical" href="https://metis.trevan.net/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Metis">
   <meta property="og:title" content="Metis — 以简驭繁 随心而动">
-  <meta property="og:description" content="Metis 是一款不到 10 MB 的单文件原生桌面 Agent（Rust + GPUI）：添加模型即可用，MIT 开源零遥测；秉承 UNIX 克制哲学，通过标准 SKILL.md 与 MCP 嫁接 Magpie 等专业生态。">
+  <meta property="og:description" content="Metis 是一款不到 10 MiB 的单文件原生桌面 Agent（Rust + GPUI）：添加模型即可用，MIT 开源零遥测；秉承 UNIX 克制哲学，通过标准 SKILL.md 与 MCP 嫁接 Magpie 等专业生态。">
   <meta property="og:url" content="https://metis.trevan.net/">
   <meta property="og:image" content="https://metis.trevan.net/assets/og-cover.png">
   <meta property="og:image:width" content="1200">
@@ -56,7 +56,7 @@
           <img class="mark-obsidian" src="assets/metis-mark-dark.svg" alt="">
         </span>
         <span class="wordmark">Metis</span>
-        <span class="version-badge">v0.1.0</span>
+        <span class="version-badge">v0.2.0</span>
         <span class="brand-divider" aria-hidden="true"></span>
         <span class="brand-tagline">a freehand agent</span>
       </a>
@@ -88,7 +88,7 @@
       <div class="hero-content">
         <h1 class="hero-motto">以简驭繁&nbsp;&nbsp;随心而动</h1>
         <p class="hero-motto-en">Minimal harness &nbsp; Practical wisdom</p>
-        <p class="hero-lead" data-i18n="hero.lead">墨提斯（Μῆτις）代表顺势而为的实践智慧。以此为名，Metis 用不到 10 MB 的极简原生单文件替你卸下繁杂配置——只需添一个模型，让思考回归模型，让工具随唤随走。</p>
+        <p class="hero-lead" data-i18n="hero.lead">墨提斯（Μῆτις）代表顺势而为的实践智慧。以此为名，Metis 用不到 10 MiB 的极简原生单文件替你卸下繁杂配置——只需添一个模型，让思考回归模型，让工具随唤随走。</p>
         <div class="hero-ctas">
           <a class="btn btn-primary" href="#quickstart" data-i18n="hero.ctaPrimary">从源码构建</a>
           <a class="btn btn-secondary" href="#showcase" data-i18n="hero.ctaSecondary">查看界面</a>
@@ -126,7 +126,7 @@
       </div>
       <div class="hairline-grid capabilities-grid">
         <article class="hairline-item">
-          <h3 data-i18n="cap.1.title">不到 10 MB 单文件，小身材大能量</h3>
+          <h3 data-i18n="cap.1.title">不到 10 MiB 单文件，小身材大能量</h3>
           <p data-i18n-html="cap.1.body">无安装包、无 Electron 与脚本运行时，单个原生可执行文件双击即跑；以 4 个核心原语配合模型，释放堪比 Claude Code 与 Codex 的本地执行与协作能力。</p>
         </article>
         <article class="hairline-item">
@@ -175,13 +175,13 @@
 
     <section id="quickstart" class="section container">
       <div class="section-head">
-        <h2 data-i18n="quickstart.title">获取不到 10 MB 的单文件程序</h2>
+        <h2 data-i18n="quickstart.title">下载 Windows 版 Metis</h2>
       </div>
       <div class="quickstart-grid">
         <div class="quickstart-notes">
-          <p data-i18n-html="quickstart.lead">当前首发支持 Windows（跨平台持续演进中）。准备 <code>Rust 1.96.0</code> 与 PowerShell，执行右侧四行命令即可编出单一原生 <code>metis.exe</code>，无安装包、拷到任意位置双击即用。</p>
+          <p data-i18n-html="quickstart.lead"><a class="inline-link" href="https://github.com/trevanzhang/metis/releases/latest/download/metis.exe">下载 metis.exe（Windows x64）</a>，双击即可运行。也可以用 Rust 1.96.0 和 PowerShell 从源码构建。</p>
           <ul class="note-list">
-            <li data-i18n-html="quickstart.note1">首次打开只需点击右上角<strong>设置齿轮</strong>添加一个模型（内置 DeepSeek、OpenAI、OpenRouter、阿里云百炼预设），此外无需任何特别配置。</li>
+            <li data-i18n-html="quickstart.note1">打开<strong>设置 → 模型</strong>，选择 Magpie 或 OpenCode Go，也可以添加其他服务商。</li>
             <li data-i18n-html="quickstart.note2">常驻系统托盘，按 <code>Alt + Shift + X</code> 随唤随走；隐藏不中断后台任务。</li>
             <li data-i18n-html="quickstart.note3">如需联网搜索、笔记或日历等扩展，可在「MCP」页按需挂载 <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> 等服务，并逐项勾选允许调用的工具。</li>
             <li data-i18n-html="quickstart.note4">MIT 开源、无后门无遥测，API Key 与 MCP Token 仅写入 Windows Credential Manager，绝不收集上传用户数据。</li>
@@ -245,6 +245,6 @@ cargo build --release -p metis-desktop --locked
     </div>
   </dialog>
 
-  <script src="app.js"></script>
+  <script src="app.js?v=0.2.0"></script>
 </body>
 </html>

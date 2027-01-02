@@ -7,12 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-02
+
+### Added
+- Choose a workspace per session, relocate unavailable folders, reference workspace files with `@`, and attach external file snapshots.
+- Paste images into the composer, preview them before sending, and edit and resend earlier user messages.
+- Manage multiple providers and switch models from the composer or with `/model`. New profiles include optional Magpie and OpenCode Go presets. The latter includes DeepSeek V4.1 Flash and requires a key.
+- Manage multiple HTTP and local stdio MCP servers, import JSON, review commands before trusting them, and select tools from a discovered catalog.
+- Browse memory and skills in Settings, inspect skill details, and disable individual skills without deleting their files.
+
 ### Changed
 - Settings now fills the main window. The Models tab separates the active model picker from provider configuration and connection testing.
-- Provider setup includes four editable presets, custom endpoints, manual model IDs, and a searchable multi-select model list. Unsaved changes prompt on return.
+- Provider setup supports editable presets, custom endpoints, manual model IDs, and a searchable multi-select model list. Unsaved changes prompt on return.
+- Updated the welcome screen, title bar, composer, and About panel. Added a bilingual website.
+- Batched streaming writes and moved desktop I/O off the UI thread.
+- Agents can read protected configuration files. Writes to these files and access to private runtime data remain blocked.
 
 ### Fixed
 - Testing or listing models for a new or changed endpoint no longer reuses a saved key from another endpoint.
+- Fixed a UTF-8 boundary panic in model command detection and suppressed console windows for Windows release builds and child processes.
+
+### Upgrade
+- Back up the profile and runtime directory with Metis closed. The SQLite schema upgrades from 1 to 4 on first launch. Restore the pre-upgrade backup before returning to v0.1.0.
 
 ## [0.1.0] - 2026-12-31
 

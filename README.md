@@ -51,7 +51,11 @@ docs/                        # 产品、架构、路线图与验收文档
 
 ## 快速开始
 
-环境要求：Windows 10/11、Rust `1.96.0`（仓库内 `rust-toolchain.toml` 已锁定）。
+Windows 10/11 x64 用户可从 [GitHub Releases](https://github.com/trevanzhang/metis/releases/latest) 下载 `metis.exe`，核对同页的 SHA-256 后直接运行。
+
+从 v0.1.0 升级前，请在托盘退出 Metis，备份 `~/.metis/` 和 `%LOCALAPPDATA%\metis\`（自定义路径请备份实际目录）。首次启动会将 SQLite 数据库从版本 1 升至 4。回退到 v0.1.0 前请恢复旧备份。
+
+从源码构建需要 Rust `1.96.0`（仓库内 `rust-toolchain.toml` 已锁定）。
 
 ```powershell
 # 运行全量测试与静态检查

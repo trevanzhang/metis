@@ -1,22 +1,25 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-locale="zh" data-theme="ceramic">
+<html lang="zh-CN" data-theme="ceramic" data-locale="zh">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Metis · a freehand agent</title>
-  <meta name="description" content="Metis（墨提斯）是一款原生 Rust 与 GPUI 打造的极简桌面端 Agent。以简驭繁，随心而动。Minimal harness, practical wisdom.">
+  <title>Metis — 以简驭繁 随心而动</title>
+  <meta name="description" content="Metis 是一款不到 10 MB 的单文件原生桌面 Agent（Rust + GPUI）：添加模型即可用，MIT 开源零遥测；秉承 UNIX 克制哲学，通过标准 SKILL.md 与 MCP 嫁接 Magpie 等专业生态。">
   <meta name="author" content="trevanzhang">
   <meta name="theme-color" content="#F3F4F6">
   <link rel="canonical" href="https://metis.trevan.net/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Metis">
+  <meta property="og:title" content="Metis — 以简驭繁 随心而动">
+  <meta property="og:description" content="Metis 是一款不到 10 MB 的单文件原生桌面 Agent（Rust + GPUI）：添加模型即可用，MIT 开源零遥测；秉承 UNIX 克制哲学，通过标准 SKILL.md 与 MCP 嫁接 Magpie 等专业生态。">
   <meta property="og:url" content="https://metis.trevan.net/">
-  <meta property="og:title" content="Metis · a freehand agent">
-  <meta property="og:description" content="以简驭繁 随心而动 · 原生 Rust 与 GPUI 打造的极简桌面端 Agent。">
-  <meta property="og:image" content="https://metis.trevan.net/assets/welcome-ceramic.png">
+  <meta property="og:image" content="https://metis.trevan.net/assets/og-cover.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
   <meta property="og:locale" content="zh_CN">
   <meta property="og:locale:alternate" content="en_US">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://metis.trevan.net/assets/og-cover.png">
   <link rel="icon" href="assets/favicon.ico" sizes="any">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="icon" href="assets/favicon-dark.svg" type="image/svg+xml" media="(prefers-color-scheme: dark)">
@@ -24,185 +27,174 @@
   <script>
     (function () {
       var root = document.documentElement;
-      var params = new URLSearchParams(window.location.search);
-
-      var themeParam = params.get('theme');
-      var savedTheme = null;
-      try { savedTheme = localStorage.getItem('metis-site-theme'); } catch (_) {}
-      var theme = (themeParam === 'obsidian' || themeParam === 'ceramic')
-        ? themeParam
-        : (savedTheme === 'obsidian' || savedTheme === 'ceramic')
-          ? savedTheme
-          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'obsidian' : 'ceramic');
-      root.setAttribute('data-theme', theme);
-      var themeColor = document.querySelector('meta[name="theme-color"]');
-      if (themeColor) {
-        themeColor.setAttribute('content', theme === 'obsidian' ? '#0D0F12' : '#F3F4F6');
+      function safeGet(key) {
+        try { return window.localStorage.getItem(key); } catch (e) { return null; }
       }
-
-      var langParam = params.get('lang');
-      var savedLang = null;
-      try { savedLang = localStorage.getItem('metis-site-lang'); } catch (_) {}
-      var navLang = (navigator.language || '').toLowerCase();
-      var lang = (langParam === 'zh' || langParam === 'en')
-        ? langParam
-        : (savedLang === 'zh' || savedLang === 'en')
-          ? savedLang
-          : navLang.indexOf('en') === 0
-            ? 'en'
-            : 'zh';
-      root.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en');
+      var params = new URLSearchParams(window.location.search);
+      var qTheme = params.get('theme');
+      var qLang = params.get('lang');
+      var theme = qTheme === 'obsidian' || qTheme === 'ceramic' ? qTheme : safeGet('metis-site-theme');
+      if (theme !== 'obsidian' && theme !== 'ceramic') {
+        theme = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'obsidian' : 'ceramic';
+      }
+      var lang = qLang === 'zh' || qLang === 'en' ? qLang : safeGet('metis-site-lang');
+      if (lang !== 'zh' && lang !== 'en') {
+        lang = (navigator.language || 'zh').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en';
+      }
+      root.setAttribute('data-theme', theme);
       root.setAttribute('data-locale', lang);
+      root.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en');
     })();
   </script>
 </head>
 <body>
   <header class="topbar">
     <div class="container topbar-inner">
-      <a class="brand" href="#top" aria-label="Metis 首页" data-i18n-aria="brandAria">
+      <a class="brand" href="#top" aria-label="Metis">
         <span class="brand-medallion" aria-hidden="true">
-          <img class="mark-ceramic" src="assets/metis-mark.svg" alt="" width="16" height="16">
-          <img class="mark-obsidian" src="assets/metis-mark-dark.svg" alt="" width="16" height="16">
+          <img class="mark-ceramic" src="assets/metis-mark.svg" alt="">
+          <img class="mark-obsidian" src="assets/metis-mark-dark.svg" alt="">
         </span>
-        <span class="brand-wordmark">Metis</span>
-        <span class="brand-version">v0.1.0</span>
+        <span class="wordmark">Metis</span>
+        <span class="version-badge">v0.1.0</span>
         <span class="brand-divider" aria-hidden="true"></span>
         <span class="brand-tagline">a freehand agent</span>
       </a>
-
-      <nav class="topnav" aria-label="主导航" data-i18n-aria="navAria">
-        <a href="#showcase" data-i18n="navShowcase">界面</a>
-        <a href="#principles" data-i18n="navPrinciples">理念</a>
-        <a href="#quickstart" data-i18n="navQuickstart">开始使用</a>
-        <div class="lang-toggle" role="group" aria-label="切换语言" data-i18n-aria="langToggleAria">
-          <button class="lang-btn is-active" type="button" data-lang="zh" aria-pressed="true" lang="zh-CN">中</button>
-          <button class="lang-btn" type="button" data-lang="en" aria-pressed="false" lang="en">EN</button>
+      <nav class="top-nav" data-i18n-aria="nav.aria" aria-label="主导航">
+        <a href="#showcase" data-i18n="nav.showcase">界面</a>
+        <a href="#capabilities" data-i18n="nav.capabilities">能力</a>
+        <a href="#principles" data-i18n="nav.principles">理念</a>
+        <a href="#quickstart" data-i18n="nav.quickstart">开始使用</a>
+      </nav>
+      <div class="top-controls">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button type="button" class="lang-btn" data-lang="zh" aria-pressed="true">中</button>
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
         </div>
-        <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换银白陶瓷与黑曜石主题" data-i18n-aria="themeToggleAria">
-          <span class="theme-dot" aria-hidden="true"></span>
+        <button type="button" id="theme-toggle" class="theme-toggle" aria-label="切换主题" data-i18n-aria="theme.aria">
+          <span class="theme-swatch" aria-hidden="true"></span>
           <span id="theme-label">银白陶瓷</span>
         </button>
-      </nav>
+      </div>
     </div>
   </header>
 
   <main id="top">
-    <section class="hero">
+    <section class="hero container">
       <div class="hero-watermark" aria-hidden="true">
         <img class="mark-ceramic" src="assets/metis-mark.svg" alt="">
         <img class="mark-obsidian" src="assets/metis-mark-dark.svg" alt="">
       </div>
-
-      <div class="container hero-content">
-        <h1 class="hero-zh">以简驭繁&nbsp;&nbsp;随心而动</h1>
-        <p class="hero-en">Minimal harness&nbsp;&nbsp;&nbsp;Practical wisdom</p>
-        <p class="hero-lead" data-i18n="heroLead">
-          原生 Rust 与 GPUI 打造的极简桌面端 Agent。四个内置原语，文件优先的长期记忆与开放技能生态，按需挂载 MCP，随唤随用。
-        </p>
-
-        <div class="hero-actions">
-          <a class="btn btn-primary" href="#quickstart" data-i18n="ctaPrimary">从源码构建</a>
-          <a class="btn btn-secondary" href="#showcase" data-i18n="ctaSecondary">查看界面</a>
+      <div class="hero-content">
+        <h1 class="hero-motto">以简驭繁&nbsp;&nbsp;随心而动</h1>
+        <p class="hero-motto-en">Minimal harness &nbsp; Practical wisdom</p>
+        <p class="hero-lead" data-i18n="hero.lead">墨提斯（Μῆτις）代表顺势而为的实践智慧。以此为名，Metis 用不到 10 MB 的极简原生单文件替你卸下繁杂配置——只需添一个模型，让思考回归模型，让工具随唤随走。</p>
+        <div class="hero-ctas">
+          <a class="btn btn-primary" href="#quickstart" data-i18n="hero.ctaPrimary">从源码构建</a>
+          <a class="btn btn-secondary" href="#showcase" data-i18n="hero.ctaSecondary">查看界面</a>
         </div>
       </div>
     </section>
 
-    <section id="showcase" class="showcase">
-      <div class="container">
-        <div class="section-head">
-          <h2 data-i18n="showcaseTitle">克制于表，灵动于里</h2>
-          <p data-i18n="showcaseSub">默认延续对话，无多余脚手架与干扰弹窗。点击任意界面可放大细看。</p>
-        </div>
-
-        <div class="gallery">
-          <figure class="shot-figure">
-            <button class="shot-frame" type="button" data-zoom-caption="欢迎页：正圆品牌徽章、底层狐狸暗纹与无标点双语 Slogan" data-i18n-zoom="shot1Zoom">
-              <img
-                id="welcome-shot"
-                class="shot-img"
-                src="assets/welcome-ceramic.png"
-                data-ceramic="assets/welcome-ceramic.png"
-                data-obsidian="assets/welcome-obsidian.png"
-                alt="Metis 桌面端欢迎页，展示正圆狐狸徽章、底层暗纹与以简驭繁随心而动标语"
-                data-i18n-alt="shot1Alt"
-                loading="eager"
-              >
-            </button>
-            <figcaption class="shot-caption">
-              <h3 data-i18n="shot1Title">静候一念</h3>
-              <p data-i18n="shot1Desc">呼出即空白画布与「随心输入」，没有角色选择器，也没有推销式引导按钮。</p>
-            </figcaption>
-          </figure>
-
-          <figure class="shot-figure">
-            <button class="shot-frame" type="button" data-zoom-caption="对话态：独立身份边界与退入纸底的 Metis 暗纹" data-i18n-zoom="shot2Zoom">
-              <img
-                class="shot-img"
-                src="assets/conversation-ceramic.png"
-                alt="Metis 桌面端真实对话界面，回答自身身份、主目录与访问模式，背景透出淡狐狸暗纹"
-                data-i18n-alt="shot2Alt"
-                loading="eager"
-              >
-            </button>
-            <figcaption class="shot-caption">
-              <h3 data-i18n="shot2Title">它永远是它自己</h3>
-              <p data-i18n="shot2Desc">独立主目录与清晰安全边界，开始对话后狐狸暗纹自然退入纸底，阅读零干扰。</p>
-            </figcaption>
-          </figure>
-        </div>
+    <section id="showcase" class="section container">
+      <div class="section-head">
+        <h2 data-i18n="showcase.title">优雅克制，随用随走</h2>
+        <p class="section-sub" data-i18n="showcase.sub">没有多如牛毛的配置项，也没有让人发怵的界面迷宫——极简布局一看就会，开箱就用。点击窗口放大细看，切换右上角主题即可对照双外观。</p>
       </div>
-    </section>
-
-    <section id="principles" class="principles">
-      <div class="container">
-        <div class="section-head">
-          <h2 data-i18n="principlesTitle">把推理还给模型，把边界留给宿主</h2>
-          <p data-i18n="principlesSub">随着模型能力持续提升，宿主越克制，Agent 越能自由施展。</p>
-        </div>
-
-        <div class="principle-grid">
-          <article class="principle-item">
-            <h3 data-i18n="p1Title">四原语内核</h3>
-            <p data-i18n-html="p1Body">
-              内置工具冻结为 <code>read_file</code>、<code>write_file</code>、<code>edit_file</code>、<code>shell</code>。不堆砌硬编码路由与窄口径小工具，把拆解与权变交给模型本身。
-            </p>
-          </article>
-
-          <article class="principle-item">
-            <h3 data-i18n="p2Title">文件优先的记忆与技能</h3>
-            <p data-i18n-html="p2Body">
-              <code>SOUL.md</code>、<code>MEMORY.md</code> 与标准 <code>SKILL.md</code> 全部以人类可直接阅读编辑的纯 Markdown 存放在 <code>~/.metis/</code>，自动兼容公共目录 <code>~/.agents/skills</code>，并由宿主提供脱敏、防误删与撤销历史。
-            </p>
-          </article>
-
-          <article class="principle-item">
-            <h3 data-i18n="p3Title">原生轻量与硬边界</h3>
-            <p data-i18n-html="p3Body">
-              基于 Rust、GPUI 与 yoagent 构建单一原生可执行文件，无 Electron 或脚本运行时。支持「限制访问 / 完全访问」一键切换，凭据仅存系统凭据库，配置与数据库始终受硬保护。
-            </p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section id="quickstart" class="quickstart">
-      <div class="container quickstart-inner">
-        <div class="quickstart-copy">
-          <h2 data-i18n="quickstartTitle">在 Windows 上从源码构建</h2>
-          <p data-i18n-html="quickstartBody">
-            需要 Rust <code>1.96.0</code>。构建完成后启动 <code>metis.exe</code>，按下默认全局热键 <code>Alt + Shift + X</code> 即可随时呼出，在右上角设置中填入 OpenAI Compatible 模型配置即可使用。
-          </p>
-          <p class="quickstart-meta" data-i18n-html="quickstartMeta">
-            数据目录 <code>~/.metis/</code> · 公共技能 <code>~/.agents/skills/</code> · MIT 开源协议
-          </p>
-        </div>
-
-        <div class="code-panel">
-          <div class="code-head">
-            <span>PowerShell</span>
-            <button id="copy-cmd" class="copy-btn" type="button">复制命令</button>
+      <div class="stage">
+        <div class="stage-visual" id="stage-panel" role="tabpanel">
+          <button type="button" class="shot-frame" id="stage-frame" data-i18n-aria="stage.frameAria" aria-label="放大查看当前界面">
+            <img id="stage-image" src="assets/welcome-ceramic.png" width="864" height="1296" alt="" fetchpriority="high">
+          </button>
+          <div class="shot-caption-bar">
+            <span data-i18n="stage.zoomHint">点击窗口放大</span>
+            <span class="caption-dot" aria-hidden="true">·</span>
+            <span data-i18n="stage.compareHint">右上角切换双主题</span>
           </div>
-          <pre><code id="build-cmd">cargo build --release -p metis-desktop --locked
+          <div class="stage-mobile-caption">
+            <h3 id="mobile-scene-title">静候一念</h3>
+            <p id="mobile-scene-desc"></p>
+          </div>
+        </div>
+        <div class="scene-rail" id="scene-rail" role="tablist" aria-orientation="vertical" data-i18n-aria="stage.railLabel" aria-label="界面场景"></div>
+      </div>
+    </section>
+
+    <section id="capabilities" class="section container">
+      <div class="section-head">
+        <h2 data-i18n="capabilities.title">为什么顺手</h2>
+      </div>
+      <div class="hairline-grid capabilities-grid">
+        <article class="hairline-item">
+          <h3 data-i18n="cap.1.title">不到 10 MB 单文件，小身材大能量</h3>
+          <p data-i18n-html="cap.1.body">无安装包、无 Electron 与脚本运行时，单个原生可执行文件双击即跑；以 4 个核心原语配合模型，释放堪比 Claude Code 与 Codex 的本地执行与协作能力。</p>
+        </article>
+        <article class="hairline-item">
+          <h3 data-i18n="cap.2.title">无繁杂配置，一看就会、开箱就用</h3>
+          <p data-i18n-html="cap.2.body">没有令人发怵的参数墙与多如牛毛的开关，除添加模型外无需折腾任何配置。极简界面让新手打开就会用，同时也自然兼容 <code>/</code> 命令、<code>@</code> 文件引用与剪贴板图片（<code>#图片1</code>）等主流习惯。</p>
+        </article>
+        <article class="hairline-item">
+          <h3 data-i18n="cap.3.title">常驻后台，随唤随走</h3>
+          <p data-i18n-html="cap.3.body">极低开销静默驻留托盘，按 <code>Alt + Shift + X</code> 随时呼出续聊、用完即隐不中断后台任务；支持流式排队、<code>Ctrl + Enter</code> 实时纠偏与历史提问原地修订。</p>
+        </article>
+        <article class="hairline-item">
+          <h3 data-i18n="cap.4.title">开源透明，无后门、无遥测</h3>
+          <p data-i18n-html="cap.4.body">MIT 开源，基于 Rust 与 GPUI 的跨平台原生架构（首发 Windows，持续补齐 macOS / Linux）。零埋点、零遥测，绝不收集或上传任何用户数据，凭据仅存系统凭据库。</p>
+        </article>
+        <article class="hairline-item">
+          <h3 data-i18n="cap.5.title">UNIX 哲学，主动嫁接专业生态</h3>
+          <p data-i18n-html="cap.5.body">克制有边界，只把桌面工具本身做好，不造封闭大平台。专业的事交给专业工具——通过标准 <code>SKILL.md</code> 与 MCP 主动对接 <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> 等成熟基础设施，工具逐项白名单授权。</p>
+        </article>
+        <article class="hairline-item">
+          <h3 data-i18n="cap.6.title">优雅克制，颜值与手感在线</h3>
+          <p data-i18n-html="cap.6.body">G5 银白陶瓷与黑曜石双主题随系统切换，GPU 直绘丝滑响应，内置 CJK 标点避头尾与精准选区；<code>SOUL.md</code>、<code>MEMORY.md</code> 与 <code>memory/</code> 全部纯文本本地留存、支持一键撤销。</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="principles" class="section container">
+      <div class="section-head">
+        <h2 data-i18n="principles.title">秉承 UNIX 哲学：把推理还给模型，把边界留给宿主</h2>
+        <p class="section-sub" data-i18n="principles.sub">只做好一件事，把复杂留给分层协作与开放生态，把确定性与隐私留给本地宿主。</p>
+      </div>
+      <div class="hairline-grid principles-grid">
+        <article class="hairline-item">
+          <h3 data-i18n="prin.1.title">四原语内核</h3>
+          <p data-i18n-html="prin.1.body">冻结 <code>read_file</code>、<code>write_file</code>、<code>edit_file</code>、<code>shell</code> 四个通用原语，不为单一场景堆叠窄工具。工具面越克制，模型越能施展与顶级编码 Agent 同等的应变力。</p>
+        </article>
+        <article class="hairline-item">
+          <h3 data-i18n="prin.2.title">分层协作，拥抱主流习惯</h3>
+          <p data-i18n-html="prin.2.body">专业的事交给专业的工具。记忆是可读可编辑的 Markdown，技能是社区通用的 <code>SKILL.md</code>（直连 <code>~/.agents/skills</code>），外部服务经 MCP 交给 <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> 等基础设施统一路由，绝不绑架你的工作流。</p>
+        </article>
+        <article class="hairline-item">
+          <h3 data-i18n="prin.3.title">纯粹工具，隐私零妥协</h3>
+          <p data-i18n-html="prin.3.body">没有账号体系、没有云端中转、没有遥测上报。宿主只守住文件沙箱、系统凭据隔离与进程树回收，你的数据只存在于本机与你亲手配置的模型接口之间。</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section container">
+      <div class="section-head">
+        <h2 data-i18n="quickstart.title">获取不到 10 MB 的单文件程序</h2>
+      </div>
+      <div class="quickstart-grid">
+        <div class="quickstart-notes">
+          <p data-i18n-html="quickstart.lead">当前首发支持 Windows（跨平台持续演进中）。准备 <code>Rust 1.96.0</code> 与 PowerShell，执行右侧四行命令即可编出单一原生 <code>metis.exe</code>，无安装包、拷到任意位置双击即用。</p>
+          <ul class="note-list">
+            <li data-i18n-html="quickstart.note1">首次打开只需点击右上角<strong>设置齿轮</strong>添加一个模型（内置 DeepSeek、OpenAI、OpenRouter、阿里云百炼预设），此外无需任何特别配置。</li>
+            <li data-i18n-html="quickstart.note2">常驻系统托盘，按 <code>Alt + Shift + X</code> 随唤随走；隐藏不中断后台任务。</li>
+            <li data-i18n-html="quickstart.note3">如需联网搜索、笔记或日历等扩展，可在「MCP」页按需挂载 <a class="inline-link" href="https://usemagpie.ai/docs/zh/mcp-router" target="_blank" rel="noopener noreferrer">Magpie</a> 等服务，并逐项勾选允许调用的工具。</li>
+            <li data-i18n-html="quickstart.note4">MIT 开源、无后门无遥测，API Key 与 MCP Token 仅写入 Windows Credential Manager，绝不收集上传用户数据。</li>
+          </ul>
+        </div>
+        <div class="code-panel">
+          <div class="code-header">
+            <span class="code-label">PowerShell</span>
+            <button type="button" id="copy-btn" class="copy-btn" data-i18n-aria="quickstart.copyAria" aria-label="复制构建命令">复制</button>
+          </div>
+          <pre><code id="build-cmd">git clone https://github.com/trevanzhang/metis.git
+cd metis
+cargo build --release -p metis-desktop --locked
 .\target\release\metis.exe</code></pre>
         </div>
       </div>
@@ -212,32 +204,44 @@
   <footer class="footer">
     <div class="container footer-inner">
       <div class="footer-brand">
-        <span class="brand-medallion brand-medallion-sm" aria-hidden="true">
-          <img class="mark-ceramic" src="assets/metis-mark.svg" alt="" width="13" height="13">
-          <img class="mark-obsidian" src="assets/metis-mark-dark.svg" alt="" width="13" height="13">
+        <span class="brand-medallion" aria-hidden="true">
+          <img class="mark-ceramic" src="assets/metis-mark.svg" alt="">
+          <img class="mark-obsidian" src="assets/metis-mark-dark.svg" alt="">
         </span>
-        <span class="footer-title">Metis</span>
-        <span class="brand-divider" aria-hidden="true"></span>
-        <span class="footer-license">
-          MIT License · Created by
-          <a class="footer-author" href="https://github.com/trevanzhang" target="_blank" rel="noopener noreferrer">TrevanZhang</a>
+        <span class="wordmark">Metis</span>
+        <span class="footer-meta">
+          <span>MIT License</span>
+          <span aria-hidden="true">·</span>
+          <a href="https://github.com/trevanzhang" target="_blank" rel="noopener">TrevanZhang</a>
         </span>
       </div>
-
-      <nav class="footer-links" aria-label="页脚链接" data-i18n-aria="footerNavAria">
-        <a href="https://github.com/trevanzhang/metis" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="https://neopad.trevan.net" target="_blank" rel="noopener noreferrer">NeoPad</a>
-      </nav>
-
-      <p class="footer-credits" data-i18n="footerCredits">基于 GPUI、yoagent、Agent Skills 与 MCP 构建</p>
+      <div class="footer-links">
+        <a href="https://github.com/trevanzhang/metis" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://neopad.trevan.net" target="_blank" rel="noopener">NeoPad</a>
+      </div>
     </div>
+    <div class="container footer-credits" data-i18n="footer.credits">基于 GPUI、yoagent、Agent Skills 与 MCP 构建</div>
   </footer>
 
-  <dialog id="lightbox" class="lightbox" aria-label="界面放大预览" data-i18n-aria="lightboxAria">
-    <div class="lightbox-body">
-      <button id="lightbox-close" class="lightbox-close" type="button" aria-label="关闭预览" data-i18n-aria="lightboxCloseAria" data-i18n="lightboxClose">关闭</button>
-      <img id="lightbox-img" src="" alt="">
-      <p id="lightbox-caption"></p>
+  <dialog id="lightbox" aria-labelledby="lightbox-title">
+    <div class="lb-panel">
+      <div class="lb-topbar">
+        <div class="lb-heading">
+          <h3 id="lightbox-title">静候一念</h3>
+          <span id="lightbox-counter" class="lb-counter">1 / 5</span>
+        </div>
+        <button type="button" id="lightbox-close" class="lb-close" data-i18n-aria="lightbox.closeAria" aria-label="关闭大图">×</button>
+      </div>
+      <div class="lb-figure-wrap">
+        <img id="lightbox-img" src="assets/welcome-ceramic.png" width="864" height="1296" alt="">
+      </div>
+      <div class="lb-bottombar">
+        <p id="lightbox-caption" class="lb-caption"></p>
+        <div class="lb-nav">
+          <button type="button" id="lightbox-prev" class="lb-nav-btn" data-i18n="lightbox.prev">上一张</button>
+          <button type="button" id="lightbox-next" class="lb-nav-btn" data-i18n="lightbox.next">下一张</button>
+        </div>
+      </div>
     </div>
   </dialog>
 

@@ -2415,7 +2415,8 @@ impl MetisView {
     fn mask_field(&self, field: FieldId) -> bool {
         field.is_masked()
             && !((field == FieldId::ModelApiKey && self.panel.reveal)
-                || (field == FieldId::McpToken && self.mcp_panel.reveal))
+                || (field == FieldId::McpToken && self.mcp_panel.reveal)
+                || (matches!(field, FieldId::McpEnvValue(_)) && self.mcp_panel.reveal_env))
     }
     fn field_accepts_input(&self, field: FieldId) -> bool {
         if self.hotkey_capture {
@@ -2442,7 +2443,13 @@ impl MetisView {
             FieldId::McpServerName
             | FieldId::McpEndpoint
             | FieldId::McpToken
-            | FieldId::McpAllowedTools => {
+            | FieldId::McpAllowedTools
+            | FieldId::McpCommand
+            | FieldId::McpCwd
+            | FieldId::McpArg(_)
+            | FieldId::McpEnvKey(_)
+            | FieldId::McpEnvValue(_)
+            | FieldId::McpImportJson => {
                 self.temporary_card == Some(TemporaryCard::Settings)
                     && self.settings_tab == SettingsTab::Mcp
                     && self.mcp_panel.accepts(field)
@@ -2481,7 +2488,14 @@ impl MetisView {
         let layout = build_input_layout(window, &self.input, INPUT_PLACEHOLDER, width);
         self.input.ensure_cursor_visible(&layout);
         self.input_layout = Some(layout);
-        for field in FieldId::FORM_FIELDS {
+        let form_fields: Vec<FieldId> = self.fields.keys().copied().collect();
+        for field in form_fields {
+            if let Some((kind, index)) = field.mcp_dynamic_index()
+                && !self.mcp_dynamic_field_in_use(kind, index)
+            {
+                self.field_layouts.remove(&field);
+                continue;
+            }
             let form_width = field_width(field, f32::from(viewport.width));
             let masked = self.mask_field(field);
             let Some(state) = self.fields.get_mut(&field) else {
@@ -2825,10 +2839,7 @@ impl MetisView {
                 self.settings_error = None;
                 self.settings_info = None;
             }
-            if matches!(
-                field,
-                FieldId::McpServerName | FieldId::McpEndpoint | FieldId::McpToken
-            ) {
+            if field.is_mcp_field() {
                 self.mcp_after_field_changed(field);
             }
         }
@@ -2893,7 +2904,7 @@ impl MetisView {
         let element = self.input_element_for(field, window, cx);
         let focused = self.active_field == field && self.field_accepts_input(field);
         div()
-            .id(field.element_id())
+            .id(field.element_id_shared())
             .w_full()
             .flex()
             .flex_col()
@@ -10497,6 +10508,12 @@ fn field_width(field: FieldId, window_width: f32) -> Pixels {
         | FieldId::McpEndpoint
         | FieldId::McpToken
         | FieldId::McpAllowedTools
+        | FieldId::McpCommand
+        | FieldId::McpCwd
+        | FieldId::McpArg(_)
+        | FieldId::McpEnvKey(_)
+        | FieldId::McpEnvValue(_)
+        | FieldId::McpImportJson
         | FieldId::MemoryFilter
         | FieldId::SkillFilter => px((window_width - 90.).max(120.)),
         _ => form_field_text_width(window_width),

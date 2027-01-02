@@ -20,6 +20,12 @@ pub enum FieldId {
     McpEndpoint,
     McpToken,
     McpAllowedTools,
+    McpCommand,
+    McpCwd,
+    McpArg(usize),
+    McpEnvKey(usize),
+    McpEnvValue(usize),
+    McpImportJson,
     TranslateInput,
     MemoryFactInput,
     MemoryFilter,
@@ -59,14 +65,58 @@ impl FieldId {
         FieldId::SkillFilter,
     ];
 
+    /// Maximum editable argv / env rows in the desktop form (pre-allocated
+    /// `InputState` pool; unused indices never build layouts).
+    pub const MAX_MCP_EDIT_ROWS: usize = 64;
+
+    pub fn all_form_fields() -> Vec<FieldId> {
+        let mut fields = FieldId::FORM_FIELDS.to_vec();
+        fields.extend([FieldId::McpCommand, FieldId::McpCwd, FieldId::McpImportJson]);
+        for index in 0..FieldId::MAX_MCP_EDIT_ROWS {
+            fields.push(FieldId::McpArg(index));
+            fields.push(FieldId::McpEnvKey(index));
+            fields.push(FieldId::McpEnvValue(index));
+        }
+        fields
+    }
+
+    pub fn mcp_dynamic_index(self) -> Option<(u8, usize)> {
+        match self {
+            FieldId::McpArg(index) => Some((0, index)),
+            FieldId::McpEnvKey(index) => Some((1, index)),
+            FieldId::McpEnvValue(index) => Some((2, index)),
+            _ => None,
+        }
+    }
+
+    pub fn is_mcp_field(self) -> bool {
+        matches!(
+            self,
+            FieldId::McpServerName
+                | FieldId::McpEndpoint
+                | FieldId::McpToken
+                | FieldId::McpAllowedTools
+                | FieldId::McpCommand
+                | FieldId::McpCwd
+                | FieldId::McpArg(_)
+                | FieldId::McpEnvKey(_)
+                | FieldId::McpEnvValue(_)
+                | FieldId::McpImportJson
+        )
+    }
+
     pub fn is_masked(self) -> bool {
-        matches!(self, FieldId::ModelApiKey | FieldId::McpToken)
+        matches!(
+            self,
+            FieldId::ModelApiKey | FieldId::McpToken | FieldId::McpEnvValue(_)
+        )
     }
 
     pub fn max_lines(self) -> usize {
         match self {
             FieldId::Composer => 6,
             FieldId::MessageEdit => 8,
+            FieldId::McpImportJson => 8,
             FieldId::TranslateInput => 5,
             _ => 1,
         }
@@ -93,11 +143,29 @@ impl FieldId {
             FieldId::McpEndpoint => "http://127.0.0.1:8787/mcp",
             FieldId::McpToken => "输入 Bearer Token（可选）",
             FieldId::McpAllowedTools => "搜索工具名称或描述…",
+            FieldId::McpCommand => "npx、uvx、python 或程序完整路径",
+            FieldId::McpCwd => "可选：绝对工作目录（如 D:\\work\\mcp）",
+            FieldId::McpArg(_) => "单个参数（保留空格、引号或空参数）",
+            FieldId::McpEnvKey(_) => "变量名，如 API_TOKEN",
+            FieldId::McpEnvValue(_) => "留空保留已保存值；新变量须填写",
+            FieldId::McpImportJson => "粘贴 {\"mcpServers\": { ... }} 格式的 JSON 配置",
             FieldId::TranslateInput => "输入要翻译的文本（不进入主会话历史）",
             FieldId::MemoryFactInput => "输入一条长期记忆",
             FieldId::MemoryFilter => "筛选记忆内容或日期…",
             FieldId::SkillFilter => "搜索技能名称或描述…",
         }
+    }
+
+    pub fn element_id_shared(self) -> gpui::SharedString {
+        if let Some((kind, index)) = self.mcp_dynamic_index() {
+            let prefix = match kind {
+                0 => "field-mcp-arg-",
+                1 => "field-mcp-env-key-",
+                _ => "field-mcp-env-value-",
+            };
+            return gpui::SharedString::from(format!("{prefix}{index}"));
+        }
+        gpui::SharedString::from(self.element_id())
     }
 
     pub fn element_id(self) -> &'static str {
@@ -113,6 +181,12 @@ impl FieldId {
             FieldId::McpEndpoint => "field-mcp-endpoint",
             FieldId::McpToken => "field-mcp-token",
             FieldId::McpAllowedTools => "field-mcp-allowed-tools",
+            FieldId::McpCommand => "field-mcp-command",
+            FieldId::McpCwd => "field-mcp-cwd",
+            FieldId::McpArg(_) => "field-mcp-arg",
+            FieldId::McpEnvKey(_) => "field-mcp-env-key",
+            FieldId::McpEnvValue(_) => "field-mcp-env-value",
+            FieldId::McpImportJson => "field-mcp-import-json",
             FieldId::TranslateInput => "field-translate-input",
             FieldId::MemoryFactInput => "field-memory-fact-input",
             FieldId::MemoryFilter => "field-memory-filter",
@@ -156,7 +230,7 @@ pub fn content_byte_for_display(content: &str, display_byte: usize, masked: bool
 }
 
 pub fn empty_form_fields() -> Vec<(FieldId, InputState)> {
-    FieldId::FORM_FIELDS
+    FieldId::all_form_fields()
         .iter()
         .map(|field| (*field, InputState::new()))
         .collect()

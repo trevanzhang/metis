@@ -48,6 +48,13 @@ fn tool_list() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {}}
         }));
     }
+    if allowed("exec_probe") {
+        tools.push(json!({
+            "name": "exec_probe",
+            "description": "Return the process working directory and argv",
+            "inputSchema": {"type": "object", "properties": {}}
+        }));
+    }
     if allowed("hidden_admin") {
         tools.push(json!({
             "name": "hidden_admin",
@@ -111,6 +118,21 @@ fn call_tool(params: &Value) -> Value {
                 vars.insert(key, Value::String(value));
             }
             tool_text(Value::Object(vars).to_string(), false)
+        }
+        "exec_probe" => {
+            let cwd = std::env::current_dir()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let argv: Vec<String> = std::env::args().collect();
+            tool_text(
+                json!({
+                    "cwd": cwd,
+                    "argv": argv,
+                    "pid": std::process::id(),
+                })
+                .to_string(),
+                false,
+            )
         }
         "hidden_admin" => tool_text("hidden_admin must not be reachable".to_string(), true),
         _ => tool_text(format!("unknown tool: {name}"), true),

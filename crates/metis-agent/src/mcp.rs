@@ -12,6 +12,7 @@
 //!   `McpToolSource` paths are never used.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -110,7 +111,7 @@ pub fn apply_sanitized_env(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum McpTransportConfig {
     Http {
         url: String,
@@ -119,16 +120,56 @@ pub enum McpTransportConfig {
     Stdio {
         command: String,
         args: Vec<String>,
+        /// Secret-bearing environment values (stored in Windows Credential
+        /// Manager on desktop and injected only at spawn). Redacted in Debug.
         env: HashMap<String, String>,
         inherit_env: Vec<String>,
+        /// Optional absolute working directory for the child process.
+        cwd: Option<PathBuf>,
     },
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for McpTransportConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http { url, bearer_token } => f
+                .debug_struct("Http")
+                .field("url", url)
+                .field("bearer_token", bearer_token)
+                .finish(),
+            Self::Stdio {
+                command,
+                args,
+                env,
+                inherit_env,
+                cwd,
+            } => f
+                .debug_struct("Stdio")
+                .field("command", command)
+                .field("args", args)
+                .field("env_keys", &env.keys().collect::<Vec<_>>())
+                .field("inherit_env", inherit_env)
+                .field("cwd", cwd)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct McpServerConfig {
     pub name: String,
     pub transport: McpTransportConfig,
     pub call_timeout: Duration,
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerConfig")
+            .field("name", &self.name)
+            .field("transport", &self.transport)
+            .field("call_timeout", &self.call_timeout)
+            .finish()
+    }
 }
 
 impl McpServerConfig {
@@ -166,6 +207,7 @@ impl McpServerConfig {
                 args,
                 env: HashMap::new(),
                 inherit_env: Vec::new(),
+                cwd: None,
             },
             call_timeout: Duration::from_secs(30),
         }
@@ -188,6 +230,13 @@ impl McpServerConfig {
     pub fn with_inherit_env(mut self, names: &[&str]) -> Self {
         if let McpTransportConfig::Stdio { inherit_env, .. } = &mut self.transport {
             inherit_env.extend(names.iter().map(|name| (*name).to_string()));
+        }
+        self
+    }
+
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        if let McpTransportConfig::Stdio { cwd: slot, .. } = &mut self.transport {
+            *slot = Some(cwd.into());
         }
         self
     }
@@ -741,10 +790,12 @@ async fn build_client(
             args,
             env,
             inherit_env,
+            cwd,
         } => {
-            let transport = JobStdioTransport::spawn(command, args, env, inherit_env)
-                .await
-                .map_err(map_connect_error)?;
+            let transport =
+                JobStdioTransport::spawn_with_cwd(command, args, env, inherit_env, cwd.as_deref())
+                    .await
+                    .map_err(map_connect_error)?;
             let mut client = McpClient::from_transport(Box::new(transport));
             let info = client.initialize().await.map_err(map_connect_error)?;
             Ok((client, Some(info)))
@@ -801,6 +852,142 @@ struct SharedStdio {
     stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+/// Validate one explicit environment variable name (value is never read or
+/// echoed in error messages).
+fn validate_explicit_env_key(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.trim() != name || name.chars().any(|ch| ch == '=' || ch.is_control())
+    {
+        return Err(format!(
+            "环境变量名无效（不能为空、含首尾空白、= 或控制字符）：{name}"
+        ));
+    }
+    Ok(())
+}
+
+fn path_extensions() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        let mut exts: Vec<String> = raw
+            .split(';')
+            .map(|part| part.trim().to_string())
+            .filter(|part| part.starts_with('.') && !part.contains(['/', '\\', '\0']))
+            .collect();
+        for required in [".exe", ".cmd", ".bat", ".com"] {
+            if !exts.iter().any(|e| e.eq_ignore_ascii_case(required)) {
+                exts.push(required.to_string());
+            }
+        }
+        exts
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Resolve a user-supplied stdio program (bare name like `npx`/`uvx`/`python`
+/// or an explicit `.exe`/`.cmd` path) to an executable file path.
+///
+/// On Windows Rust's `Command::new("npx")` does not search `PATHEXT` for
+/// `.cmd` shims, so we resolve PATH + PATHEXT ourselves and then pass the
+/// concrete file to `Command` (which safely escapes `.cmd` arguments without a
+/// user-built shell string).
+/// Bare command names never search `cwd` (prevents same-name binary planting
+/// in the working directory); only explicit relative paths (containing a path
+/// separator) resolve against `cwd`.
+fn resolve_program_in_dirs(
+    trimmed: &str,
+    raw: &Path,
+    dirs: &[PathBuf],
+    exts: &[String],
+) -> Option<PathBuf> {
+    let has_extension = raw.extension().is_some();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if has_extension {
+            let candidate = dir.join(raw);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        } else {
+            // PATHEXT first: prefer `npx.cmd` / `python.exe` over extensionless
+            // POSIX shell shims installed alongside them.
+            for ext in exts {
+                let candidate = dir.join(format!("{trimmed}{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            let bare = dir.join(raw);
+            if bare.is_file() {
+                return Some(bare);
+            }
+        }
+    }
+    None
+}
+
+/// Extract only absolute, non-empty directories from a PATH value so relative
+/// entries (e.g. `.` or `./bin`) can never bind a bare command to an arbitrary
+/// child working directory.
+fn trusted_path_dirs_from(path_env: &std::ffi::OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(path_env)
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+        .collect()
+}
+
+pub fn resolve_stdio_program(command: &str, cwd: Option<&Path>) -> Result<PathBuf, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err("stdio 程序路径不能为空，且不能包含 NUL 或控制字符".to_string());
+    }
+    let raw = Path::new(trimmed);
+    let has_separator = trimmed.contains('/') || trimmed.contains('\\');
+    if has_separator
+        || raw.is_absolute()
+        || matches!(
+            raw.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
+        let base = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else if let Some(dir) = cwd {
+            dir.join(raw)
+        } else {
+            std::env::current_dir()
+                .map(|dir| dir.join(raw))
+                .unwrap_or_else(|_| raw.to_path_buf())
+        };
+        if base.is_file() {
+            return Ok(base);
+        }
+        if base.extension().is_none() {
+            for ext in path_extensions() {
+                let mut candidate = base.clone().into_os_string();
+                candidate.push(&ext);
+                let candidate = PathBuf::from(candidate);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        return Err(format!("指定的 stdio 程序文件不存在：{}", base.display()));
+    }
+
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = trusted_path_dirs_from(&path_env);
+    if let Some(found) = resolve_program_in_dirs(trimmed, raw, &dirs, &path_extensions()) {
+        return Ok(found);
+    }
+    Err(format!(
+        "在 PATH 中找不到 stdio 程序 '{trimmed}'，请确认已安装并加入 PATH，或填写完整路径"
+    ))
+}
+
 /// Newline-delimited JSON-RPC over a child process's stdin/stdout.
 ///
 /// On Windows the child is assigned to a Job Object created with
@@ -823,12 +1010,56 @@ impl JobStdioTransport {
         env: &HashMap<String, String>,
         inherit_env: &[String],
     ) -> Result<Self, McpError> {
-        let mut cmd = Command::new(command);
+        Self::spawn_with_cwd(command, args, env, inherit_env, None).await
+    }
+
+    pub async fn spawn_with_cwd(
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        inherit_env: &[String],
+        cwd: Option<&Path>,
+    ) -> Result<Self, McpError> {
+        let program = resolve_stdio_program(command, cwd).map_err(McpError::Transport)?;
+        for key in env.keys() {
+            if let Err(error) = validate_explicit_env_key(key) {
+                return Err(McpError::Transport(error));
+            }
+        }
+        let working_dir = match cwd {
+            Some(dir) => {
+                let trimmed = dir.to_string_lossy();
+                if trimmed.trim().is_empty() || !dir.is_absolute() || !dir.is_dir() {
+                    return Err(McpError::Transport(format!(
+                        "stdio 工作目录不存在、不是文件夹或不是绝对路径：{}",
+                        dir.display()
+                    )));
+                }
+                Some(dir.to_path_buf())
+            }
+            None => None,
+        };
+        let is_batch = program
+            .extension()
+            .map(|ext| {
+                let ext = ext.to_string_lossy().to_ascii_lowercase();
+                ext == "cmd" || ext == "bat"
+            })
+            .unwrap_or(false);
+
+        // Pass the resolved program path and each argv element directly to
+        // `tokio::process::Command` (no shell string concatenation). On Windows
+        // std handles `.cmd`/`.bat` wrappers with batch-safe escaping and
+        // rejects control characters that cannot be escaped safely.
+        let mut cmd = Command::new(&program);
         cmd.args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if let Some(dir) = &working_dir {
+            cmd.current_dir(dir);
+        }
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -836,7 +1067,17 @@ impl JobStdioTransport {
         }
         apply_sanitized_env(&mut cmd, env, inherit_env);
         let mut child = cmd.spawn().map_err(|e| {
-            McpError::Transport(format!("failed to spawn stdio MCP server '{command}': {e}"))
+            let display_name = program
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "stdio-server".to_string());
+            if is_batch && e.kind() == std::io::ErrorKind::InvalidInput {
+                McpError::Transport(format!(
+                    "批处理包装脚本 '{display_name}' 的参数包含无法安全传递的字符（如换行）：{e}"
+                ))
+            } else {
+                McpError::Transport(format!("启动 stdio MCP 程序 '{display_name}' 失败：{e}"))
+            }
         })?;
         let child_pid = child.id();
 
@@ -942,7 +1183,7 @@ impl JobStdioTransport {
             }),
             pending,
             closed,
-            command: command.to_string(),
+            command: program.display().to_string(),
             child_pid,
             #[cfg(windows)]
             job,
@@ -1394,6 +1635,86 @@ mod tests {
                 ("hidden_admin".to_string(), String::new()),
             ]
         );
+    }
+
+    #[test]
+    fn program_resolution_prefers_pathext_ignores_cwd_for_bare_and_uses_cwd_for_explicit_relative()
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cwd_dir = temp.path().join("cwd-bin");
+        let path_dir = temp.path().join("path-bin");
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        // Extensionless POSIX sh shim alongside npx.cmd: PATHEXT must win.
+        std::fs::write(path_dir.join("npx"), "#!/bin/sh\n").unwrap();
+        std::fs::write(path_dir.join("npx.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(cwd_dir.join("tool.exe"), b"MZ-CWD").unwrap();
+        std::fs::write(path_dir.join("tool.exe"), b"MZ-PATH").unwrap();
+
+        // Bare lookup receives only trusted PATH directories, never cwd_dir.
+        let dirs = trusted_path_dirs_from(&std::env::join_paths([&path_dir]).unwrap());
+        assert_eq!(dirs, vec![path_dir.clone()]);
+        let exts = vec![".COM".into(), ".EXE".into(), ".BAT".into(), ".CMD".into()];
+        let resolved_npx = resolve_program_in_dirs("npx", Path::new("npx"), &dirs, &exts).unwrap();
+        assert_eq!(
+            resolved_npx
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase(),
+            "npx.cmd"
+        );
+        let resolved_tool =
+            resolve_program_in_dirs("tool", Path::new("tool"), &dirs, &exts).unwrap();
+        assert_eq!(
+            resolved_tool.to_string_lossy().to_ascii_lowercase(),
+            path_dir
+                .join("tool.exe")
+                .to_string_lossy()
+                .to_ascii_lowercase()
+        );
+
+        // Relative and empty PATH entries are filtered out.
+        let mixed = std::env::join_paths([
+            Path::new("."),
+            Path::new("rel/bin"),
+            &path_dir,
+            Path::new(""),
+        ])
+        .unwrap();
+        assert_eq!(trusted_path_dirs_from(&mixed), vec![path_dir.clone()]);
+
+        assert!(
+            resolve_program_in_dirs(
+                "definitely_missing_mcp_tool_xyz",
+                Path::new("definitely_missing_mcp_tool_xyz"),
+                &dirs,
+                &exts,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn stdio_transport_and_config_debug_redact_secrets() {
+        let transport_cfg = McpTransportConfig::Stdio {
+            command: "npx".to_string(),
+            args: vec!["-y".to_string(), "pkg".to_string()],
+            env: HashMap::from([(
+                "API_TOKEN".to_string(),
+                "super_secret_env_value_123".to_string(),
+            )]),
+            inherit_env: Vec::new(),
+            cwd: Some(PathBuf::from("D:\\work")),
+        };
+        let debug = format!("{transport_cfg:?}");
+        assert!(debug.contains("API_TOKEN"));
+        assert!(!debug.contains("super_secret_env_value_123"), "{debug}");
+
+        let server_cfg = McpServerConfig::stdio("local", "npx", vec!["srv".to_string()])
+            .with_env("API_TOKEN", "super_secret_env_value_123");
+        let debug = format!("{server_cfg:?}");
+        assert!(!debug.contains("super_secret_env_value_123"), "{debug}");
     }
 
     #[test]

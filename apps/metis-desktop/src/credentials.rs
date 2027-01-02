@@ -54,6 +54,39 @@ pub fn mcp_credential_ref(server: &str) -> String {
     }
 }
 
+/// Canonical credential target for one stdio environment variable secret.
+/// The server name and variable name are normalized so references are stable.
+pub fn mcp_env_credential_ref(server: &str, env_key: &str) -> String {
+    let server_lower = server.trim().to_ascii_lowercase();
+    let server_part = if server_lower.is_empty() {
+        "default".to_string()
+    } else {
+        server_lower
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    };
+    let key_part: String = env_key
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("metis/mcp/{server_part}/env/{key_part}")
+}
+
 /// Credential access errors. Messages never contain the secret value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialError {
@@ -390,6 +423,10 @@ mod tests {
         assert_eq!(mcp_credential_ref("Magpie"), "metis/mcp/magpie/token");
         assert_eq!(mcp_credential_ref(" magpie "), "metis/mcp/magpie/token");
         assert_eq!(mcp_credential_ref(""), "metis/mcp/default/token");
+        assert_eq!(
+            mcp_env_credential_ref("Local FS", "API_TOKEN"),
+            "metis/mcp/local-fs/env/api_token"
+        );
     }
 
     #[test]

@@ -18,8 +18,8 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 
 | Crate | 核心模块 | 职责边界 |
 | --- | --- | --- |
-| `crates/metis-core` | `contracts`, `paths`, `config`, `command`, `session`, `run`, `queue`, `events`, `store`, `skills`, `memory` | 稳定跨 crate 契约、目录解析与硬保护分类、TOML 配置、SQLite + FTS5 持久化与崩溃恢复、标准 `SKILL.md` 多目录扫描、分层 Markdown 记忆与行级审计撤销。严禁引入 `gpui` 或 `yoagent`。 |
-| `crates/metis-agent` | `adapter`, `provider`, `policy`, `builtin_tools`, `receipt`, `mcp`, `search`, `connection`, `redact`, `secret` | `yoagent 0.28.4` 封装、OpenAI Compatible 流式适配、4 个内置原语工具（复用 `yoagent` 3 文件工具 + 跨平台宿主 `shell`）、`MetisToolPolicy` 双模式门禁、记忆写保护钩子、MCP Streamable HTTP 连接、完整发现目录与工具白名单过滤、既有 stdio 子进程隔离、敏感信息脱敏。 |
+| `crates/metis-core` | `contracts`, `paths`, `config`, `mcp_import`, `command`, `session`, `run`, `queue`, `events`, `store`, `skills`, `memory` | 稳定跨 crate 契约、目录解析与硬保护分类、TOML 配置、SQLite + FTS5 持久化与崩溃恢复、标准 `SKILL.md` 多目录扫描、分层 Markdown 记忆与行级审计撤销。严禁引入 `gpui` 或 `yoagent`。 |
+| `crates/metis-agent` | `adapter`, `provider`, `policy`, `builtin_tools`, `receipt`, `mcp`, `search`, `connection`, `redact`, `secret` | `yoagent 0.28.4` 封装、OpenAI Compatible 流式适配、4 个内置原语工具（复用 `yoagent` 3 文件工具 + 跨平台宿主 `shell`）、`MetisToolPolicy` 双模式门禁、记忆写保护钩子、MCP Streamable HTTP 与本地 stdio 连接（`JobStdioTransport` 支持 `cwd`、PATHEXT 程序解析与批处理直传、完整发现目录与工具白名单过滤、环境清洗与 Job Object 子进程树回收）、敏感信息脱敏。 |
 | `apps/metis-desktop` | `backend`, `runtime`, `credentials`, `settings`, `state`, `markdown`, `platform/windows/*`, `ui/*` | Tokio 后台运行时与 `RuntimeBridge`、Windows Credential Manager 凭据存取、单实例唤醒、全局热键、系统托盘、G5 双主题与矢量图标、`pulldown-cmark` 渲染与 CJK 避头尾排版。 |
 
 ## 2. 运行时数据流与并发模型
@@ -60,7 +60,7 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 - **用户主目录**（`~/.metis/`，可由 `METIS_HOME` 覆盖）：存放 `config.toml`、`SOUL.md`、`MEMORY.md`、`memory/`、`skills/`、`workspace/`。
 - **公共技能目录**（`~/.agents/skills/`，可由 `METIS_SHARED_SKILLS_DIR` 覆盖或设为 `none` 禁用）：自动扫描并与 `~/.metis/skills/` 合并去重，同名时 `~/.metis/skills/` 优先生效。
 - **运行态目录**（Windows `%LOCALAPPDATA%\metis\`，隔离模式 `<METIS_HOME>/data`，可由 `METIS_DATA_DIR` 覆盖）：存放 `metis.db`、`memory-history.json` 与日志。
-- **凭据存储**：API Key 与 MCP Token 仅保存在 Windows Credential Manager，配置文件只存引用名（`credential_ref`）。
+- **凭据存储**：API Key、MCP Token 与 stdio MCP 环境变量值仅保存在 Windows Credential Manager，配置文件只存引用名（`credential_ref` / `env_refs`）。
 - **本地资产打开边界（`Backend::open_local_asset_path`）**：打开前经词法归一化与 canonicalize 解析，并按平台规则做大小写不敏感的路径边界校验；仅放行 `SOUL.md`、`MEMORY.md`、`memory/` 专题与 `memory/journal/` 月志文件，以及已发现的技能目录和 `SKILL.md`（含合法符号链接/junction 技能目录），拒绝 `config.toml`、`data_dir` 及 `..` 或符号链接越界逃逸。缺失的 `SOUL.md` 会先写入默认模板，`MEMORY.md` 与目录在打开前自动确保已初始化。
 - **逐会话工作区**：每个会话可持久化自定义工作区根目录（`workspace_root`），默认与旧会话均为 `<home>/workspace`。`AppPaths::validate_workspace_root` 在 canonicalize 后拒绝缺失/文件/相对路径、磁盘根目录、`home_dir`（含配置、技能、记忆）、`data_dir`、共享技能目录及其祖先目录，并拒绝解析后指向受保护位置的符号链接以及被重定向到受保护位置的默认工作区；`Backend` 在会话启动/派发/重试/重生成与队列恢复前重新校验，缺失或失联根目录返回显式「工作区不可用」错误而非回退默认根目录，活动运行与排队任务固定使用启动时捕获的根目录快照（`workspace_dir` 设为校验后的实际根目录）。`Backend::set_session_workspace` 对已有消息/运行/队列的会话仍始终新建会话；仅 `Backend::relocate_session_workspace` 在原会话内修复失效工作区，且要求原根当前不可用、目标根通过相同安全校验、该会话无活动运行（同时检查 coordinator 与 runtime `active_runs`）；修复保留历史、草稿与队列，非空队列强制暂停，不触发任何隐式派发。
 
@@ -88,7 +88,11 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 
 ### 3.4 MCP 多服务隔离与授权模型
 
-- **入口与隔离**：`McpServerConfig` 以 `mcp_servers` 保存多个服务；桌面端仅支持 Streamable HTTP，不提供 stdio 配置入口。服务名不区分大小写查重；每个服务独立持有 `credential_ref`，Token 仅存 Windows Credential Manager，保存失败回滚凭据写入，改名或删除服务时只清理未被其他服务使用的凭据。运行时各启用服务独立维护连接与目录，单个服务切换、刷新失败或断开只清理自身状态；跨域重定向不转发凭据。推荐 [Magpie](https://usemagpie.ai/docs/zh/mcp-router) 作为可选 Hub 服务，非强制依赖。
+- **入口与互斥传输**：`McpServerConfig` 以 `mcp_servers` 保存多个服务；`transport`（`http` / `stdio`）显式区分传输并做互斥校验（HTTP 不得携带非空 `command`/`args`/`cwd`/`env_refs`，stdio 不得携带 `endpoint`）；`transport` 为空的遗留 TOML 只要 `endpoint` 非空即按 HTTP 处理，绝不执行遗留 `command`。服务名不区分大小写查重（复用 `validate_mcp_server_name` 与 `validate_env_var_name`）。
+- **凭据生命周期与回滚**：每个 HTTP 服务独立持有 `credential_ref`（Bearer Token），stdio 服务以 `env_refs: BTreeMap<ENV_KEY, target>` 引用环境变量秘密；明文仅存 Windows Credential Manager（`default_credential_store` 在 Windows 始终返回 `WinCredentialStore`，不提供环境变量切换或文件存储后门；自动化测试通过 `Backend::open`/`RuntimeBridge::start_at` 注入 `MemoryCredentialStore`）。`stage_mcp_server` 为保存与草稿测试统一构造 `McpServerConfig` 与内存明文 `env_values`：批量写入凭据时先快照旧值，任一写入或配置校验/`config.toml` 落盘失败即逆序回滚全部已写凭据；配置保存成功后才清理未被 `credential_ref` 或任何 `env_refs` 引用的 `metis/mcp/` 前缀目标。`McpSettingsInput`/`StagedMcpServer`/`ImportedMcpServer` 等含明文容器均使用遮罩 `Debug`。
+- **stdio 执行信任门禁与构造统一**：`mcp_execution_fingerprint` 对服务名（小写）、`command`、逐项 `args`、`cwd` 及排序后的环境变量键与值做 SHA-256 摘要，信任映射持久化于 SQLite `app_state`（`MCP_TRUST_STORE_KEY`）。未受信 stdio 绝不进入 `reconcile_mcp_runtime` 的 `desired` 集合（已有旧连接同步断开移除并从不挂到模型适配器），状态为 `McpStateView::AwaitingTrust`。首次测试（`confirm_execution=true`）、确认启用（`set_mcp_enabled_confirmed(..., true)`）才会写入信任；保存会清除与新指纹不匹配的旧信任，删除服务移除信任。`build_agent_mcp_config` 统一测试、保存后运行、启动恢复、刷新/重连与真实工具调用的 `AgentMcpServerConfig` 构造路径；`test` 的隔离连接在返回报告前始终 `disconnect()`。
+- **程序解析与进程回收**：`resolve_stdio_program` 对裸命令名只在宿主 `PATH` 中的绝对目录（过滤相对/空 PATH 项，绝不将 `cwd` 插入搜索路径以防工作目录同名程序抢占）按 `PATHEXT` 优先级将 `npx` 等裸名解析为具体 `.cmd`/`.exe` 文件；仅含路径分隔符的显式相对路径（如 `.\tool.exe`）相对 `cwd` 解析，绝对路径直接使用（优先 PATHEXT 扩展而非无扩展名 sh shim），随后直接将解析路径与逐项 `args` 传给 `tokio::process::Command`（Windows `.cmd`/`.bat` 由标准库安全批处理转义，绝不自行拼接 `cmd /c`），设置 `CREATE_NO_WINDOW` 与绝对 `cwd` 校验，环境经 `apply_sanitized_env` 清洗后注入显式 `env`，并绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（`.cmd` 孙进程同样入 Job 回收）；子进程环境凭据加入模型侧活跃秘密列表用于输出脱敏。
+- **隔离与混合运行**：运行时各启用且受信的服务独立维护连接与目录，签名包含传输类型、`command`、`args`、`cwd`、环境与工具白名单，仅连接身份变化的服务重连，其余不受影响；HTTP 跨域重定向不转发凭据。推荐 [Magpie](https://usemagpie.ai/docs/zh/mcp-router) 作为可选 Hub 服务，非强制依赖。
 - **发现与授权分离**：`McpService::discovered_tools()` 返回最近一次成功发现的全量工具（原始名称与描述），仅经 `McpTestReport.catalog` 供设置展示；模型可见目录仍由 `ToolPolicy` 按该服务 `allowed_tools` 过滤。测试连接/刷新不写配置、不改授权；保存时后端按逗号/分号/空白解析并去重 `allowed_tools`，仅为启用服务构建白名单策略。白名单即模型可调用的 MCP 工具范围，高权限工具应按需勾选并确认风险。
 - **目录选择与防御**：`ui/mcp_tools.rs` 拒绝含空白、分隔符或控制字符的工具名，以及与同批发现中其他工具仅 ASCII 大小写不同或完全重复的名称（与 `ReadOnlyToolPolicy` 的小写匹配一致），保证选中项 `join(", ")` 经后端解析完整往返且不扩权；取消勾选与移除始终允许，过滤后的批量选择只作用于当前可见条目。目录只显示短描述预览，完整名称与描述保留在悬停提示中。
 
@@ -101,7 +105,7 @@ apps/metis-desktop          (GPUI 0.2.2 壳、G5 双主题 UI、Win32 平台层�
 - **输入框工具栏与工作区菜单（`ui/mod.rs` + `state.rs`）**：左侧控件顺序固定为加号、仅图标访问模式盾牌（受限为 `Shield`、完全访问为琥珀色带感叹号的 `ShieldAlert`，均取 `ThemePalette` 对应色板）、文件夹图标与工作区名称；工作区与模型标签按可用宽度预算截断，`ToolbarFocusState` 管理 `Tab`/`Shift + Tab` 与方向键 roving focus；工作区菜单在输入框上方渲染，展示折行完整路径、选择文件夹、恢复默认（默认时禁用）及不可用时的「重新定位原工作区…」（原根不可用且无活动运行才可用，运行中禁用），支持 `↑`/`↓`/`Enter`/`Space`/`Esc`，不可用时切换为警告色；`Esc` 优先级保持输入法组字 -> 命令菜单 -> 输入框弹出菜单 -> 临时卡片 -> 隐藏窗口。
 
 - **模型设置（`ui/mod.rs`、`ui/model_settings.rs`）**：`MetisView` 在设置打开时单独渲染设置页。`Panel` 管理详情、浮层、待添加模型及请求状态。模型编辑字段与 MCP 表单分别同步，后台快照不会重置模型草稿。测试、拉取和保存通过 `RuntimeBridge` 交给 `Backend`。复用密钥须匹配已有服务商及其端点。测试目标变化后丢弃迟到的旧测试结果，关闭添加浮层后丢弃未完成的拉取结果。
-- **MCP 设置（`ui/mcp_settings.rs`、`ui/mcp_tools.rs`）**：列表通过「添加服务器」新建，详情用「测试连接 / 刷新工具」按 `request_id` 归属测试结果；刷新只更新发现目录，不清空已选草稿。工具目录复用 `FieldId::McpAllowedTools` 搜索，支持仅看已选、分组折叠与当前可见项批量勾选，已选但未发现的工具可移除；目录行只显示短描述预览，完整名称与描述保留在悬停提示中。
+- **MCP 设置（`ui/mcp_settings.rs`、`ui/mcp_tools.rs`）**：首页提供「粘贴 JSON 导入」与「添加」；详情可切换 stdio / HTTP，argv 与 env 逐行增删（`FieldId::McpArg(i)`/`McpEnvKey(i)`/`McpEnvValue(i)` 复用单 EntityInputHandler IME/选区与遮罩，未使用池槽位不构建布局），环境值默认遮罩。`CatalogTarget`/`CatalogKey` 绑定完整执行身份（非可逆摘要），`TestGate` 按 `request_id` 与当前执行身份双重丢弃迟到结果。确认弹窗（`Popup::TrustTest`/`TrustEnable`）与导入弹窗（`Popup::ImportJson`）均经 `close_mcp_popup` 关闭并清理临时秘密，`Esc` 先关弹窗再退详情/首页。弹窗卡片统一固定标题栏与底部操作栏，仅中间内容区（`mcp-popover-scroll`）独立滚动，避免长命令/长参数把确认按钮挤出可视区；导入候选摘要按真实字形宽度二分截断补 `…`，弹窗说明文字与详情提示复用 `text_layout::layout_text` 做 CJK 避头尾折行。工具目录刷新只更新发现目录，不清空已选草稿（但执行配置变更会清空旧授权）；工具目录复用 `FieldId::McpAllowedTools` 搜索，支持仅看已选、分组折叠与当前可见项批量勾选，已选但未发现的工具可移除；目录行只显示短描述预览，完整名称与描述保留在悬停提示中。
 - **记忆与技能设置（`ui/memory_skills.rs`、`ui/memory_pages.rs`、`ui/skills_directory.rs`）**：`Panel` 维护「首页 → 详情 → 浮层」分层状态机，`FieldId::MemoryFilter` / `FieldId::SkillFilter` 分别驱动长期记忆与技能目录筛选，`Esc` 逐层返回（先关浮层、再退详情回首页、最后退出设置）。启停开关按 `AppConfig.disabled_skills` 持久化黑名单，模型上下文与斜杠候选经 `SkillCatalog::excluding_disabled` 过滤；行内开关乐观更新本地状态，经 `UiCommand::SetSkillEnabled` 交 `RuntimeBridge` 后台写盘，再由 `UiEvent::SkillToggle` 回执结算（失败时恢复状态并提示错误）。
 
 ## 5. 架构决策记录（ADR）

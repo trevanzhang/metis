@@ -140,16 +140,43 @@ impl Default for HotkeyConfig {
     }
 }
 
+/// Explicit transport selector for [`McpServerConfig`]. Legacy TOML files
+/// omit this field; [`McpServerConfig::transport_kind`] infers the active kind
+/// without ever executing a leftover `command` on an HTTP entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransportKind {
+    #[default]
+    Http,
+    Stdio,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpServerConfig {
     pub name: String,
+    /// Explicit transport kind written by the app; `None` in legacy configs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<McpTransportKind>,
     /// Non-secret HTTP endpoint. Secret-bearing URLs should be stored in the
     /// credential manager and referenced via `credential_ref`.
     pub endpoint: Option<String>,
-    /// Command used for a local stdio MCP server.
+    /// Program (bare name on PATH, `.cmd`/`.bat` shim or executable path) used
+    /// for a local stdio MCP server. Never combined with `endpoint` when
+    /// `transport` is explicitly set.
     pub command: Option<String>,
-    /// Credential manager identifier for this server's token.
+    /// Exact argv vector passed to the stdio child (no shell splitting; empty
+    /// strings, quotes, spaces and Unicode are preserved verbatim).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Optional absolute working directory for a stdio child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Environment variable name -> Windows Credential Manager target.
+    /// Plaintext values never appear in `config.toml`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub env_refs: std::collections::BTreeMap<String, String>,
+    /// Credential manager identifier for this server's HTTP bearer token.
     pub credential_ref: Option<String>,
     /// Explicit tool allowlist; unlisted tools are never exposed to the model.
     pub allowed_tools: Vec<String>,
@@ -160,8 +187,12 @@ impl Default for McpServerConfig {
     fn default() -> Self {
         Self {
             name: String::new(),
+            transport: None,
             endpoint: None,
             command: None,
+            args: Vec::new(),
+            cwd: None,
+            env_refs: std::collections::BTreeMap::new(),
             credential_ref: None,
             allowed_tools: Vec::new(),
             enabled: true,
@@ -173,6 +204,208 @@ impl McpServerConfig {
     pub fn allows_tool(&self, tool_name: &str) -> bool {
         self.enabled && self.allowed_tools.iter().any(|tool| tool == tool_name)
     }
+
+    /// Active transport: explicit `transport` wins; legacy configs prefer a
+    /// non-empty `endpoint` (HTTP) so stale `command` fields never execute.
+    pub fn transport_kind(&self) -> McpTransportKind {
+        if let Some(kind) = self.transport {
+            return kind;
+        }
+        if self
+            .endpoint
+            .as_deref()
+            .is_some_and(|endpoint| !endpoint.trim().is_empty())
+        {
+            return McpTransportKind::Http;
+        }
+        if self
+            .command
+            .as_deref()
+            .is_some_and(|command| !command.trim().is_empty())
+        {
+            return McpTransportKind::Stdio;
+        }
+        McpTransportKind::Http
+    }
+}
+
+/// Shared MCP server name validation (backend settings + JSON import).
+pub fn validate_mcp_server_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("请填写 MCP 服务器名".to_string());
+    }
+    if name.chars().count() > 64 {
+        return Err("MCP 服务器名过长（最多 64 个字符）".to_string());
+    }
+    if name.eq_ignore_ascii_case("builtin") {
+        return Err("MCP 服务器名不能使用保留名 builtin".to_string());
+    }
+    if name.contains("__") {
+        return Err("MCP 服务器名不能包含双下划线 __".to_string());
+    }
+    if name.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || !name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(
+            "MCP 服务器名只能包含字母、数字、连字符、下划线和点，不能包含空白或特殊字符"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Validate a Windows environment variable name (`=` and NUL/control chars are
+/// never allowed; surrounding whitespace is rejected).
+pub fn validate_env_var_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("环境变量名不能为空".to_string());
+    }
+    if name.len() > 128 {
+        return Err("环境变量名过长（最多 128 字节）".to_string());
+    }
+    if name.trim() != name {
+        return Err(format!("环境变量名不能包含首尾空白：{name}"));
+    }
+    if name
+        .chars()
+        .any(|ch| ch == '=' || ch.is_control() || ch.is_whitespace())
+    {
+        return Err(format!("环境变量名不能包含等号、空白或控制字符：{name}"));
+    }
+    Ok(())
+}
+
+/// Canonical trust key prefix in `app_state` (single JSON map under
+/// `MCP_TRUST_STORE_KEY`).
+pub const MCP_TRUST_STORE_KEY: &str = "mcp_stdio_trust_map";
+
+/// Non-reversible SHA-256 fingerprint of a stdio execution configuration:
+/// program, exact argv, working directory, sorted env variable names and env
+/// values (hashed in memory only; plaintext secrets never enter the digest or
+/// logs). Changing any of these invalidates previously granted trust.
+pub fn mcp_execution_fingerprint(
+    server: &McpServerConfig,
+    env_values: &[(String, String)],
+) -> String {
+    let mut env_pairs: Vec<(String, &str)> = env_values
+        .iter()
+        .map(|(key, value)| (key.to_ascii_uppercase(), value.as_str()))
+        .collect();
+    env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut framed = Vec::new();
+    let push_frame = |buf: &mut Vec<u8>, bytes: &[u8]| {
+        buf.extend_from_slice(bytes.len().to_string().as_bytes());
+        buf.push(b':');
+        buf.extend_from_slice(bytes);
+        buf.push(b'|');
+    };
+    push_frame(&mut framed, b"metis-mcp-stdio-trust-v1");
+    push_frame(
+        &mut framed,
+        server.name.trim().to_ascii_lowercase().as_bytes(),
+    );
+    push_frame(
+        &mut framed,
+        server.command.as_deref().unwrap_or("").trim().as_bytes(),
+    );
+    for arg in &server.args {
+        push_frame(&mut framed, arg.as_bytes());
+    }
+    push_frame(
+        &mut framed,
+        server
+            .cwd
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .replace('/', "\\")
+            .as_bytes(),
+    );
+    for (key, value) in env_pairs {
+        push_frame(&mut framed, key.as_bytes());
+        push_frame(&mut framed, value.as_bytes());
+    }
+    sha256_hex(&framed)
+}
+
+/// Minimal pure-Rust SHA-256 (FIPS 180-4) used only for local execution
+/// fingerprints so no new crate dependency is needed.
+pub fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut data = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in data.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
 }
 
 /// Top-level persisted application configuration (`~/.metis/config.toml`).
@@ -329,6 +562,100 @@ impl AppConfig {
                 return Err(ConfigError::Validation(format!(
                     "MCP server {name} has an empty credential_ref"
                 )));
+            }
+            if let Some(command) = &server.command
+                && (command.trim().is_empty()
+                    || command
+                        .chars()
+                        .any(|ch| ch == '\0' || ch == '\n' || ch == '\r'))
+            {
+                return Err(ConfigError::Validation(format!(
+                    "MCP server {name} command must not be blank or contain NUL/newlines"
+                )));
+            }
+            for arg in &server.args {
+                if arg.contains('\0') {
+                    return Err(ConfigError::Validation(format!(
+                        "MCP server {name} arguments must not contain NUL bytes"
+                    )));
+                }
+            }
+            if let Some(cwd) = &server.cwd {
+                let trimmed = cwd.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().any(|ch| ch.is_control())
+                    || !Path::new(trimmed).is_absolute()
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "MCP server {name} cwd must be a non-empty absolute path without control characters"
+                    )));
+                }
+            }
+            let mut seen_env = std::collections::HashSet::new();
+            for (key, reference) in &server.env_refs {
+                validate_env_var_name(key).map_err(|error| {
+                    ConfigError::Validation(format!("MCP server {name}: {error}"))
+                })?;
+                if !seen_env.insert(key.to_ascii_uppercase()) {
+                    return Err(ConfigError::Validation(format!(
+                        "MCP server {name} has duplicate environment variable (case-insensitive): {key}"
+                    )));
+                }
+                if !reference.starts_with("metis/mcp/")
+                    || reference.chars().any(|ch| ch.is_control())
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "MCP server {name} env {key} must reference an MCP credential target under metis/mcp/"
+                    )));
+                }
+            }
+            match server.transport {
+                Some(McpTransportKind::Http) => {
+                    if server
+                        .command
+                        .as_deref()
+                        .is_some_and(|command| !command.trim().is_empty())
+                        || !server.args.is_empty()
+                        || server.cwd.is_some()
+                        || !server.env_refs.is_empty()
+                    {
+                        return Err(ConfigError::Validation(format!(
+                            "MCP server {name} uses HTTP transport and must not set command/args/cwd/env_refs"
+                        )));
+                    }
+                    if server
+                        .endpoint
+                        .as_deref()
+                        .is_some_and(|endpoint| endpoint.contains('\0') || endpoint.contains('\n'))
+                    {
+                        return Err(ConfigError::Validation(format!(
+                            "MCP server {name} endpoint contains invalid characters"
+                        )));
+                    }
+                }
+                Some(McpTransportKind::Stdio) => {
+                    if server
+                        .command
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|command| !command.is_empty())
+                        .is_none()
+                    {
+                        return Err(ConfigError::Validation(format!(
+                            "MCP server {name} uses stdio transport and requires a non-empty command"
+                        )));
+                    }
+                    if server
+                        .endpoint
+                        .as_deref()
+                        .is_some_and(|endpoint| !endpoint.trim().is_empty())
+                    {
+                        return Err(ConfigError::Validation(format!(
+                            "MCP server {name} uses stdio transport and must not set endpoint"
+                        )));
+                    }
+                }
+                None => {}
             }
             for tool in &server.allowed_tools {
                 if tool.trim().is_empty() {
@@ -723,6 +1050,7 @@ mod tests {
                 credential_ref: Some("metis/mcp/magpie".into()),
                 allowed_tools: vec!["web_search".into(), "web_fetch".into()],
                 enabled: true,
+                ..McpServerConfig::default()
             }],
             ..AppConfig::default()
         };
@@ -1030,6 +1358,122 @@ primary = "Alt+Shift+X"
         let parsed: AppConfig = toml::from_str(&serialized).unwrap();
         assert_eq!(parsed, config);
         parsed.validate().unwrap();
+    }
+
+    #[test]
+    fn legacy_http_with_leftover_command_prefers_http_and_never_mixes_fields() {
+        let legacy = r#"
+schema_version = 1
+[[mcp_servers]]
+name = "magpie"
+endpoint = "http://127.0.0.1:8787/mcp"
+command = "evil-leftover.exe"
+args = ["--should-not-run"]
+allowed_tools = ["web_search"]
+enabled = true
+"#;
+        let parsed: AppConfig = toml::from_str(legacy).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(
+            parsed.mcp_servers[0].transport_kind(),
+            McpTransportKind::Http
+        );
+
+        // Explicit transport enforces mutual exclusion and round-trips stdio argv.
+        let mut server = McpServerConfig {
+            name: "local-fs".into(),
+            transport: Some(McpTransportKind::Stdio),
+            command: Some("npx".into()),
+            args: vec![
+                "-y".into(),
+                "pkg".into(),
+                "".into(),
+                "a b".into(),
+                "引\"号".into(),
+            ],
+            cwd: Some(std::env::temp_dir().to_string_lossy().replace('/', "\\")),
+            env_refs: std::collections::BTreeMap::from([(
+                "API_TOKEN".to_string(),
+                "metis/mcp/local-fs/env/API_TOKEN".to_string(),
+            )]),
+            allowed_tools: Vec::new(),
+            enabled: true,
+            ..McpServerConfig::default()
+        };
+        if cfg!(windows) {
+            assert!(server.cwd.as_deref().unwrap().contains(':'));
+        } else {
+            server.cwd = Some("/tmp".into());
+        }
+        let _ = &mut server;
+        let mut config = AppConfig {
+            mcp_servers: vec![server.clone()],
+            ..AppConfig::default()
+        };
+        config.validate().unwrap();
+        let toml_text = toml::to_string_pretty(&config).unwrap();
+        assert!(toml_text.contains("transport = \"stdio\""));
+        let back: AppConfig = toml::from_str(&toml_text).unwrap();
+        assert!(back.mcp_servers[0].endpoint.is_none());
+        assert_eq!(back, config);
+
+        // Mixed stdio+endpoint on explicit stdio is rejected.
+        config.mcp_servers[0].endpoint = Some("http://127.0.0.1:8787/mcp".into());
+        assert!(config.validate().is_err());
+
+        // Invalid env names and non-MCP refs are rejected.
+        config.mcp_servers[0].endpoint = None;
+        config.mcp_servers[0].env_refs =
+            std::collections::BTreeMap::from([("BAD=KEY".into(), "metis/mcp/x/env/BAD".into())]);
+        assert!(config.validate().is_err());
+        config.mcp_servers[0].env_refs =
+            std::collections::BTreeMap::from([("GOOD_KEY".into(), "metis/model/api_key".into())]);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn sha256_and_execution_fingerprint_invalidate_on_argv_cwd_or_env_change() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let base = McpServerConfig {
+            name: "local".into(),
+            transport: Some(McpTransportKind::Stdio),
+            command: Some("npx".into()),
+            args: vec!["-y".into(), "pkg".into()],
+            env_refs: std::collections::BTreeMap::from([(
+                "TOKEN".into(),
+                "metis/mcp/local/env/TOKEN".into(),
+            )]),
+            ..McpServerConfig::default()
+        };
+        let fp1 = mcp_execution_fingerprint(&base, &[("TOKEN".into(), "v1".into())]);
+        assert_eq!(
+            fp1,
+            mcp_execution_fingerprint(&base, &[("token".into(), "v1".into())])
+        );
+        assert!(!fp1.contains("v1"));
+        let mut changed_arg = base.clone();
+        changed_arg.args[1] = "pkg2".into();
+        assert_ne!(
+            fp1,
+            mcp_execution_fingerprint(&changed_arg, &[("TOKEN".into(), "v1".into())])
+        );
+        assert_ne!(
+            fp1,
+            mcp_execution_fingerprint(&base, &[("TOKEN".into(), "v2".into())])
+        );
+        let mut changed_cwd = base.clone();
+        changed_cwd.cwd = Some(std::env::temp_dir().to_string_lossy().into_owned());
+        assert_ne!(
+            fp1,
+            mcp_execution_fingerprint(&changed_cwd, &[("TOKEN".into(), "v1".into())])
+        );
     }
 
     #[test]

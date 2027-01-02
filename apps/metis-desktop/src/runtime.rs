@@ -153,6 +153,7 @@ pub enum UiCommand {
     SetMcpEnabled {
         name: String,
         enabled: bool,
+        confirmed: bool,
     },
     ClearMcpToken,
     TestMcpSettings {
@@ -162,6 +163,7 @@ pub enum UiCommand {
         request_id: u64,
         original: Option<String>,
         input: McpSettingsInput,
+        confirm_execution: bool,
     },
     SaveHotkeyConfig {
         primary: String,
@@ -1055,7 +1057,20 @@ impl RuntimeBridge {
     }
 
     pub fn set_mcp_enabled(&self, name: String, enabled: bool) -> Result<(), String> {
-        self.enqueue(UiCommand::SetMcpEnabled { name, enabled })
+        self.set_mcp_enabled_confirmed(name, enabled, false)
+    }
+
+    pub fn set_mcp_enabled_confirmed(
+        &self,
+        name: String,
+        enabled: bool,
+        confirmed: bool,
+    ) -> Result<(), String> {
+        self.enqueue(UiCommand::SetMcpEnabled {
+            name,
+            enabled,
+            confirmed,
+        })
     }
 
     pub fn clear_mcp_token(&self) -> Result<(), String> {
@@ -1072,10 +1087,21 @@ impl RuntimeBridge {
         original: Option<String>,
         input: McpSettingsInput,
     ) -> Result<(), String> {
+        self.test_mcp_server_confirmed(request_id, original, input, false)
+    }
+
+    pub fn test_mcp_server_confirmed(
+        &self,
+        request_id: u64,
+        original: Option<String>,
+        input: McpSettingsInput,
+        confirm_execution: bool,
+    ) -> Result<(), String> {
         self.enqueue(UiCommand::TestMcpServer {
             request_id,
             original,
             input,
+            confirm_execution,
         })
     }
 
@@ -1706,9 +1732,15 @@ async fn handle_command(
                 },
             );
         }
-        UiCommand::SetMcpEnabled { name, enabled } => {
+        UiCommand::SetMcpEnabled {
+            name,
+            enabled,
+            confirmed,
+        } => {
             let backend = backend.clone();
-            let result = flatten(blocking(move || backend.set_mcp_enabled(name, enabled)).await);
+            let result = flatten(
+                blocking(move || backend.set_mcp_enabled_confirmed(name, enabled, confirmed)).await,
+            );
             send_ui(
                 event_tx,
                 UiEvent::Settings {
@@ -1739,10 +1771,18 @@ async fn handle_command(
             request_id,
             original,
             input,
+            confirm_execution,
         } => {
             let backend = backend.clone();
-            let result =
-                blocking(move || backend.test_mcp_server(request_id, original, input)).await;
+            let result = blocking(move || {
+                backend.test_mcp_server_with_confirmation(
+                    request_id,
+                    original,
+                    input,
+                    confirm_execution,
+                )
+            })
+            .await;
             if let Err(error) = result {
                 tracing::warn!(%error, "MCP connection test dispatch failed");
             }

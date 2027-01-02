@@ -14,7 +14,7 @@
 - **4 原语内核 + 双轨扩展**：
   - 内置工具固定为 4 个通用原语：`read_file`、`write_file`、`edit_file`、`shell`。
   - **知识与流程扩展（Skills）**：基于标准 `SKILL.md` 渐进披露；内置 `find-skills` 与 `create-skill` 两个种子技能（首次启动落盘至 `~/.metis/skills`），`/` 菜单仅展示内置命令与专属技能，同时后台自动兼容 `~/.agents/skills` 公共技能库（支持 `/skills` 原地检索）。
-  - **外部服务扩展（MCP）**：桌面端仅支持 Streamable HTTP，可管理多个 MCP 服务、独立凭据引用与工具白名单；发现目录仅用于勾选，保存后只授权白名单内工具。推荐使用 [Magpie](https://usemagpie.ai/docs/zh/mcp-router) 作为可选 Hub 服务，非强制依赖。
+  - **外部服务扩展（MCP）**：桌面端支持 **Streamable HTTP** 与 **本地命令（stdio）** 双传输，支持粘贴标准 `mcpServers` JSON 导入草稿，可管理多个 MCP 服务、独立凭据引用与工具白名单；发现目录仅用于勾选，保存后只授权白名单内工具。stdio 命令首次测试/启用前必须由用户明确确认，保存、导入与启动均不会自动批准执行。推荐使用 [Magpie](https://usemagpie.ai/docs/zh/mcp-router) 作为可选 Hub 服务，非强制依赖。
 - **文件优先的长期记忆**：`SOUL.md`、`MEMORY.md`、`memory/<topic>.md` 与 `memory/journal/YYYY-MM.md` 全部以人类可直接阅读编辑的纯 Markdown 存储，配合宿主侧防泄密、防误删护栏与行级撤销历史。
 - **原生轻量桌面体验**：G5 **Obsidian（石墨黑曜石）** / **Ceramic（银白陶瓷）** 双主题与矢量图标体系，完整 GFM Markdown 渲染与 CJK 避头尾排版，零 Electron / Node / Python 宿主依赖。
 
@@ -80,11 +80,12 @@ cargo build --release -p metis-desktop --locked
 
 ### 配置 MCP 服务
 
-1. 打开「设置 → MCP」，点击「添加服务器」，填写服务名与 Streamable HTTP Endpoint URL，可选填写 Bearer Token；Token 仅保存在 Windows Credential Manager。推荐使用 [Magpie](https://usemagpie.ai/docs/zh/mcp-router) 作为可选 Hub，也可改用其他名称或添加多个服务。
-2. 点击「测试连接 / 刷新工具」获取工具目录；发现工具不会自动授权。
-3. 按需勾选允许 AI 调用的工具，高权限工具请谨慎确认后再勾选。点击「保存」后仅白名单内工具生效；刷新后可移除已改名或下线的已选项。
-
-桌面端仅支持 Streamable HTTP，不提供 stdio 配置入口。
+1. 打开「设置 → MCP」，可点击「添加」手动新建，或点击「粘贴 JSON 导入」粘贴常见 `{"mcpServers": {...}}` 配置（支持 stdio 的 `command`/`args`/`cwd`/`env` 与 HTTP 的 `url`/Bearer；不支持旧版 SSE）。多服务导入需逐个选择填入可编辑草稿，不会自动覆盖同名已有服务。
+2. 在详情页可切换「本地命令（stdio）」与「Streamable HTTP」：
+   - HTTP：填写 Endpoint URL 与可选 Bearer Token；Token 仅保存在 Windows Credential Manager。推荐 [Magpie](https://usemagpie.ai/docs/zh/mcp-router) 作为可选 Hub。
+   - stdio：填写程序（支持 `npx`、`.cmd` 包装、`uvx`、`python`、`exe` 完整路径）、逐行 argv 参数（保留空格、引号与空参数）、可选绝对工作目录及环境变量。请勿把密钥写进命令参数；环境变量值仅存 Windows Credential Manager，配置只存引用，同名变量值留空表示保留，删除行保存后清理。
+3. 点击「测试连接 / 刷新工具」获取工具目录；stdio 首次测试或未确认变更时，会弹出完整命令、逐条参数、目录与风险说明，确认后才启动进程。执行前请留意 `npx`/`uvx` 可能联网下载第三方代码。
+4. 发现不自动授权：工具白名单默认空，修改命令、参数、目录或环境变量会立即清空旧白名单并使确认失效。按需勾选允许 AI 调用的工具后点击「保存」，仅白名单内工具可被模型调用。可信 stdio 配置可在重启后自动恢复连接，不受信服务始终处于「待确认运行」状态。
 
 ## 文档导航
 

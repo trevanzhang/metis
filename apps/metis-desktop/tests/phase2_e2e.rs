@@ -963,6 +963,7 @@ async fn mcp_web_search_attaches_sources_and_disconnect_does_not_break_chat_or_t
             bearer_token: MCP_TOKEN.to_string(),
             clear_token: false,
             allowed_tools: "web_search, web_fetch".to_string(),
+            ..McpSettingsInput::default()
         })
         .expect("save mcp settings");
 
@@ -1011,6 +1012,7 @@ async fn mcp_web_search_attaches_sources_and_disconnect_does_not_break_chat_or_t
         bearer_token: String::new(),
         clear_token: false,
         allowed_tools: "web_search, web_fetch".to_string(),
+        ..McpSettingsInput::default()
     });
     let report_event = wait_event(&mut rx, Duration::from_secs(10), |event| {
         matches!(event, BackendEvent::McpTest(_))
@@ -1120,6 +1122,7 @@ async fn mcp_web_search_attaches_sources_and_disconnect_does_not_break_chat_or_t
             bearer_token: String::new(),
             clear_token: false,
             allowed_tools: "web_search, web_fetch".to_string(),
+            ..McpSettingsInput::default()
         })
         .expect("disable mcp");
     let snap = wait_snapshot(&backend, Duration::from_secs(5), |snap| {
@@ -1240,6 +1243,7 @@ async fn mcp_connection_test_reports_structured_failure_without_leaking_token() 
         bearer_token: "wrong-token-value".to_string(),
         clear_token: false,
         allowed_tools: "web_search, web_fetch".to_string(),
+        ..McpSettingsInput::default()
     });
     let event = wait_event(&mut rx, Duration::from_secs(10), |event| {
         matches!(event, BackendEvent::McpTest(_))
@@ -1266,6 +1270,7 @@ async fn mcp_connection_test_reports_structured_failure_without_leaking_token() 
         bearer_token: MCP_TOKEN.to_string(),
         clear_token: false,
         allowed_tools: "web_search, web_fetch".to_string(),
+        ..McpSettingsInput::default()
     });
     let event = wait_event(&mut rx, Duration::from_secs(10), |event| {
         matches!(event, BackendEvent::McpTest(_))
@@ -1487,6 +1492,7 @@ async fn steer_mid_run_is_injected_into_next_model_request() {
             bearer_token: String::new(),
             clear_token: false,
             allowed_tools: "web_search, web_fetch".to_string(),
+            ..McpSettingsInput::default()
         })
         .expect("save mcp settings");
     wait_snapshot(&backend, Duration::from_secs(10), |snap| {
@@ -1640,6 +1646,7 @@ async fn mcp_multi_servers_coexist_dispatch_same_name_tools_and_isolate_credenti
                 bearer_token: "token-alpha".to_string(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("save alpha");
@@ -1653,6 +1660,7 @@ async fn mcp_multi_servers_coexist_dispatch_same_name_tools_and_isolate_credenti
                 bearer_token: "token-beta".to_string(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("save beta");
@@ -1768,6 +1776,7 @@ async fn mcp_server_toggle_delete_and_restart_isolate_other_servers() {
                 bearer_token: "token-alpha".to_string(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("save alpha");
@@ -1781,6 +1790,7 @@ async fn mcp_server_toggle_delete_and_restart_isolate_other_servers() {
                 bearer_token: "token-beta".to_string(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("save beta");
@@ -1937,6 +1947,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
                 bearer_token: "token-alpha".to_string(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("save alpha");
@@ -1950,6 +1961,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
                 bearer_token: "token-beta".to_string(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("save beta");
@@ -1975,6 +1987,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
             bearer_token: String::new(),
             clear_token: false,
             allowed_tools: String::new(),
+            ..McpSettingsInput::default()
         },
     );
     let event = wait_event(
@@ -2010,6 +2023,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
             bearer_token: String::new(),
             clear_token: false,
             allowed_tools: String::new(),
+            ..McpSettingsInput::default()
         },
     );
     let event = wait_event(
@@ -2059,6 +2073,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
             bearer_token: String::new(),
             clear_token: false,
             allowed_tools: String::new(),
+            ..McpSettingsInput::default()
         },
     );
     let event = wait_event(
@@ -2086,6 +2101,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
             bearer_token: "token-alpha".to_string(),
             clear_token: false,
             allowed_tools: String::new(),
+            ..McpSettingsInput::default()
         },
     );
     let event = wait_event(
@@ -2126,6 +2142,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
                 bearer_token: String::new(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("rename alpha");
@@ -2171,6 +2188,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
                 bearer_token: String::new(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("save changed endpoint");
@@ -2216,6 +2234,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
                 bearer_token: "token-alpha".to_string(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("restore alpha token");
@@ -2237,6 +2256,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
                 bearer_token: String::new(),
                 clear_token: true,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("clear alpha token via save");
@@ -2274,6 +2294,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
                 bearer_token: "token-evil".to_string(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         );
         assert!(result.is_err(), "name {name:?} ({reason}) must be rejected");
@@ -2287,6 +2308,7 @@ async fn mcp_credential_reuse_guards_drafts_and_name_validation() {
             bearer_token: "token-evil".to_string(),
             clear_token: false,
             allowed_tools: "echo".to_string(),
+            ..McpSettingsInput::default()
         },
     );
     assert!(
@@ -2435,6 +2457,7 @@ async fn mcp_saved_server_test_reconnects_after_failed_start_and_clears_stale_st
                 bearer_token: "token-alpha".to_string(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("save alpha");
@@ -2456,6 +2479,7 @@ async fn mcp_saved_server_test_reconnects_after_failed_start_and_clears_stale_st
         bearer_token: String::new(),
         clear_token: false,
         allowed_tools: "echo".to_string(),
+        ..McpSettingsInput::default()
     };
     backend.test_mcp_server(101, Some("alpha".to_string()), saved_input());
     let event = wait_event(
@@ -2564,6 +2588,7 @@ async fn mcp_partial_whitelist_report_returns_catalog_with_counts_only() {
         bearer_token: String::new(),
         clear_token: false,
         allowed_tools: "echo, ghost_tool".to_string(),
+        ..McpSettingsInput::default()
     };
     backend
         .save_mcp_server(None, input())
@@ -2664,6 +2689,7 @@ async fn mcp_servers_without_credentials_leave_unrelated_secrets_untouched() {
                     bearer_token: String::new(),
                     clear_token: false,
                     allowed_tools: "echo".to_string(),
+                    ..McpSettingsInput::default()
                 },
             )
             .expect("save credential-less server");
@@ -2766,6 +2792,7 @@ enabled = true
                 bearer_token: String::new(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("save beta with empty token");
@@ -2794,6 +2821,7 @@ enabled = true
                 bearer_token: "new-alpha-token".to_string(),
                 clear_token: false,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("save alpha with new token");
@@ -2833,6 +2861,7 @@ enabled = true
                 bearer_token: String::new(),
                 clear_token: true,
                 allowed_tools: "echo".to_string(),
+                ..McpSettingsInput::default()
             },
         )
         .expect("clear alpha token");

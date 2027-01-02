@@ -25,21 +25,24 @@ use metis_agent::connection::{
 use metis_agent::mcp::{McpServerConfig as AgentMcpServerConfig, McpService, McpStatus};
 use metis_agent::policy::{MetisToolPolicy, ReadOnlyToolPolicy, ToolPolicy};
 use metis_agent::provider::ProviderConfig;
+use metis_core::config::validate_mcp_server_name as core_validate_mcp_server_name;
 use metis_core::{
     AccessMode, ActiveModelRef, AppConfig, AppEvent, AppEventKind, AppPaths,
     CURRENT_MESSAGE_FORMAT_VERSION, ChatMessage, ClearSummary, ConfigStore, ImageAttachment,
-    ImageReference, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENTS, McpServerConfig,
-    MemoryActor, MemoryError, MemoryStore, MessageRole, ModelProviderConfig, QueueState,
-    QueuedMessage, RecoveryReport, ResolvedModel, RunState, RunStatus, SessionCoordinator,
-    SessionInfo, SessionSearchHit, SkillCatalog, SkillEntry, SkillSource, SourceLink, Store,
-    ToolCallRecord, ToolPhase, TranslationContext, WorkspaceRoot, default_provider_display_name,
+    ImageReference, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENTS, MCP_TRUST_STORE_KEY,
+    McpServerConfig, McpTransportKind, MemoryActor, MemoryError, MemoryStore, MessageRole,
+    ModelProviderConfig, QueueState, QueuedMessage, RecoveryReport, ResolvedModel, RunState,
+    RunStatus, SessionCoordinator, SessionInfo, SessionSearchHit, SkillCatalog, SkillEntry,
+    SkillSource, SourceLink, Store, ToolCallRecord, ToolPhase, TranslationContext, WorkspaceRoot,
+    default_provider_display_name, mcp_execution_fingerprint, validate_env_var_name,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use crate::credentials::{
-    CredentialStore, MODEL_CREDENTIAL_REF, mcp_credential_ref, model_provider_credential_ref,
+    CredentialStore, MAX_SECRET_BYTES, MODEL_CREDENTIAL_REF, mcp_credential_ref,
+    mcp_env_credential_ref, model_provider_credential_ref,
 };
 use crate::state::{
     MODEL_LABEL_MAX_CHARS, MemoryFactItem, MemoryHistoryItem, MemorySkillsSnapshot, ModelMenuItem,
@@ -559,6 +562,9 @@ pub enum McpStateView {
         allowed_tools: Vec<String>,
         missing_whitelist: Vec<String>,
     },
+    /// Local stdio command is configured/enabled but its execution fingerprint
+    /// has not been explicitly confirmed by the user (or changed afterwards).
+    AwaitingTrust,
 }
 
 impl McpStateView {
@@ -573,6 +579,7 @@ impl McpStateView {
             McpStateView::Connecting => "连接中…".to_string(),
             McpStateView::Connected { tool_count, .. } => format!("已连接 · {tool_count} 个工具"),
             McpStateView::Degraded { reason, .. } => format!("降级：{reason}"),
+            McpStateView::AwaitingTrust => "待确认运行".to_string(),
         }
     }
 
@@ -612,14 +619,36 @@ pub struct ModelView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpEnvView {
+    pub key: String,
+    pub has_value: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpView {
     pub configured: bool,
     pub enabled: bool,
     pub server_name: String,
+    pub transport: McpTransportKind,
     pub endpoint: String,
     pub has_token: bool,
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    /// Environment variable names and whether a secret value exists; values
+    /// themselves never enter `McpView` (so snapshots/screenshots cannot leak).
+    pub env: Vec<McpEnvView>,
     pub allowed_tools: Vec<String>,
+    /// For stdio: current execution fingerprint matches stored confirmation.
+    /// Always `true` for HTTP (no local command trust gate).
+    pub trusted: bool,
     pub status: McpStateView,
+}
+
+impl Default for McpView {
+    fn default() -> Self {
+        default_mcp_view()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -751,18 +780,7 @@ impl StateSnapshot {
                 providers: Vec::new(),
                 selectable: Vec::new(),
             },
-            mcp: McpView {
-                configured: false,
-                enabled: true,
-                server_name: DEFAULT_MCP_SERVER_NAME.to_string(),
-                endpoint: String::new(),
-                has_token: false,
-                allowed_tools: DEFAULT_MCP_ALLOWED_TOOLS
-                    .iter()
-                    .map(|tool| (*tool).to_string())
-                    .collect(),
-                status: McpStateView::NotConfigured,
-            },
+            mcp: default_mcp_view(),
             mcp_servers: Vec::new(),
             hotkey: HotkeyView {
                 primary: crate::platform::windows::hotkey::DEFAULT_HOTKEY.to_string(),
@@ -892,16 +910,75 @@ pub struct TestProviderModelInput {
     pub clear_api_key: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpEnvInput {
+    pub key: String,
+    /// Plaintext secret value typed by the user (or parsed from JSON). Empty
+    /// means "keep existing saved value" for an unchanged existing key.
+    pub value: String,
+}
+
+impl std::fmt::Debug for McpEnvInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpEnvInput")
+            .field("key", &self.key)
+            .field("has_value", &!self.value.is_empty())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct McpSettingsInput {
     pub enabled: bool,
     pub server_name: String,
+    pub transport: McpTransportKind,
     pub endpoint: String,
     /// Empty keeps the currently stored token.
     pub bearer_token: String,
     pub clear_token: bool,
+    pub command: String,
+    /// Exact argv elements (untrimmed, empty strings preserved).
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub env: Vec<McpEnvInput>,
     /// Comma/whitespace separated tool whitelist.
     pub allowed_tools: String,
+}
+
+impl Default for McpSettingsInput {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            server_name: String::new(),
+            transport: McpTransportKind::Http,
+            endpoint: String::new(),
+            bearer_token: String::new(),
+            clear_token: false,
+            command: String::new(),
+            args: Vec::new(),
+            cwd: String::new(),
+            env: Vec::new(),
+            allowed_tools: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for McpSettingsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpSettingsInput")
+            .field("enabled", &self.enabled)
+            .field("server_name", &self.server_name)
+            .field("transport", &self.transport)
+            .field("endpoint", &self.endpoint)
+            .field("has_bearer_token", &!self.bearer_token.is_empty())
+            .field("clear_token", &self.clear_token)
+            .field("command", &self.command)
+            .field("arg_count", &self.args.len())
+            .field("cwd", &self.cwd)
+            .field("env", &self.env)
+            .field("allowed_tools", &self.allowed_tools)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1107,6 +1184,8 @@ struct BackendInner {
     event_tx: UnboundedSender<BackendEvent>,
     config: Mutex<AppConfig>,
     runtime: Mutex<RuntimeState>,
+    /// Persisted stdio execution trust (`server_name_lower -> sha256 hex`).
+    mcp_trust: Mutex<HashMap<String, String>>,
     recovery: Mutex<RecoveryReport>,
     translation_id: AtomicU64,
     startup_notice: Mutex<Option<Notice>>,
@@ -1217,6 +1296,7 @@ impl Backend {
         }
 
         let access_mode = Arc::new(RwLock::new(config.access_mode));
+        let initial_mcp_trust_map = load_mcp_trust_map(&store);
         let inner = Arc::new(BackendInner {
             history: Mutex::default(),
             memory_skills_cache: Mutex::new(None),
@@ -1237,6 +1317,7 @@ impl Backend {
                 translation: None,
                 mcp_generation: 0,
             }),
+            mcp_trust: Mutex::new(initial_mcp_trust_map),
             recovery: Mutex::new(recovery),
             translation_id: AtomicU64::new(0),
             startup_notice: Mutex::new(startup_notice),
@@ -2079,26 +2160,14 @@ impl Backend {
     // ---- MCP settings -----------------------------------------------------
 
     /// Create (`original = None`) or update/rename (`original = Some(name)`) a
-    /// single MCP server without disturbing other servers. The credential is
-    /// only reused for the same original server and the same endpoint.
+    /// single MCP server without disturbing other servers. Saving never
+    /// confirms or auto-trusts a stdio command: untrusted stdio servers stay
+    /// gated until the user explicitly confirms execution.
     pub fn save_mcp_server(
         &self,
         original: Option<String>,
         input: McpSettingsInput,
     ) -> Result<(), String> {
-        let name = normalize_mcp_server_name(&input.server_name);
-        validate_mcp_server_name(&name)?;
-        let endpoint_raw = input.endpoint.trim();
-        let endpoint = if endpoint_raw.is_empty() {
-            if input.enabled {
-                return Err("请填写 MCP Endpoint URL（例如 http://127.0.0.1:8787/mcp）".to_string());
-            }
-            None
-        } else {
-            Some(validate_mcp_endpoint(endpoint_raw, "MCP Endpoint URL")?)
-        };
-        let tools = parse_tool_list(&input.allowed_tools);
-
         let config = self.config();
         let old_index = match original.as_deref() {
             Some(original_name) => Some(
@@ -2107,121 +2176,38 @@ impl Backend {
             ),
             None => None,
         };
-        if let Some(existing_index) = mcp_server_index(&config.mcp_servers, &name)
-            && Some(existing_index) != old_index
-        {
-            return Err(format!("MCP 服务器名已存在（不区分大小写）：{name}"));
-        }
-        let old = old_index.and_then(|index| config.mcp_servers.get(index).cloned());
-        let same_endpoint = old
-            .as_ref()
-            .is_some_and(|server| server.endpoint.as_deref().map(str::trim) == endpoint.as_deref());
-        let old_ref = old
-            .as_ref()
-            .and_then(|server| server.credential_ref.clone())
-            .filter(|reference| !reference.trim().is_empty());
-        let old_canonical_ref = old
-            .as_ref()
-            .map(|server| mcp_credential_ref(server.name.trim()));
-        let typed_token = input.bearer_token.trim();
-        let reuse_old_token =
-            old.is_some() && same_endpoint && !input.clear_token && typed_token.is_empty();
+        let old_name_lower = old_index
+            .and_then(|index| config.mcp_servers.get(index))
+            .map(|server| server.name.trim().to_ascii_lowercase());
+        let staged = self
+            .inner
+            .stage_mcp_server(original.as_deref(), &input, &config)?;
 
-        // Resolve the new credential reference without touching unrelated
-        // credentials. Cleanup candidates only ever come from refs explicitly
-        // referenced by this server's previous config.
-        let mut new_credential_ref: Option<String> = None;
-        let mut write_credential: Option<(String, String)> = None;
-        let mut cleanup_candidates: Vec<String> = Vec::new();
-        if reuse_old_token {
-            if let Some(old_ref) = old_ref.clone() {
-                let old_name = old
-                    .as_ref()
-                    .map(|server| server.name.trim().to_string())
-                    .unwrap_or_default();
-                let name_changed = old_name != name;
-                let new_canonical = mcp_credential_ref(&name);
-                // Renaming a canonical, exclusively owned MCP credential may
-                // migrate it to the new canonical target. Custom/shared refs
-                // are kept verbatim; reading errors abort rather than delete.
-                let migrate_canonical = name_changed
-                    && old_ref == mcp_credential_ref(&old_name)
-                    && old_canonical_ref.as_deref() == Some(old_ref.as_str())
-                    && old_ref != new_canonical
-                    && is_mcp_credential_target(&old_ref)
-                    && !mcp_credential_ref_in_use_except(&config, &old_ref, old_index)
-                    && !mcp_credential_ref_in_use_except(&config, &new_canonical, old_index);
-                if migrate_canonical {
-                    match self.inner.credentials.get(&old_ref) {
-                        Ok(Some(secret)) if !secret.trim().is_empty() => {
-                            new_credential_ref = Some(new_canonical.clone());
-                            write_credential = Some((new_canonical, secret.trim().to_string()));
-                            cleanup_candidates.push(old_ref);
-                        }
-                        Ok(_) => {
-                            new_credential_ref = Some(old_ref);
-                        }
-                        Err(error) => {
-                            return Err(format!("读取 MCP Token 失败：{error}"));
-                        }
-                    }
-                } else {
-                    new_credential_ref = Some(old_ref);
+        // Batch-write credentials first with full rollback on partial failure.
+        let mut written: Vec<(String, Option<String>)> = Vec::new();
+        for (target, secret) in &staged.credential_writes {
+            let previous = match self.inner.credentials.get(target) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.inner.rollback_credential_writes(&written);
+                    return Err(format!("读取 MCP 凭据失败：{error}"));
                 }
-            }
-        } else if input.clear_token {
-            new_credential_ref = None;
-        } else if !typed_token.is_empty() {
-            let target = allocate_mcp_credential_ref(&config, &name, old_index);
-            new_credential_ref = Some(target.clone());
-            write_credential = Some((target, typed_token.to_string()));
-        } else {
-            new_credential_ref = None;
-        }
-        if let Some(reference) = old_ref.as_ref() {
-            cleanup_candidates.push(reference.clone());
-        }
-        cleanup_candidates.sort();
-        cleanup_candidates.dedup();
-
-        // Stage the credential write before saving config; on any failure the
-        // previous credential entry and live config stay untouched. A read
-        // error while snapshotting the previous value aborts instead of being
-        // treated as "missing" and later deleting the secret.
-        let mut wrote_target: Option<(String, Option<String>)> = None;
-        if let Some((target, secret)) = write_credential.as_ref() {
-            let previous = self
-                .inner
-                .credentials
-                .get(target)
-                .map_err(|error| format!("读取 MCP 凭据失败：{error}"))?;
+            };
             if previous.as_deref() != Some(secret.as_str()) {
-                self.inner
-                    .credentials
-                    .set(target, secret)
-                    .map_err(|error| format!("保存 MCP Token 到凭据管理器失败：{error}"))?;
-                wrote_target = Some((target.clone(), previous));
+                if let Err(error) = self.inner.credentials.set(target, secret) {
+                    self.inner.rollback_credential_writes(&written);
+                    return Err(format!("保存 MCP 凭据到凭据管理器失败：{error}"));
+                }
+                written.push((target.clone(), previous));
             }
         }
 
-        let server = McpServerConfig {
-            name: name.clone(),
-            endpoint,
-            command: old.and_then(|server| server.command),
-            credential_ref: new_credential_ref,
-            allowed_tools: tools,
-            enabled: input.enabled,
-        };
+        let server = staged.server.clone();
         let mut next_config = config.clone();
         match old_index {
-            Some(index) => next_config.mcp_servers[index] = server,
-            None => next_config.mcp_servers.push(server),
+            Some(index) => next_config.mcp_servers[index] = server.clone(),
+            None => next_config.mcp_servers.push(server.clone()),
         }
-        let restore_target = |inner: &BackendInner| {
-            if let Some((target, previous)) = wrote_target.as_ref() {
-                inner.restore_mcp_credential(target, previous.as_deref(), true);
-            }
-        };
         let validation = validate_mcp_config_names(&next_config.mcp_servers)
             .map_err(|error| format!("配置校验失败：{error}"))
             .and_then(|()| {
@@ -2230,27 +2216,59 @@ impl Backend {
                     .map_err(|error| format!("配置校验失败：{error}"))
             });
         if let Err(error) = validation {
-            restore_target(&self.inner);
+            self.inner.rollback_credential_writes(&written);
             return Err(error);
         }
         if let Err(error) = self.inner.config_store.save(&next_config) {
-            restore_target(&self.inner);
+            self.inner.rollback_credential_writes(&written);
             return Err(format!("保存 config.toml 失败：{error}"));
         }
         *lock(&self.inner.config) = next_config.clone();
 
-        // Clean up only refs explicitly referenced by the old server config
-        // that are MCP-owned and no longer referenced anywhere. Never probe or
-        // delete a canonical ref merely because it shares a server's name.
-        for candidate in cleanup_candidates {
-            if !is_mcp_credential_target(&candidate) {
+        // Clean up only retired MCP-owned refs that are no longer referenced
+        // by any server's credential_ref or env_refs.
+        for candidate in &staged.cleanup_candidates {
+            if !is_mcp_credential_target(candidate) {
                 continue;
             }
-            if mcp_credential_ref_in_use(&next_config, &candidate) {
+            if mcp_credential_ref_in_use(&next_config, candidate) {
                 continue;
             }
-            if let Err(error) = self.inner.credentials.delete(&candidate) {
+            if let Err(error) = self.inner.credentials.delete(candidate) {
                 tracing::warn!(%error, "failed to clean up retired MCP credential");
+            }
+        }
+
+        // Maintain trust bindings: renames drop the old server-name trust, and
+        // changing a stdio execution config drops any stale trust so old
+        // commands cannot regain trust by reverting without confirmation.
+        let name_lower = server.name.trim().to_ascii_lowercase();
+        {
+            let mut map = lock(&self.inner.mcp_trust).clone();
+            let mut changed = false;
+            if let Some(old_lower) = old_name_lower.filter(|old| old != &name_lower)
+                && map.remove(&old_lower).is_some()
+            {
+                changed = true;
+            }
+            match server.transport_kind() {
+                McpTransportKind::Stdio => {
+                    let still_valid = staged
+                        .execution_fingerprint
+                        .as_deref()
+                        .is_some_and(|fp| map.get(&name_lower).map(String::as_str) == Some(fp));
+                    if !still_valid && map.remove(&name_lower).is_some() {
+                        changed = true;
+                    }
+                }
+                McpTransportKind::Http => {
+                    if map.remove(&name_lower).is_some() {
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.inner.replace_mcp_trust_map(map);
             }
         }
 
@@ -2294,17 +2312,22 @@ impl Backend {
         *lock(&self.inner.config) = config.clone();
 
         // Only delete a credential target explicitly referenced by the removed
-        // config entry, and only when it is MCP-owned and unreferenced
-        // elsewhere. A server configured without a credential never probes or
-        // removes a same-named unrelated secret.
-        if let Some(reference) = removed.credential_ref.as_deref()
-            && is_mcp_credential_target(reference)
-            && !mcp_credential_ref_in_use(&config, reference)
-            && let Err(error) = self.inner.credentials.delete(reference)
-        {
-            tracing::warn!(%error, "failed to clean up deleted MCP server credential");
+        // config entry (bearer token or env secrets) that is MCP-owned and not
+        // referenced elsewhere.
+        let mut refs_to_clean: Vec<String> = removed.credential_ref.iter().cloned().collect();
+        refs_to_clean.extend(removed.env_refs.values().cloned());
+        refs_to_clean.sort();
+        refs_to_clean.dedup();
+        for reference in refs_to_clean {
+            if is_mcp_credential_target(&reference)
+                && !mcp_credential_ref_in_use(&config, &reference)
+                && let Err(error) = self.inner.credentials.delete(&reference)
+            {
+                tracing::warn!(%error, "failed to clean up deleted MCP server credential");
+            }
         }
 
+        self.inner.remove_mcp_trust(&removed.name);
         self.inner.reconcile_mcp_runtime(&config);
         self.inner.emit_snapshot();
         self.inner.emit(BackendEvent::Notice(Notice {
@@ -2316,6 +2339,15 @@ impl Backend {
     }
 
     pub fn set_mcp_enabled(&self, name: String, enabled: bool) -> Result<(), String> {
+        self.set_mcp_enabled_confirmed(name, enabled, false)
+    }
+
+    pub fn set_mcp_enabled_confirmed(
+        &self,
+        name: String,
+        enabled: bool,
+        confirm_execution: bool,
+    ) -> Result<(), String> {
         let target = name.trim();
         if target.is_empty() {
             return Err("未指定 MCP 服务".to_string());
@@ -2324,18 +2356,17 @@ impl Backend {
         let index = mcp_server_index(&config.mcp_servers, target)
             .ok_or_else(|| format!("找不到 MCP 服务：{target}"))?;
         if config.mcp_servers[index].enabled == enabled {
+            // Confirming an already-enabled but untrusted stdio server from
+            // the "确认并运行" action must also connect it.
+            if enabled && confirm_execution {
+                self.confirm_and_record_saved_trust(&config.mcp_servers[index])?;
+                self.inner.reconcile_mcp_runtime(&config);
+                self.inner.emit_snapshot();
+            }
             return Ok(());
         }
         if enabled {
-            let endpoint = config.mcp_servers[index]
-                .endpoint
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or_default();
-            if endpoint.is_empty() {
-                return Err("请填写 MCP Endpoint URL（例如 http://127.0.0.1:8787/mcp）".to_string());
-            }
-            validate_mcp_endpoint(endpoint, "MCP Endpoint URL")?;
+            self.validate_enableable_server(&config.mcp_servers[index], confirm_execution)?;
         }
         config.mcp_servers[index].enabled = enabled;
         config
@@ -2349,6 +2380,58 @@ impl Backend {
         self.inner.reconcile_mcp_runtime(&config);
         self.inner.emit_snapshot();
         Ok(())
+    }
+
+    /// Explicitly confirm and start a saved, enabled stdio server (used by the
+    /// detail banner when an imported/saved local command is awaiting trust).
+    pub fn confirm_mcp_execution(&self, name: String) -> Result<(), String> {
+        self.set_mcp_enabled_confirmed(name, true, true)
+    }
+
+    fn confirm_and_record_saved_trust(&self, server: &McpServerConfig) -> Result<(), String> {
+        if server.transport_kind() != McpTransportKind::Stdio {
+            return Ok(());
+        }
+        validate_stdio_command_cwd(server.command.as_deref(), server.cwd.as_deref())?;
+        let env_values = self.inner.resolve_saved_stdio_env(server)?;
+        let fingerprint = mcp_execution_fingerprint(server, &env_values);
+        self.inner.record_mcp_trust(&server.name, &fingerprint)
+    }
+
+    fn validate_enableable_server(
+        &self,
+        server: &McpServerConfig,
+        confirm_execution: bool,
+    ) -> Result<(), String> {
+        match server.transport_kind() {
+            McpTransportKind::Http => {
+                let endpoint = server
+                    .endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if endpoint.is_empty() {
+                    return Err(
+                        "请填写 MCP Endpoint URL（例如 http://127.0.0.1:8787/mcp）".to_string()
+                    );
+                }
+                validate_mcp_endpoint(endpoint, "MCP Endpoint URL")?;
+                Ok(())
+            }
+            McpTransportKind::Stdio => {
+                validate_stdio_command_cwd(server.command.as_deref(), server.cwd.as_deref())?;
+                if self.inner.is_stdio_trusted(server) {
+                    return Ok(());
+                }
+                if !confirm_execution {
+                    return Err(
+                        "本地命令尚未确认：请先核对完整命令与参数并确认后再启用，不能通过保存或启动自动批准"
+                            .to_string(),
+                    );
+                }
+                self.confirm_and_record_saved_trust(server)
+            }
+        }
     }
 
     pub fn clear_mcp_token(&self) -> Result<(), String> {
@@ -2383,110 +2466,125 @@ impl Backend {
         Ok(())
     }
 
-    /// Test an unsaved MCP draft (or refresh the live service when the typed
-    /// values exactly match the saved server). Never mutates config or live
-    /// runtime state; stale results are tagged with `request_id`.
+    /// Test an unsaved MCP draft without confirming command execution. Local
+    /// stdio drafts that are not already trusted are rejected without spawning
+    /// any process. Use `test_mcp_server_with_confirmation` after an explicit
+    /// user confirmation dialog.
     pub fn test_mcp_server(
         &self,
         request_id: u64,
         original: Option<String>,
         input: McpSettingsInput,
     ) {
-        let name = normalize_mcp_server_name(&input.server_name);
-        if let Err(message) = validate_mcp_server_name(&name) {
+        self.test_mcp_server_with_confirmation(request_id, original, input, false);
+    }
+
+    pub fn test_mcp_server_with_confirmation(
+        &self,
+        request_id: u64,
+        original: Option<String>,
+        input: McpSettingsInput,
+        confirm_execution: bool,
+    ) {
+        let fail_now = |name: String, state: McpStateView, message: String| {
             self.emit_mcp_test_report(McpTestReport {
                 request_id,
                 ok: false,
                 server_name: name,
                 elapsed_ms: 0,
-                state: McpStateView::NotConfigured,
+                state,
                 message,
                 catalog: Vec::new(),
             });
-            return;
-        }
-        let endpoint = match validate_mcp_endpoint(&input.endpoint, "MCP Endpoint URL") {
-            Ok(endpoint) => endpoint,
+        };
+
+        let name = normalize_mcp_server_name(&input.server_name);
+        let config = self.config();
+        let staged = match self
+            .inner
+            .stage_mcp_server(original.as_deref(), &input, &config)
+        {
+            Ok(staged) => staged,
             Err(message) => {
-                self.emit_mcp_test_report(McpTestReport {
-                    request_id,
-                    ok: false,
-                    server_name: name,
-                    elapsed_ms: 0,
-                    state: McpStateView::NotConfigured,
-                    message,
-                    catalog: Vec::new(),
-                });
+                fail_now(name, McpStateView::NotConfigured, message);
                 return;
             }
         };
-        let tools = parse_tool_list(&input.allowed_tools);
-        let config = self.config();
-        let original_index = original
-            .as_deref()
-            .and_then(|original_name| mcp_server_index(&config.mcp_servers, original_name));
-        if let Some(existing_index) = mcp_server_index(&config.mcp_servers, &name)
-            && original_index != Some(existing_index)
-        {
-            let message = format!("MCP 服务器名已存在（不区分大小写）：{name}");
-            self.emit_mcp_test_report(McpTestReport {
-                request_id,
-                ok: false,
-                server_name: name,
-                elapsed_ms: 0,
-                state: McpStateView::NotConfigured,
-                message,
-                catalog: Vec::new(),
-            });
-            return;
-        }
-        let saved_original =
-            original_index.and_then(|index| config.mcp_servers.get(index).cloned());
-        let token: Option<String> = if input.clear_token {
-            None
-        } else if !input.bearer_token.trim().is_empty() {
-            Some(input.bearer_token.trim().to_string())
-        } else if let Some(saved) = saved_original.as_ref() {
-            let saved_endpoint = saved.endpoint.as_deref().map(str::trim).unwrap_or_default();
-            if !saved_endpoint.is_empty() && saved_endpoint == endpoint.as_str() {
-                match saved.credential_ref.as_deref() {
-                    Some(reference) => match self.inner.credentials.get(reference) {
-                        Ok(secret) => secret
-                            .map(|secret| secret.trim().to_string())
-                            .filter(|secret| !secret.is_empty()),
-                        Err(error) => {
-                            let message = format!("读取 MCP Token 失败：{error}");
-                            self.emit_mcp_test_report(McpTestReport {
-                                request_id,
-                                ok: false,
-                                server_name: name,
-                                elapsed_ms: 0,
-                                state: McpStateView::NotConfigured,
-                                message,
-                                catalog: Vec::new(),
-                            });
-                            return;
-                        }
-                    },
-                    None => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
 
-        let matches_saved = saved_original.as_ref().is_some_and(|saved| {
-            saved.name.trim() == name
-                && saved.endpoint.as_deref().map(str::trim) == Some(endpoint.as_str())
-                && saved.allowed_tools == tools
-                && saved.enabled == input.enabled
-                && input.bearer_token.trim().is_empty()
-                && !input.clear_token
-        });
-        if matches_saved {
+        if staged.server.transport_kind() == McpTransportKind::Stdio {
+            let Some(fingerprint) = staged.execution_fingerprint.clone() else {
+                fail_now(
+                    name,
+                    McpStateView::AwaitingTrust,
+                    "本地命令指纹缺失，未启动任何进程".to_string(),
+                );
+                return;
+            };
             let key = name.to_ascii_lowercase();
+            let already_trusted =
+                self.inner.mcp_trusted_fingerprint(&key).as_deref() == Some(fingerprint.as_str());
+            if !already_trusted && !confirm_execution {
+                fail_now(
+                    name,
+                    McpStateView::AwaitingTrust,
+                    "本地命令尚未确认，未启动任何进程。请先核对完整命令、参数与工作目录并确认后重试"
+                        .to_string(),
+                );
+                return;
+            }
+            if confirm_execution
+                && let Err(message) = self.inner.record_mcp_trust(&name, &fingerprint)
+            {
+                fail_now(
+                    name,
+                    McpStateView::Degraded {
+                        reason: message.clone(),
+                        allowed_tools: Vec::new(),
+                        missing_whitelist: Vec::new(),
+                    },
+                    message,
+                );
+                return;
+            }
+        }
+
+        let tools = staged.server.allowed_tools.clone();
+        let agent_config = build_agent_mcp_config(
+            &name,
+            &staged.server,
+            &staged.env_values,
+            staged.bearer_token.as_deref(),
+        );
+
+        let matches_saved = config
+            .mcp_servers
+            .iter()
+            .find(|saved| {
+                original
+                    .as_deref()
+                    .and_then(|original_name| mcp_server_index(&config.mcp_servers, original_name))
+                    .is_some_and(|index| {
+                        config.mcp_servers.get(index).map(|s| s.name.as_str())
+                            == Some(saved.name.as_str())
+                    })
+            })
+            .is_some_and(|saved| {
+                saved.name.trim() == name
+                    && saved.transport_kind() == staged.server.transport_kind()
+                    && saved.endpoint.as_deref().map(str::trim) == staged.server.endpoint.as_deref()
+                    && saved.command.as_deref().map(str::trim) == staged.server.command.as_deref()
+                    && saved.args == staged.server.args
+                    && saved.cwd.as_deref().map(str::trim) == staged.server.cwd.as_deref()
+                    && saved.env_refs == staged.server.env_refs
+                    && saved.allowed_tools == tools
+                    && saved.enabled == input.enabled
+                    && input.bearer_token.trim().is_empty()
+                    && !input.clear_token
+                    && input.env.iter().all(|row| row.value.is_empty())
+            });
+
+        let key = name.to_ascii_lowercase();
+        if matches_saved {
             let live = {
                 let runtime = lock(&self.inner.runtime);
                 runtime
@@ -2498,15 +2596,12 @@ impl Backend {
             if let Some((service, generation)) = live {
                 let inner = self.inner.clone();
                 let server_name = name.clone();
-                let reconnect_endpoint = endpoint.clone();
-                let reconnect_token = token.clone();
                 self.inner.handle.spawn(async move {
                     let started = Instant::now();
                     // Healthy live services refresh in place. If refresh fails
                     // (notably after a startup connection failure left the
                     // service without a client), reconnect only this server
-                    // using its saved config, then publish the true state so a
-                    // stale Connected snapshot can never survive.
+                    // using the same unified transport config builder.
                     let report = match service.refresh().await {
                         Ok(connection_report) => {
                             let catalog = service.discovered_tools().await;
@@ -2517,43 +2612,35 @@ impl Backend {
                                 catalog,
                             )
                         }
-                        Err(_) => {
-                            let mut agent_config =
-                                AgentMcpServerConfig::http(server_name.clone(), reconnect_endpoint)
-                                    .with_call_timeout(MCP_CONNECT_TIMEOUT);
-                            if let Some(token) = reconnect_token {
-                                agent_config = agent_config.with_bearer_token(token);
+                        Err(_) => match service.connect(agent_config).await {
+                            Ok(connection_report) => {
+                                let catalog = service.discovered_tools().await;
+                                report_to_mcp_test(
+                                    request_id,
+                                    &connection_report,
+                                    started.elapsed(),
+                                    catalog,
+                                )
                             }
-                            match service.connect(agent_config).await {
-                                Ok(connection_report) => {
-                                    let catalog = service.discovered_tools().await;
-                                    report_to_mcp_test(
-                                        request_id,
-                                        &connection_report,
-                                        started.elapsed(),
-                                        catalog,
-                                    )
-                                }
-                                Err(error) => {
-                                    let message =
-                                        format!("重连 MCP 服务 '{server_name}' 失败：{error}");
-                                    let state = McpStateView::Degraded {
-                                        reason: message.clone(),
-                                        allowed_tools: Vec::new(),
-                                        missing_whitelist: Vec::new(),
-                                    };
-                                    McpTestReport {
-                                        request_id,
-                                        ok: false,
-                                        server_name: server_name.clone(),
-                                        elapsed_ms: elapsed_ms(started),
-                                        state,
-                                        message,
-                                        catalog: Vec::new(),
-                                    }
+                            Err(error) => {
+                                let message =
+                                    format!("重连 MCP 服务 '{server_name}' 失败：{error}");
+                                let state = McpStateView::Degraded {
+                                    reason: message.clone(),
+                                    allowed_tools: Vec::new(),
+                                    missing_whitelist: Vec::new(),
+                                };
+                                McpTestReport {
+                                    request_id,
+                                    ok: false,
+                                    server_name: server_name.clone(),
+                                    elapsed_ms: elapsed_ms(started),
+                                    state,
+                                    message,
+                                    catalog: Vec::new(),
                                 }
                             }
-                        }
+                        },
                     };
                     let next_state = report.state.clone();
                     let updated = {
@@ -2579,25 +2666,19 @@ impl Backend {
             }
         }
 
-        // Isolated temporary connection: never touches config, live runtime or
-        // shared credentials.
-        let mut test_config = AppConfig::default();
-        test_config.mcp_servers.push(McpServerConfig {
-            name: name.clone(),
-            endpoint: Some(endpoint.clone()),
-            command: None,
-            credential_ref: None,
-            allowed_tools: tools,
-            enabled: true,
-        });
-        let policy = build_policy(&test_config);
+        // Isolated temporary connection: never mutates config, shared
+        // credentials or other servers' live connections, and always
+        // disconnects (killing the child Job Object) before finishing.
+        let mut isolated_server = staged.server.clone();
+        isolated_server.enabled = true;
+        let policy = build_policy_for_server(&isolated_server);
         let service = Arc::new(McpService::new(policy).with_call_timeout(MCP_CONNECT_TIMEOUT));
-        let mut agent_config = AgentMcpServerConfig::http(name.clone(), endpoint)
-            .with_call_timeout(MCP_CONNECT_TIMEOUT);
-        if let Some(token) = token {
-            agent_config = agent_config.with_bearer_token(token);
-        }
         let inner = self.inner.clone();
+        // Let unified reconcile own persistent connections after the isolated
+        // test disconnects (e.g. a just-confirmed stdio server that was saved
+        // with non-empty draft env rows or had no live runtime entry). Reconcile
+        // is signature-gated, so unchanged live servers are untouched.
+        let reconcile_after = Some(config.clone());
         self.inner.handle.spawn(async move {
             let started = Instant::now();
             let result = service.connect(agent_config).await;
@@ -2624,6 +2705,10 @@ impl Backend {
                 }
             };
             service.disconnect().await;
+            if let Some(next_config) = reconcile_after {
+                inner.reconcile_mcp_runtime(&next_config);
+                inner.emit_snapshot();
+            }
             let _ = inner.event_tx.send(BackendEvent::McpTest(report));
         });
     }
@@ -3683,30 +3768,7 @@ fn normalize_mcp_server_name(raw: &str) -> String {
 /// Reject names that could collide with builtin tools, the `server__tool`
 /// display separator, credential targets or path-like targets.
 fn validate_mcp_server_name(name: &str) -> Result<(), String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("请填写 MCP 服务器名".to_string());
-    }
-    if name.chars().count() > 64 {
-        return Err("MCP 服务器名过长（最多 64 个字符）".to_string());
-    }
-    if name.eq_ignore_ascii_case("builtin") {
-        return Err("MCP 服务器名不能使用保留名 builtin".to_string());
-    }
-    if name.contains("__") {
-        return Err("MCP 服务器名不能包含双下划线 __".to_string());
-    }
-    if name.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-        || !name
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-    {
-        return Err(
-            "MCP 服务器名只能包含字母、数字、连字符、下划线和点，不能包含空白或特殊字符"
-                .to_string(),
-        );
-    }
-    Ok(())
+    core_validate_mcp_server_name(name)
 }
 
 fn validate_mcp_config_names(servers: &[McpServerConfig]) -> Result<(), String> {
@@ -3732,10 +3794,10 @@ fn mcp_server_index(servers: &[McpServerConfig], name: &str) -> Option<usize> {
 }
 
 fn mcp_credential_ref_in_use(config: &AppConfig, reference: &str) -> bool {
-    config
-        .mcp_servers
-        .iter()
-        .any(|server| server.credential_ref.as_deref() == Some(reference))
+    config.mcp_servers.iter().any(|server| {
+        server.credential_ref.as_deref() == Some(reference)
+            || server.env_refs.values().any(|value| value == reference)
+    })
 }
 
 fn mcp_credential_ref_in_use_except(
@@ -3748,8 +3810,100 @@ fn mcp_credential_ref_in_use_except(
         .iter()
         .enumerate()
         .any(|(index, server)| {
-            Some(index) != skip_index && server.credential_ref.as_deref() == Some(reference)
+            Some(index) != skip_index
+                && (server.credential_ref.as_deref() == Some(reference)
+                    || server.env_refs.values().any(|value| value == reference))
         })
+}
+
+fn allocate_mcp_env_credential_ref(
+    config: &AppConfig,
+    name: &str,
+    env_key: &str,
+    skip_index: Option<usize>,
+    reserved: &BTreeSet<String>,
+) -> String {
+    let base = mcp_env_credential_ref(name, env_key);
+    let free = |candidate: &str| {
+        !reserved.contains(candidate)
+            && !mcp_credential_ref_in_use_except(config, candidate, skip_index)
+    };
+    if free(&base) {
+        return base;
+    }
+    for suffix in 2u32..=1000 {
+        let candidate = format!("{base}-{suffix}");
+        if free(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", Uuid::new_v4().simple())
+}
+
+fn validate_stdio_command_cwd(command: Option<&str>, cwd: Option<&str>) -> Result<(), String> {
+    let command = command.map(str::trim).unwrap_or_default();
+    if command.is_empty() {
+        return Err("请填写本地程序（command），例如 npx、uvx、python 或 exe 完整路径".to_string());
+    }
+    if command.chars().any(char::is_control) {
+        return Err("本地程序 command 不能包含换行或控制字符".to_string());
+    }
+    if let Some(cwd) = cwd.map(str::trim).filter(|value| !value.is_empty())
+        && (cwd.chars().any(char::is_control) || !Path::new(cwd).is_absolute())
+    {
+        return Err(format!("工作目录（cwd）需为无控制字符的绝对路径：{cwd}"));
+    }
+    Ok(())
+}
+
+/// Single unified builder for live runtime, startup recovery, reconnect and
+/// isolated draft tests. Both HTTP and stdio go through here.
+fn build_agent_mcp_config(
+    name: &str,
+    server: &McpServerConfig,
+    env_values: &[(String, String)],
+    bearer_token: Option<&str>,
+) -> AgentMcpServerConfig {
+    let mut config = match server.transport_kind() {
+        McpTransportKind::Http => {
+            let mut config = AgentMcpServerConfig::http(
+                name,
+                server.endpoint.as_deref().unwrap_or_default().trim(),
+            );
+            if let Some(token) = bearer_token.filter(|value| !value.trim().is_empty()) {
+                config = config.with_bearer_token(token.trim());
+            }
+            config
+        }
+        McpTransportKind::Stdio => {
+            let mut config = AgentMcpServerConfig::stdio(
+                name,
+                server.command.as_deref().unwrap_or(""),
+                server.args.clone(),
+            );
+            for (key, value) in env_values {
+                config = config.with_env(key.clone(), value.clone());
+            }
+            if let Some(cwd) = server
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                config = config.with_cwd(cwd);
+            }
+            config
+        }
+    };
+    config = config.with_call_timeout(MCP_CONNECT_TIMEOUT);
+    config
+}
+
+fn old_ref_for_migration(reference: &Option<String>) -> Option<&str> {
+    reference
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 fn is_mcp_credential_target(reference: &str) -> bool {
@@ -3806,16 +3960,35 @@ fn mcp_config_issue_map(servers: &[McpServerConfig]) -> HashMap<String, String> 
             continue;
         }
         if server.enabled {
-            let endpoint = server
-                .endpoint
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or_default();
-            if endpoint.is_empty() {
-                continue;
-            }
-            if let Err(message) = validate_mcp_endpoint(endpoint, "MCP Endpoint URL") {
-                issues.entry(key).or_insert(message);
+            match server.transport_kind() {
+                McpTransportKind::Http => {
+                    // Legacy HTTP entries (`transport: None`) ignore leftover
+                    // `command` text: endpoint decides and command is never run.
+                    let endpoint = server
+                        .endpoint
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or_default();
+                    if endpoint.is_empty() {
+                        continue;
+                    }
+                    if let Err(message) = validate_mcp_endpoint(endpoint, "MCP Endpoint URL") {
+                        issues.entry(key).or_insert(message);
+                    }
+                }
+                McpTransportKind::Stdio => {
+                    if let Err(message) =
+                        validate_stdio_command_cwd(server.command.as_deref(), server.cwd.as_deref())
+                    {
+                        issues.entry(key).or_insert(message);
+                        continue;
+                    }
+                    if server.args.iter().any(|arg| arg.contains('\0')) {
+                        issues
+                            .entry(key)
+                            .or_insert_with(|| "参数 args 不能包含 NUL 字符".to_string());
+                    }
+                }
             }
         }
     }
@@ -3833,10 +4006,21 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
 /// Fingerprint of everything that requires reconnecting a server: exact name,
 /// endpoint, enabled flag, tool list and resolved token. Used only for
 /// change detection so unrelated servers are never restarted.
-fn mcp_server_signature(server: &McpServerConfig, token: Option<&str>) -> u64 {
+fn mcp_server_signature(
+    server: &McpServerConfig,
+    token: Option<&str>,
+    env_values: &[(String, String)],
+) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     hash = fnv1a_update(hash, server.name.trim().as_bytes());
     hash = fnv1a_update(hash, &[0]);
+    hash = fnv1a_update(
+        hash,
+        &[match server.transport_kind() {
+            McpTransportKind::Http => 1,
+            McpTransportKind::Stdio => 2,
+        }],
+    );
     hash = fnv1a_update(
         hash,
         server
@@ -3853,6 +4037,10 @@ fn mcp_server_signature(server: &McpServerConfig, token: Option<&str>) -> u64 {
     }
     hash = fnv1a_update(hash, &[0xff]);
     hash = fnv1a_update(hash, token.unwrap_or_default().as_bytes());
+    hash = fnv1a_update(
+        hash,
+        mcp_execution_fingerprint(server, env_values).as_bytes(),
+    );
     hash
 }
 
@@ -4445,6 +4633,11 @@ impl BackendInner {
         issue: Option<&str>,
     ) -> McpView {
         let enabled = server.enabled;
+        let kind = server.transport_kind();
+        let trusted = match kind {
+            McpTransportKind::Http => true,
+            McpTransportKind::Stdio => self.is_stdio_trusted(server),
+        };
         let status = if !enabled {
             McpStateView::Disconnected
         } else if let Some(reason) = issue {
@@ -4453,6 +4646,8 @@ impl BackendInner {
                 allowed_tools: Vec::new(),
                 missing_whitelist: Vec::new(),
             }
+        } else if kind == McpTransportKind::Stdio && !trusted {
+            McpStateView::AwaitingTrust
         } else {
             runtime
                 .mcp
@@ -4461,19 +4656,379 @@ impl BackendInner {
                 .map(|entry| entry.view.clone())
                 .unwrap_or(McpStateView::Disconnected)
         };
-        let has_token = server
-            .credential_ref
-            .as_deref()
-            .and_then(|reference| self.credentials.get(reference).ok().flatten())
-            .is_some_and(|secret| !secret.trim().is_empty());
+        let has_token = kind == McpTransportKind::Http
+            && server
+                .credential_ref
+                .as_deref()
+                .and_then(|reference| self.credentials.get(reference).ok().flatten())
+                .is_some_and(|secret| !secret.trim().is_empty());
+        let env = server
+            .env_refs
+            .iter()
+            .map(|(key, reference)| McpEnvView {
+                key: key.clone(),
+                has_value: self
+                    .credentials
+                    .get(reference)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|value| !value.is_empty()),
+            })
+            .collect();
         McpView {
             configured: true,
             enabled,
+            transport: kind,
             server_name: server.name.clone(),
             endpoint: server.endpoint.clone().unwrap_or_default(),
+            command: server.command.clone().unwrap_or_default(),
+            args: server.args.clone(),
+            cwd: server.cwd.clone().unwrap_or_default(),
+            env,
+            trusted,
             has_token,
             allowed_tools: server.allowed_tools.clone(),
             status,
+        }
+    }
+
+    fn rollback_credential_writes(&self, written: &[(String, Option<String>)]) {
+        for (target, previous) in written.iter().rev() {
+            self.restore_mcp_credential(target, previous.as_deref(), true);
+        }
+    }
+
+    fn mcp_trusted_fingerprint(&self, name_lower: &str) -> Option<String> {
+        lock(&self.mcp_trust).get(name_lower).cloned()
+    }
+
+    fn persist_mcp_trust_map(&self, map: &HashMap<String, String>) -> Result<(), String> {
+        let json =
+            serde_json::to_string(map).map_err(|error| format!("序列化信任记录失败：{error}"))?;
+        self.store
+            .set_app_state(MCP_TRUST_STORE_KEY, Some(&json))
+            .map_err(|error| format!("保存本地命令信任记录失败：{error}"))?;
+        *lock(&self.mcp_trust) = map.clone();
+        Ok(())
+    }
+
+    fn record_mcp_trust(&self, name: &str, fingerprint: &str) -> Result<(), String> {
+        let mut map = lock(&self.mcp_trust).clone();
+        map.insert(name.trim().to_ascii_lowercase(), fingerprint.to_string());
+        self.persist_mcp_trust_map(&map)
+    }
+
+    fn replace_mcp_trust_map(&self, map: HashMap<String, String>) {
+        if let Err(error) = self.persist_mcp_trust_map(&map) {
+            // Revocation is security-critical: update memory even if disk failed.
+            tracing::warn!(%error, "failed to persist MCP trust map update");
+            *lock(&self.mcp_trust) = map;
+        }
+    }
+
+    fn remove_mcp_trust(&self, name: &str) {
+        let mut map = lock(&self.mcp_trust).clone();
+        if map.remove(&name.trim().to_ascii_lowercase()).is_some() {
+            self.replace_mcp_trust_map(map);
+        }
+    }
+
+    fn resolve_saved_stdio_env(
+        &self,
+        server: &McpServerConfig,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut values = Vec::with_capacity(server.env_refs.len());
+        for (key, reference) in &server.env_refs {
+            let value = self
+                .credentials
+                .get(reference)
+                .map_err(|error| format!("读取环境变量 {key} 凭据失败：{error}"))?
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    format!("环境变量 {key} 的已保存凭据不存在或为空，请编辑服务重新填写值")
+                })?;
+            values.push((key.clone(), value));
+        }
+        Ok(values)
+    }
+
+    fn is_stdio_trusted(&self, server: &McpServerConfig) -> bool {
+        if server.transport_kind() != McpTransportKind::Stdio {
+            return true;
+        }
+        let Ok(env_values) = self.resolve_saved_stdio_env(server) else {
+            return false;
+        };
+        let fingerprint = mcp_execution_fingerprint(server, &env_values);
+        lock(&self.mcp_trust)
+            .get(&mcp_server_config_key(server))
+            .is_some_and(|stored| stored == &fingerprint)
+    }
+
+    /// Build the exact `McpServerConfig` that save/test/runtime will all use,
+    /// together with resolved env plaintext (in memory only), bearer token,
+    /// execution fingerprint and credential write/cleanup plans.
+    fn stage_mcp_server(
+        &self,
+        original: Option<&str>,
+        input: &McpSettingsInput,
+        config: &AppConfig,
+    ) -> Result<StagedMcpServer, String> {
+        let original_index = match original {
+            Some(original_name) => Some(
+                mcp_server_index(&config.mcp_servers, original_name)
+                    .ok_or_else(|| format!("找不到 MCP 服务：{}", original_name.trim()))?,
+            ),
+            None => None,
+        };
+        let old = original_index.and_then(|index| config.mcp_servers.get(index));
+        let name = normalize_mcp_server_name(&input.server_name);
+        validate_mcp_server_name(&name)?;
+        if let Some(existing_index) = mcp_server_index(&config.mcp_servers, &name)
+            && Some(existing_index) != original_index
+        {
+            return Err(format!("MCP 服务器名已存在：{name}"));
+        }
+        if input.args.len() > 256 {
+            return Err("参数 args 数量过多（最多 256 个）".to_string());
+        }
+        let tools = parse_tool_list(&input.allowed_tools);
+        let enabled = input.enabled;
+
+        match input.transport {
+            McpTransportKind::Http => {
+                let endpoint_raw = input.endpoint.trim();
+                if endpoint_raw.is_empty() {
+                    if enabled {
+                        return Err(
+                            "请填写 MCP Endpoint URL（例如 http://127.0.0.1:8787/mcp）".to_string()
+                        );
+                    }
+                } else {
+                    validate_mcp_endpoint(endpoint_raw, "MCP Endpoint URL")?;
+                }
+                let endpoint = if endpoint_raw.is_empty() {
+                    None
+                } else {
+                    Some(endpoint_raw.to_string())
+                };
+                let same_endpoint = old.is_some_and(|old| {
+                    old.transport_kind() == McpTransportKind::Http
+                        && old.endpoint.as_deref().map(str::trim)
+                            == endpoint.as_deref().map(str::trim)
+                });
+                let old_credential_ref = old.and_then(|old| old.credential_ref.clone());
+                let token_input = input.bearer_token.trim();
+                let mut cleanup_candidates = Vec::new();
+                let mut credential_writes = Vec::new();
+                let (credential_ref, bearer_token) = if input.clear_token && token_input.is_empty()
+                {
+                    cleanup_candidates.extend(old_credential_ref.iter().cloned());
+                    (None, None)
+                } else if !token_input.is_empty() {
+                    if token_input.len() > MAX_SECRET_BYTES {
+                        return Err(format!("Bearer Token 超过 {MAX_SECRET_BYTES} 字节上限"));
+                    }
+                    let keep_old_ref = same_endpoint
+                        && old_credential_ref.as_deref().is_some_and(|reference| {
+                            is_mcp_credential_target(reference)
+                                && !mcp_credential_ref_in_use_except(
+                                    config,
+                                    reference,
+                                    original_index,
+                                )
+                        });
+                    let target = if keep_old_ref {
+                        old_credential_ref.clone().unwrap()
+                    } else {
+                        allocate_mcp_credential_ref(config, &name, original_index)
+                    };
+                    if old_credential_ref.as_deref() != Some(target.as_str()) {
+                        cleanup_candidates.extend(old_credential_ref.iter().cloned());
+                    }
+                    credential_writes.push((target.clone(), token_input.to_string()));
+                    (Some(target), Some(token_input.to_string()))
+                } else if same_endpoint {
+                    let mut target_ref = old_credential_ref.clone();
+                    // Preserve canonical rename migration: an exclusively owned
+                    // canonical ref moves to the new name's canonical target so
+                    // the old target is cleaned up instead of leaking.
+                    if let (Some(old), Some(old_ref)) =
+                        (old.as_ref(), old_ref_for_migration(&old_credential_ref))
+                    {
+                        let old_name = old.name.trim();
+                        let new_canonical = mcp_credential_ref(&name);
+                        if old_name != name
+                            && old_ref == mcp_credential_ref(old_name)
+                            && is_mcp_credential_target(old_ref)
+                            && !mcp_credential_ref_in_use_except(config, old_ref, original_index)
+                            && !mcp_credential_ref_in_use_except(
+                                config,
+                                &new_canonical,
+                                original_index,
+                            )
+                        {
+                            let secret = self
+                                .credentials
+                                .get(old_ref)
+                                .map_err(|error| format!("读取 MCP Token 失败：{error}"))?;
+                            if let Some(secret) = secret.filter(|value| !value.trim().is_empty()) {
+                                let value = secret.trim().to_string();
+                                credential_writes.push((new_canonical.clone(), value.clone()));
+                                cleanup_candidates.push(old_ref.to_string());
+                                target_ref = Some(new_canonical);
+                            }
+                        }
+                    }
+                    let existing_token = target_ref
+                        .as_deref()
+                        .map(|reference| {
+                            self.credentials
+                                .get(reference)
+                                .map_err(|error| format!("读取 MCP Token 失败：{error}"))
+                        })
+                        .transpose()?
+                        .flatten();
+                    (target_ref, existing_token)
+                } else {
+                    // Endpoint changed (or switching from stdio): never silently
+                    // send the old endpoint's token to a new destination.
+                    cleanup_candidates.extend(old_credential_ref.iter().cloned());
+                    (None, None)
+                };
+                if let Some(old) = old.as_ref().filter(|old| !old.env_refs.is_empty()) {
+                    cleanup_candidates.extend(old.env_refs.values().cloned());
+                }
+                cleanup_candidates.sort();
+                cleanup_candidates.dedup();
+                Ok(StagedMcpServer {
+                    server: McpServerConfig {
+                        name,
+                        transport: Some(McpTransportKind::Http),
+                        endpoint,
+                        command: None,
+                        args: Vec::new(),
+                        cwd: None,
+                        env_refs: BTreeMap::new(),
+                        credential_ref,
+                        allowed_tools: tools,
+                        enabled,
+                    },
+                    env_values: Vec::new(),
+                    bearer_token,
+                    execution_fingerprint: None,
+                    credential_writes,
+                    cleanup_candidates,
+                })
+            }
+            McpTransportKind::Stdio => {
+                let command = input.command.trim();
+                validate_stdio_command_cwd(Some(command), Some(input.cwd.trim()))?;
+                if input.args.iter().any(|arg| arg.contains('\0')) {
+                    return Err("参数 args 不能包含 NUL 字符".to_string());
+                }
+                let args = input.args.clone();
+                let cwd = input.cwd.trim();
+                let cwd = if cwd.is_empty() {
+                    None
+                } else {
+                    Some(cwd.to_string())
+                };
+
+                let empty_env: BTreeMap<String, String> = BTreeMap::new();
+                let old_env_refs = old.map(|old| &old.env_refs).unwrap_or(&empty_env);
+                let mut env_refs = BTreeMap::new();
+                let mut env_values = Vec::new();
+                let mut credential_writes = Vec::new();
+                let mut seen_upper = std::collections::HashSet::new();
+                let mut reserved: BTreeSet<String> = BTreeSet::new();
+                for row in &input.env {
+                    let key = row.key.trim();
+                    if key.is_empty() && row.value.is_empty() {
+                        continue;
+                    }
+                    validate_env_var_name(key)?;
+                    if !seen_upper.insert(key.to_ascii_uppercase()) {
+                        return Err(format!("环境变量名重复（不区分大小写）：{key}"));
+                    }
+                    if row.value.is_empty() {
+                        let existing_ref = old_env_refs.get(key).ok_or_else(|| {
+                            format!(
+                                "新增或改名的环境变量 {key} 必须填写值（仅同名变量留空表示保留已保存值）"
+                            )
+                        })?;
+                        let value = self
+                            .credentials
+                            .get(existing_ref)
+                            .map_err(|error| format!("读取环境变量 {key} 凭据失败：{error}"))?
+                            .filter(|value| !value.is_empty())
+                            .ok_or_else(|| {
+                                format!("环境变量 {key} 的已保存凭据不存在，请重新填写值")
+                            })?;
+                        env_refs.insert(key.to_string(), existing_ref.clone());
+                        reserved.insert(existing_ref.clone());
+                        env_values.push((key.to_string(), value));
+                    } else {
+                        if row.value.len() > MAX_SECRET_BYTES {
+                            return Err(format!(
+                                "环境变量 {key} 的值超过 {MAX_SECRET_BYTES} 字节上限"
+                            ));
+                        }
+                        let reuse_ref = old_env_refs.get(key).filter(|reference| {
+                            is_mcp_credential_target(reference)
+                                && !mcp_credential_ref_in_use_except(
+                                    config,
+                                    reference,
+                                    original_index,
+                                )
+                                && !reserved.contains(*reference)
+                        });
+                        let target = match reuse_ref {
+                            Some(reference) => reference.clone(),
+                            None => allocate_mcp_env_credential_ref(
+                                config,
+                                &name,
+                                key,
+                                original_index,
+                                &reserved,
+                            ),
+                        };
+                        reserved.insert(target.clone());
+                        credential_writes.push((target.clone(), row.value.clone()));
+                        env_refs.insert(key.to_string(), target);
+                        env_values.push((key.to_string(), row.value.clone()));
+                    }
+                }
+
+                let mut cleanup_candidates: Vec<String> = old_env_refs.values().cloned().collect();
+                if let Some(old) = old {
+                    cleanup_candidates.extend(old.credential_ref.iter().cloned());
+                }
+                cleanup_candidates.sort();
+                cleanup_candidates.dedup();
+
+                let server = McpServerConfig {
+                    name,
+                    transport: Some(McpTransportKind::Stdio),
+                    endpoint: None,
+                    command: Some(command.to_string()),
+                    args,
+                    cwd,
+                    env_refs,
+                    credential_ref: None,
+                    allowed_tools: tools,
+                    enabled,
+                };
+                let execution_fingerprint = Some(mcp_execution_fingerprint(&server, &env_values));
+                Ok(StagedMcpServer {
+                    server,
+                    env_values,
+                    bearer_token: None,
+                    execution_fingerprint,
+                    credential_writes,
+                    cleanup_candidates,
+                })
+            }
         }
     }
 
@@ -4582,9 +5137,8 @@ impl BackendInner {
     fn reconcile_mcp_runtime(self: &Arc<Self>, config: &AppConfig) {
         struct DesiredServer {
             key: String,
-            server: McpServerConfig,
-            endpoint: String,
-            token: Option<String>,
+            server_name: String,
+            agent_config: AgentMcpServerConfig,
             signature: u64,
         }
         let mut desired: Vec<DesiredServer> = Vec::new();
@@ -4599,30 +5153,46 @@ impl BackendInner {
             }
             let key = mcp_server_config_key(server);
             if issues.contains_key(&key) {
-                // Existing conflicting/reserved/invalid entries are never
-                // executed or connected; ordinary servers still run.
+                // Conflicting/reserved/invalid entries are never executed or
+                // connected; ordinary servers still run.
                 continue;
             }
-            let Some(endpoint) = server
-                .endpoint
-                .as_deref()
-                .map(str::trim)
-                .filter(|endpoint| !endpoint.is_empty())
-            else {
-                continue;
+            let (token, env_values) = match server.transport_kind() {
+                McpTransportKind::Http => {
+                    let endpoint = server
+                        .endpoint
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or_default();
+                    if endpoint.is_empty() {
+                        continue;
+                    }
+                    let token = server
+                        .credential_ref
+                        .as_deref()
+                        .and_then(|reference| self.credentials.get(reference).ok().flatten())
+                        .map(|secret| secret.trim().to_string())
+                        .filter(|secret| !secret.is_empty());
+                    (token, Vec::new())
+                }
+                McpTransportKind::Stdio => {
+                    // Untrusted stdio commands never enter `desired`, so any
+                    // existing connection for them is disconnected and removed.
+                    if !self.is_stdio_trusted(server) {
+                        continue;
+                    }
+                    let Ok(env_values) = self.resolve_saved_stdio_env(server) else {
+                        continue;
+                    };
+                    (None, env_values)
+                }
             };
-            let token = server
-                .credential_ref
-                .as_deref()
-                .and_then(|reference| self.credentials.get(reference).ok().flatten())
-                .map(|secret| secret.trim().to_string())
-                .filter(|secret| !secret.is_empty());
-            let signature = mcp_server_signature(server, token.as_deref());
+            let signature = mcp_server_signature(server, token.as_deref(), &env_values);
+            let agent_config = build_agent_mcp_config(name, server, &env_values, token.as_deref());
             desired.push(DesiredServer {
                 key,
-                server: server.clone(),
-                endpoint: endpoint.to_string(),
-                token,
+                server_name: name.to_string(),
+                agent_config,
                 signature,
             });
         }
@@ -4655,7 +5225,12 @@ impl BackendInner {
                 if runtime.mcp.servers.contains_key(&desired.key) {
                     continue;
                 }
-                let policy = build_policy_for_server(&desired.server);
+                let server_cfg = config
+                    .mcp_servers
+                    .iter()
+                    .find(|server| mcp_server_config_key(server) == desired.key)
+                    .expect("desired server comes from config.mcp_servers");
+                let policy = build_policy_for_server(server_cfg);
                 let service =
                     Arc::new(McpService::new(policy).with_call_timeout(MCP_CONNECT_TIMEOUT));
                 runtime.mcp_generation = runtime.mcp_generation.saturating_add(1);
@@ -4680,13 +5255,8 @@ impl BackendInner {
         }
 
         for (desired, service, generation) in to_start {
-            let server_name = desired.server.name.trim().to_string();
-            let mut agent_config =
-                AgentMcpServerConfig::http(server_name.clone(), desired.endpoint)
-                    .with_call_timeout(MCP_CONNECT_TIMEOUT);
-            if let Some(token) = desired.token {
-                agent_config = agent_config.with_bearer_token(token);
-            }
+            let server_name = desired.server_name;
+            let agent_config = desired.agent_config;
             let key = desired.key;
             let inner = Arc::clone(self);
             self.handle.spawn(async move {
@@ -4699,17 +5269,22 @@ impl BackendInner {
                         missing_whitelist: Vec::new(),
                     },
                 };
-                let mut runtime = lock(&inner.runtime);
-                let current = runtime.mcp.servers.get(&key).is_some_and(|entry| {
-                    entry.generation == generation && Arc::ptr_eq(&entry.service, &service)
-                });
+                let current = {
+                    let runtime = lock(&inner.runtime);
+                    runtime.mcp.servers.get(&key).is_some_and(|entry| {
+                        entry.generation == generation && Arc::ptr_eq(&entry.service, &service)
+                    })
+                };
                 if !current {
+                    service.disconnect().await;
                     return;
                 }
-                if let Some(entry) = runtime.mcp.servers.get_mut(&key) {
-                    entry.view = view;
+                {
+                    let mut runtime = lock(&inner.runtime);
+                    if let Some(entry) = runtime.mcp.servers.get_mut(&key) {
+                        entry.view = view;
+                    }
                 }
-                drop(runtime);
                 inner.emit_snapshot();
             });
         }
@@ -5122,6 +5697,14 @@ impl BackendInner {
                 && !token.trim().is_empty()
             {
                 active_secrets.push(token.trim().to_string());
+            }
+            for reference in server.env_refs.values() {
+                if let Ok(Some(secret)) = self.credentials.get(reference)
+                    && !secret.trim().is_empty()
+                    && !active_secrets.iter().any(|existing| existing == &secret)
+                {
+                    active_secrets.push(secret);
+                }
             }
         }
         let mut adapter_config = AdapterConfig::new(provider, policy)
@@ -6106,19 +6689,45 @@ fn apply_server_policy(
     policy
 }
 
+/// Staged MCP draft shared by save and test paths. Never derives Debug so env
+/// plaintext or tokens cannot leak into logs or panic output.
+struct StagedMcpServer {
+    server: McpServerConfig,
+    env_values: Vec<(String, String)>,
+    bearer_token: Option<String>,
+    execution_fingerprint: Option<String>,
+    credential_writes: Vec<(String, String)>,
+    cleanup_candidates: Vec<String>,
+}
+
 fn default_mcp_view() -> McpView {
     McpView {
         configured: false,
         enabled: true,
         server_name: DEFAULT_MCP_SERVER_NAME.to_string(),
+        transport: McpTransportKind::Http,
         endpoint: String::new(),
         has_token: false,
+        command: String::new(),
+        args: Vec::new(),
+        cwd: String::new(),
+        env: Vec::new(),
         allowed_tools: DEFAULT_MCP_ALLOWED_TOOLS
             .iter()
             .map(|tool| (*tool).to_string())
             .collect(),
+        trusted: true,
         status: McpStateView::NotConfigured,
     }
+}
+
+fn load_mcp_trust_map(store: &Store) -> HashMap<String, String> {
+    store
+        .get_app_state(MCP_TRUST_STORE_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+        .unwrap_or_default()
 }
 
 fn view_from_report(report: &metis_agent::ConnectionReport) -> McpStateView {
